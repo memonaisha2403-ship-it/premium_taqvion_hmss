@@ -1,0 +1,155 @@
+import type { LanguageCode } from './auth';
+import type { BaseEntity, MoneyPaise } from './common';
+import type { DayOfWeek, ScheduleSession } from './opd';
+import type { DrugScheduleClass } from './pharmacy';
+
+export type TeleconsultStatus =
+  | 'booked'
+  | 'patient_waiting'
+  | 'in_consultation'
+  | 'completed'
+  | 'no_show'
+  | 'cancelled'
+  | 'technical_failure';
+
+export interface TeleconsultSchedule extends BaseEntity {
+  hospitalId: string;
+  branchId: string;
+  doctorId: string;
+  doctorName: string;
+  departmentName: string;
+  workingDays: DayOfWeek[];
+  sessions: ScheduleSession[];
+  slotLengthMinutes: number;
+  maxSlotsPerSession: number;
+  teleconsultServiceId: string;
+  feePaise: MoneyPaise;
+  isActive: boolean;
+}
+
+export interface TeleconsultPreConsent {
+  version: string;
+  language: LanguageCode;
+  acceptedAt: string;
+  acceptedByUserId: string;
+  acceptedByName: string;
+  statement: string;
+}
+
+export interface TeleconsultIdentityCheck {
+  confirmedAt: string;
+  confirmedByDoctorId: string;
+  confirmedByDoctorName: string;
+  confirmedName: string;
+  confirmedAgeYears: number;
+  confirmedUhid: string;
+}
+
+export interface TeleconsultPolicyRule {
+  key: string;
+  label: string;
+  description: string;
+  enabled: boolean;
+  valueText: string;
+  isUnverified: true;
+}
+
+export interface TeleconsultPolicyConfig extends BaseEntity {
+  hospitalId: string;
+  recordingAllowedByTenant: boolean;
+  allowFirstConsultRoutine: boolean;
+  maxFollowUpGapDays: number;
+  restrictedDrugClasses: DrugScheduleClass[];
+  requirePreVisitPayment: boolean;
+  legalDisclaimer: string;
+  rules: TeleconsultPolicyRule[];
+}
+
+export interface TeleconsultChatMessage extends BaseEntity {
+  teleconsultId: string;
+  senderUserId: string;
+  senderName: string;
+  senderRole: 'doctor' | 'patient';
+  message: string;
+  sentAt: string;
+}
+
+export interface TeleconsultSharedFile extends BaseEntity {
+  teleconsultId: string;
+  uploadedByUserId: string;
+  uploadedByName: string;
+  uploadedByRole: 'doctor' | 'patient';
+  kind: 'lab_report' | 'rad_report' | 'image' | 'document';
+  title: string;
+  refId?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  summary: string;
+  sharedAt: string;
+}
+
+export interface TeleconsultNotification extends BaseEntity {
+  teleconsultId: string;
+  recipientUserId: string;
+  recipientPatientId: string;
+  kind: 'reminder' | 'doctor_ready' | 'missed_call' | 'technical_failure';
+  title: string;
+  message: string;
+  createdForDate: string;
+  readAt?: string;
+}
+
+export interface TeleconsultSession extends BaseEntity {
+  hospitalId: string;
+  branchId: string;
+  appointmentId: string;
+  appointmentType: 'teleconsultation';
+  roomCode: string;
+  patientId: string;
+  patientName: string;
+  patientUhid: string;
+  patientAgeYears: number;
+  patientMobile: string;
+  doctorId: string;
+  doctorName: string;
+  departmentName: string;
+  scheduledDate: string; // YYYY-MM-DD
+  slotTime: string;      // HH:mm
+  bookingSource: 'portal' | 'reception';
+  chiefComplaint: string;
+  status: TeleconsultStatus;
+  serviceId: string;
+  feePaise: MoneyPaise;
+  chargeId?: string;
+  billId?: string;
+  paymentId?: string;
+  paymentStatus: 'pending' | 'paid';
+  preConsultConsent?: TeleconsultPreConsent;
+  identityCheck?: TeleconsultIdentityCheck;
+  recordingEnabled: boolean;
+  patientRecordingConsent: boolean;
+  patientRecordingConsentAt?: string;
+  patientJoinedAt?: string;
+  doctorJoinedAt?: string;
+  startedAt?: string;
+  endedAt?: string;
+  durationMinutes?: number;
+  encounterId?: string;
+  prescriptionId?: string;
+  outcomeNotes?: string;
+  cancellationReason?: string;
+}
+
+export interface TeleconsultReportSummary {
+  totalSessions: number;
+  bookedCount: number;
+  waitingCount: number;
+  inConsultationCount: number;
+  completedCount: number;
+  noShowCount: number;
+  cancelledCount: number;
+  technicalFailureCount: number;
+  noShowRatePercent: number;
+  avgDurationMinutes: number;
+  collectedRevenuePaise: MoneyPaise;
+}

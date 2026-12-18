@@ -1,0 +1,6 @@
+{
+  "name": "TAQVION HMS",
+  "description": "Multi-hospital Hospital Management System for India by TAQVION AI & TECHNOLOGY AGENCY",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,1042 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  FileText,
+  Lock,
+  Mic,
+  MicOff,
+  Paperclip,
+  PhoneOff,
+  Radio,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  UserCheck,
+  Video,
+  VideoOff,
+} from 'lucide-react';
+import { api } from '../../api';
+import { useAuthStore } from '../../store/useAuthStore';
+import { useToastStore } from '../../store/useToastStore';
+import type { LanguageCode } from '../../types/auth';
+import {
+  createTelemedicineVideoProvider,
+  type RoomRuntimeState,
+  type TelemedicineVideoProvider,
+} from '../../telemedicine';
+import { formatINR, formatISTDateTime } from '../../utils/format';
+import { Button, Input, Modal, Select, StatusChip } from '../../components/ui';
+import { PatientBanner } from '../../components/clinical/PatientBanner';
+import { SoapNotesSection } from '../emr/SoapNotesSection';
+import { EPrescriptionPanel } from '../emr/EPrescriptionPanel';
+
+interface Props {
+  teleconsultId: string | null;
+  open: boolean;
+  onClose: () => void;
+  onRefresh: () => void;
+}
+
+type DoctorSideTab = 'summary' | 'soap' | 'rx';
+
+export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh }: Props) {
+  const { session } = useAuthStore();
+  const pushToast = useToastStore((s) => s.push);
+
+  const [tick, setTick] = useState(0);
+  const [consentLang, setConsentLang] = useState<LanguageCode>('en');
+  const [consentChecked, setConsentChecked] = useState(false);
+
+  // Doctor identity confirmation inputs
+  const [idName, setIdName] = useState('');
+  const [idAge, setIdAge] = useState('');
+  const [idUhid, setIdUhid] = useState('');
+
+  // Chat & File Share
+  const [chatText, setChatText] = useState('');
+  const [selectedReportRef, setSelectedReportRef] = useState('');
+  const [imageTitle, setImageTitle] = useState('');
+  const [imageSummary, setImageSummary] = useState('');
+
+  // Doctor Side Clinical Panel
+  const [sideTab, setSideTab] = useState<DoctorSideTab>('summary');
+  const [activeEncounterId, setActiveEncounterId] = useState<string | null>(null);
+
+  // Video Provider instance (no media stored in HmsDatabase)
+  const providerRef = useRef<TelemedicineVideoProvider | null>(null);
+  const localVideoRef = useRef<HTMLVideoElement | null>(null);
+  const [roomState, setRoomState] = useState<RoomRuntimeState>({
+    connected: false,
+    roomCode: '',
+    participantRole: null,
+    participantName: '',
+    audioMuted: false,
+    cameraOff: false,
+    remotePeerOnline: false,
+    recordingActive: false,
+    localStreamActive: false,
+  });
+
+  const ctxResult = useMemo(() => {
+    void tick;
+    if (!open || !session || !teleconsultId) return { ctx: null, error: null };
+    try {
+      const ctx = api.telemedicine.getRoomContext(session, teleconsultId);
+      return { ctx, error: null };
+    } catch (err) {
+      return { ctx: null, error: err instanceof Error ? err.message : 'Unable to enter video room' };
+    }
+  }, [open, session, teleconsultId, tick]);
+
+  const emrSupport = useMemo(() => {
+    void tick;
+    if (!open || !session || !ctxResult.ctx || ctxResult.ctx.participantRole !== 'doctor') return null;
+    const tc = ctxResult.ctx.teleconsult;
+    const encId = activeEncounterId ?? tc.encounterId;
+    if (!encId) return null;
+    try {
+      const chart = api.emr.getPatientChart(session, tc.patientId);
+      const enc = chart.encounters.find((e) => e.id === encId);
+      const templates = api.emr.getTemplates(session);
+      const dash = api.emr.getDoctorDashboard(session);
+      return enc ? { encounter: enc, chart, templates, attendingDoctors: dash.attendingDoctors } : null;
+    } catch {
+      return null;
+    }
+  }, [open, session, ctxResult.ctx, activeEncounterId, tick]);
+
+  const rxPolicyCheck = useMemo(() => {
+    if (!session || !emrSupport) return null;
+    const allItems = emrSupport.chart.prescriptions
+      .filter((p) => p.encounterId === emrSupport.encounter.id)
+      .flatMap((p) => p.items);
+    if (allItems.length === 0) return null;
+    try {
+      return api.telemedicine.evaluateTeleconsultRxPolicy(session, allItems);
+    } catch {
+      return null;
+    }
+  }, [session, emrSupport]);
+
+  // Connect / disconnect MockWebRtcVideoProvider safely
+  useEffect(() => {
+    if (!open || !ctxResult.ctx || !session) return;
+    const tc = ctxResult.ctx.teleconsult;
+    const provider = createTelemedicineVideoProvider();
+    providerRef.current = provider;
+    const unsub = provider.subscribe((st) => setRoomState(st));
+
+    const canEnterVideoStage =
+      tc.status === 'patient_waiting' || tc.status === 'in_consultation';
+
+    if (canEnterVideoStage) {
+      void provider
+        .connectRoom({
+          roomCode: tc.roomCode,
+          teleconsultId: tc.id,
+          participantRole: ctxResult.ctx.participantRole,
+          participantName: session.userName,
+          tryLocalMedia: false, // explicit user opt-in button avoids headless permission hangs
+        })
+        .then((st) => {
+          setRoomState(st);
+        });
+    }
+
+    return () => {
+      unsub();
+      if (providerRef.current?.getState().connected) {
+        void providerRef.current.disconnectRoom();
+      }
+    };
+  }, [open, ctxResult.ctx?.teleconsult.id, ctxResult.ctx?.teleconsult.status]);
+
+  // Pre-fill doctor identity verification convenience hint placeholders? Leave blank for active confirmation, or allow 1-click verify
+  useEffect(() => {
+    if (ctxResult.ctx?.teleconsult.encounterId) {
+      setActiveEncounterId(ctxResult.ctx.teleconsult.encounterId);
+    }
+  }, [ctxResult.ctx?.teleconsult.encounterId]);
+
+  const localRefresh = () => {
+    setTick((t) => t + 1);
+    onRefresh();
+  };
+
+  if (!open || !session || !teleconsultId) return null;
+
+  const providerInfo = providerRef.current?.getProviderInfo() ?? createTelemedicineVideoProvider().getProviderInfo();
+
+  const handleClose = () => {
+    if (ctxResult.ctx && roomState.connected) {
+      try {
+        api.telemedicine.leaveRoom(session, ctxResult.ctx.teleconsult.id);
+      } catch {
+        // ignore if forbidden
+      }
+    }
+    if (providerRef.current) {
+      void providerRef.current.disconnectRoom();
+    }
+    onClose();
+  };
+
+  if (ctxResult.error || !ctxResult.ctx) {
+    return (
+      <Modal open={open} onClose={onClose} title="Video Room Access Blocked" maxWidthClass="max-w-lg">
+        <div className="space-y-4">
+          <div className="rounded-lg border border-red-300 bg-red-50 p-4 text-xs text-red-900 flex items-start gap-2">
+            <ShieldAlert className="h-5 w-5 shrink-0 text-red-700" />
+            <div>
+              <div className="font-bold">Strict Participant Access Control</div>
+              <p className="mt-1">{ctxResult.error}</p>
+            </div>
+          </div>
+          <div className="flex justify-end">
+            <Button variant="primary" onClick={onClose}>
+              Close
+            </Button>
+          </div>
+        </div>
+      </Modal>
+    );
+  }
+
+  const {
+    participantRole,
+    teleconsult: tc,
+    patient,
+    policy,
+    messages,
+    sharedFiles,
+    releasedLabReports,
+    releasedRadReports,
+    allergies,
+    vitals,
+    previousEncounters,
+  } = ctxResult.ctx;
+
+  const handleEnableCameraPreview = async () => {
+    if (!providerRef.current) return;
+    const st = await providerRef.current.connectRoom({
+      roomCode: tc.roomCode,
+      teleconsultId: tc.id,
+      participantRole,
+      participantName: session.userName,
+      tryLocalMedia: true,
+    });
+    setRoomState(st);
+    const stream = providerRef.current.getLocalMediaStream();
+    if (localVideoRef.current && stream) {
+      localVideoRef.current.srcObject = stream;
+    }
+    if (st.mediaError) {
+      pushToast({ variant: 'info', title: 'Simulated Camera Active', message: st.mediaError });
+    }
+  };
+
+  const handleConsentAndJoin = () => {
+    try {
+      api.telemedicine.capturePreConsultConsent(session, tc.id, {
+        language: consentLang,
+        accepted: consentChecked,
+      });
+      api.telemedicine.joinWaitingRoom(session, tc.id);
+      pushToast({ variant: 'success', title: 'Consent saved & entered waiting room' });
+      localRefresh();
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Cannot enter room', message: err instanceof Error ? err.message : '' });
+    }
+  };
+
+  const handlePatientRejoin = () => {
+    try {
+      api.telemedicine.joinWaitingRoom(session, tc.id);
+      pushToast({ variant: 'success', title: 'Entered video waiting room' });
+      localRefresh();
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Unable to join', message: err instanceof Error ? err.message : '' });
+    }
+  };
+
+  const handleDoctorReady = () => {
+    try {
+      api.telemedicine.sendDoctorReadyAlert(session, tc.id);
+      pushToast({ variant: 'success', title: 'Doctor Ready alert sent to patient' });
+      localRefresh();
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Alert failed', message: err instanceof Error ? err.message : '' });
+    }
+  };
+
+  const handleVerifyIdentityAndStart = () => {
+    try {
+      api.telemedicine.confirmPatientIdentityAndStart(session, tc.id, {
+        confirmedName: idName,
+        confirmedAgeYears: Number(idAge),
+        confirmedUhid: idUhid,
+      });
+      pushToast({ variant: 'success', title: 'Identity verified & Consultation Started' });
+      localRefresh();
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Verification failed', message: err instanceof Error ? err.message : '' });
+    }
+  };
+
+  const handleToggleRecording = () => {
+    try {
+      const next = !tc.recordingEnabled;
+      api.telemedicine.toggleRecording(session, tc.id, next);
+      providerRef.current?.setRecordingActive(next);
+      pushToast({
+        variant: next ? 'warning' : 'info',
+        title: `Recording ${next ? 'STARTED (Consented)' : 'STOPPED'}`,
+      });
+      localRefresh();
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Recording Blocked', message: err instanceof Error ? err.message : '' });
+    }
+  };
+
+  const handlePatientRecordingConsent = (granted: boolean) => {
+    try {
+      api.telemedicine.setPatientRecordingConsent(session, tc.id, granted);
+      pushToast({
+        variant: 'info',
+        title: granted ? 'Recording consent granted' : 'Recording consent revoked',
+      });
+      localRefresh();
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Error', message: err instanceof Error ? err.message : '' });
+    }
+  };
+
+  const handleSendChat = () => {
+    if (!chatText.trim()) return;
+    try {
+      api.telemedicine.sendChatMessage(session, tc.id, chatText);
+      setChatText('');
+      localRefresh();
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Chat error', message: err instanceof Error ? err.message : '' });
+    }
+  };
+
+  const handleShareReport = () => {
+    if (!selectedReportRef) return;
+    try {
+      const [kind, id] = selectedReportRef.split(':');
+      if (kind === 'lab') {
+        const rep = releasedLabReports.find((r) => r.id === id);
+        if (!rep) return;
+        api.telemedicine.shareFileMetadata(session, tc.id, {
+          kind: 'lab_report',
+          title: `${rep.testName} (${rep.accessionNumber} v${rep.versionNumber})`,
+          refId: rep.id,
+          summary: `${rep.resultValues.map((v) => `${v.name}: ${v.valueText} ${v.unit}`).join('; ')}`,
+        });
+      } else if (kind === 'rad') {
+        const rad = releasedRadReports.find((r) => r.id === id);
+        if (!rad) return;
+        const latest = rad.reportVersions[rad.reportVersions.length - 1];
+        api.telemedicine.shareFileMetadata(session, tc.id, {
+          kind: 'rad_report',
+          title: `${rad.studyName} (${rad.accessionNumber})`,
+          refId: rad.id,
+          summary: latest?.impression ?? 'Final Radiology Report',
+        });
+      }
+      setSelectedReportRef('');
+      pushToast({ variant: 'success', title: 'Report shared in consultation room' });
+      localRefresh();
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Share failed', message: err instanceof Error ? err.message : '' });
+    }
+  };
+
+  const handleShareImage = () => {
+    if (!imageTitle.trim()) return;
+    try {
+      api.telemedicine.shareFileMetadata(session, tc.id, {
+        kind: 'image',
+        title: imageTitle,
+        mimeType: 'image/jpeg',
+        sizeBytes: 245760,
+        summary: imageSummary.trim() || 'Clinical image metadata shared during teleconsultation',
+      });
+      setImageTitle('');
+      setImageSummary('');
+      pushToast({ variant: 'success', title: 'Image shared in room' });
+      localRefresh();
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Share failed', message: err instanceof Error ? err.message : '' });
+    }
+  };
+
+  const handleOutcome = (outcome: 'completed' | 'no_show' | 'technical_failure') => {
+    try {
+      api.telemedicine.completeOrCloseSession(session, tc.id, {
+        outcome,
+        reasonOrNotes:
+          outcome === 'completed'
+            ? 'Video consultation completed'
+            : outcome === 'no_show'
+            ? 'Patient did not join slot within waiting grace period'
+            : 'Network / AV link disconnected mid-call',
+      });
+      pushToast({ variant: 'info', title: `Session marked ${outcome.replace('_', ' ')}` });
+      localRefresh();
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Status update failed', message: err instanceof Error ? err.message : '' });
+    }
+  };
+
+  const handleOpenSoapAndRx = (target: DoctorSideTab) => {
+    try {
+      const enc = api.telemedicine.ensureTeleconsultEncounter(session, tc.id);
+      setActiveEncounterId(enc.id);
+      setSideTab(target);
+      localRefresh();
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Cannot open clinical chart', message: err instanceof Error ? err.message : '' });
+    }
+  };
+
+  const latestVitals = vitals[0];
+  const recordingGateOpen = policy.recordingAllowedByTenant && tc.patientRecordingConsent;
+
+  return (
+    <Modal
+      open={open}
+      onClose={handleClose}
+      title={`Teleconsultation Room · ${tc.roomCode} (${tc.scheduledDate} ${tc.slotTime})`}
+      maxWidthClass="max-w-7xl"
+    >
+      <div className="space-y-4">
+        {/* Mandatory Mock Room Disclosure Banner */}
+        <div className="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-bold">{providerInfo.providerName}</span> — {providerInfo.notice}
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <StatusChip
+              tone={tc.status === 'in_consultation' ? 'blue' : tc.status === 'completed' ? 'green' : 'amber'}
+              label={tc.status.replace('_', ' ')}
+            />
+            <StatusChip
+              tone={tc.paymentStatus === 'paid' ? 'green' : 'red'}
+              label={`Fee ${formatINR(tc.feePaise)} (${tc.paymentStatus})`}
+            />
+          </div>
+        </div>
+
+        {/* PATIENT PRE-CONSULT CONSENT SCREEN */}
+        {participantRole === 'patient' && !tc.preConsultConsent && (
+          <div className="rounded-xl border border-[#12D9FF] bg-slate-50 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-[#020B2D] flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-[#020B2D]" />
+                Pre-Consultation Informed Consent (Required Before Every Video Visit)
+              </h3>
+              <Select
+                label="Consent Language"
+                value={consentLang}
+                onChange={(e) => setConsentLang(e.target.value as LanguageCode)}
+                options={[
+                  { value: 'en', label: 'English' },
+                  { value: 'hi', label: 'हिन्दी (Hindi)' },
+                  { value: 'gu', label: 'ગુજરાતી (Gujarati)' },
+                ]}
+              />
+            </div>
+
+            <div className="rounded-lg border border-slate-200 bg-white p-3.5 text-xs text-slate-700 space-y-1.5">
+              <div className="font-mono text-[11px] text-slate-500">Version: v1.0-TELE-2026 · {tc.doctorName} ({tc.departmentName})</div>
+              {consentLang === 'en' && (
+                <p>
+                  I understand this is a remote video teleconsultation with {tc.doctorName}. Physical examination is limited over video. In case of chest pain, breathlessness, altered consciousness, or acute trauma, I will immediately visit the nearest Emergency Room (ER).
+                </p>
+              )}
+              {consentLang === 'hi' && (
+                <p>
+                  मैं समझता/समझती हूँ कि यह {tc.doctorName} के साथ वीडियो परामर्श है। वीडियो पर शारीरिक जांच सीमित होती है। सीने में दर्द, सांस फूलने या गंभीर आपात स्थिति में मैं तुरंत नजदीकी इमरजेंसी (ER) जाऊँगा/जाऊँगी।
+                </p>
+              )}
+              {consentLang === 'gu' && (
+                <p>
+                  હું સમજું છું કે આ {tc.doctorName} સાથે વિડિયો ટેલિકન્સલ્ટેશન છે. વિડિયો પર શારીરિક તપાસ મર્યાદિત હોય છે. છાતીમાં દુખાવો, શ્વાસની તકલીફ અથવા તાત્કાલિક સ્થિતિમાં હું તરત જ નજીકની ઇમરજન્સી (ER) ની મુલાકાત લઈશ.
+                </p>
+              )}
+            </div>
+
+            <label className="flex items-center gap-2 text-xs font-semibold text-[#020B2D] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={consentChecked}
+                onChange={(e) => setConsentChecked(e.target.checked)}
+                className="h-4 w-4 accent-[#020B2D]"
+              />
+              I accept the pre-consultation telemedicine consent for {tc.patientName} ({tc.patientUhid}).
+            </label>
+
+            <div className="flex items-center justify-between gap-3">
+              {tc.paymentStatus !== 'paid' && (
+                <span className="text-xs font-semibold text-red-700">
+                  Pre-visit payment of {formatINR(tc.feePaise)} is pending. Pay in Patient Portal Bills before joining.
+                </span>
+              )}
+              <Button variant="primary" onClick={handleConsentAndJoin} disabled={!consentChecked}>
+                Accept Consent &amp; Enter Waiting Room
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {/* PATIENT BOOKED WITH CONSENT ALREADY CAPTURED -> ENTER WAITING ROOM */}
+        {participantRole === 'patient' && tc.preConsultConsent && tc.status === 'booked' && (
+          <div className="rounded-xl border border-slate-200 bg-white p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-xs text-slate-700">
+              Consent accepted ({tc.preConsultConsent.version}, {tc.preConsultConsent.language.toUpperCase()} at{' '}
+              {formatISTDateTime(tc.preConsultConsent.acceptedAt)}). Click below to enter the video waiting room.
+            </div>
+            <Button variant="primary" onClick={handlePatientRejoin}>
+              Enter Waiting Room
+            </Button>
+          </div>
+        )}
+
+        {/* MAIN SPLIT LAYOUT: VIDEO STAGE + CHAT/FILES vs CLINICAL PANEL */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          {/* LEFT: VIDEO STAGE, RECORDING GATE, CHAT & FILE SHARE */}
+          <div className={`${participantRole === 'doctor' ? 'lg:col-span-6' : 'lg:col-span-12'} space-y-4`}>
+            {/* Doctor Identity Verification Gate before starting in_consultation */}
+            {participantRole === 'doctor' && (tc.status === 'booked' || tc.status === 'patient_waiting') && (
+              <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-bold text-[#020B2D] flex items-center gap-1.5">
+                    <UserCheck className="h-4 w-4 text-blue-700" />
+                    Step 1: Patient Identity Confirmation &amp; Start Call
+                  </div>
+                  <Button variant="outline" size="sm" onClick={handleDoctorReady}>
+                    Send &ldquo;Doctor is Ready&rdquo; Alert
+                  </Button>
+                </div>
+
+                {tc.status === 'booked' ? (
+                  <p className="text-xs text-slate-700">
+                    Waiting for patient to complete pre-consult consent and join waiting room. You may send a &ldquo;Doctor is Ready&rdquo; alert or record No-Show / Technical Failure.
+                  </p>
+                ) : (
+                  <>
+                    <div className="text-[11px] text-slate-600">
+                      Registered record: <strong>{tc.patientName}</strong> · Age <strong>{tc.patientAgeYears}</strong> · UHID{' '}
+                      <strong className="font-mono">{tc.patientUhid}</strong>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <Input
+                        label="Confirm Name"
+                        value={idName}
+                        onChange={(e) => setIdName(e.target.value)}
+                        placeholder={tc.patientName}
+                      />
+                      <Input
+                        label="Confirm Age"
+                        type="number"
+                        value={idAge}
+                        onChange={(e) => setIdAge(e.target.value)}
+                        placeholder={String(tc.patientAgeYears)}
+                      />
+                      <Input
+                        label="Confirm UHID"
+                        value={idUhid}
+                        onChange={(e) => setIdUhid(e.target.value)}
+                        placeholder={tc.patientUhid}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button variant="primary" size="sm" onClick={handleVerifyIdentityAndStart}>
+                        Confirm Identity &amp; Start Video Consultation
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          setIdName(tc.patientName);
+                          setIdAge(String(tc.patientAgeYears));
+                          setIdUhid(tc.patientUhid);
+                        }}
+                      >
+                        Auto-fill Match
+                      </Button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* Video Feed Stage (Mock WebRTC Room) */}
+            <div className="rounded-xl border border-slate-800 bg-[#020B2D] text-white p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="rounded bg-amber-400 px-2 py-0.5 text-[10px] font-bold text-[#020B2D]">
+                    MOCK VIDEO ROOM
+                  </span>
+                  <span className="font-mono text-[#12D9FF]">{tc.roomCode}</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {tc.recordingEnabled ? (
+                    <span className="inline-flex items-center gap-1 rounded bg-red-600 px-2 py-0.5 text-[11px] font-bold">
+                      <Radio className="h-3 w-3 animate-pulse" /> REC ON
+                    </span>
+                  ) : (
+                    <span className="rounded bg-white/10 px-2 py-0.5 text-[11px] text-slate-300">
+                      REC OFF (Default)
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {/* Doctor Panel */}
+                <div className="relative rounded-lg border border-white/15 bg-slate-900/90 p-3 min-h-[155px] flex flex-col justify-between">
+                  <div className="flex items-center justify-between text-[11px] text-slate-300">
+                    <span className="font-semibold text-[#12D9FF]">Doctor Feed</span>
+                    <span>{tc.doctorJoinedAt ? 'Online (Mock WebRTC)' : 'Not in room'}</span>
+                  </div>
+                  {participantRole === 'doctor' && roomState.localStreamActive ? (
+                    <video
+                      ref={localVideoRef}
+                      autoPlay
+                      muted
+                      playsInline
+                      className="my-2 h-24 w-full rounded object-cover bg-black"
+                    />
+                  ) : (
+                    <div className="my-3 flex flex-col items-center justify-center text-center">
+                      <div className="h-12 w-12 rounded-full bg-[#12D9FF]/20 border border-[#12D9FF]/50 flex items-center justify-center text-sm font-bold text-[#12D9FF]">
+                        DR
+                      </div>
+                      <div className="mt-1.5 text-xs font-bold">{tc.doctorName}</div>
+                      <div className="text-[11px] text-slate-400">{tc.departmentName}</div>
+                    </div>
+                  )}
+                  <div className="text-[10px] text-slate-400 flex items-center justify-between">
+                    <span>{participantRole === 'doctor' && roomState.cameraOff ? 'Camera OFF' : 'Simulated HD'}</span>
+                    <span>{participantRole === 'doctor' && roomState.audioMuted ? 'Muted' : 'Mic Active'}</span>
+                  </div>
+                </div>
+
+                {/* Patient Panel */}
+                <div className="relative rounded-lg border border-white/15 bg-slate-900/90 p-3 min-h-[155px] flex flex-col justify-between">
+                  <div className="flex items-center justify-between text-[11px] text-slate-300">
+                    <span className="font-semibold text-emerald-300">Patient Feed</span>
+                    <span>{tc.patientJoinedAt ? 'Online (Mock WebRTC)' : 'Waiting'}</span>
+                  </div>
+                  {participantRole === 'patient' && roomState.localStreamActive ? (
+                    <video
+                      ref={localVideoRef}
+                      autoPlay
+                      muted
+                      playsInline
+                      className="my-2 h-24 w-full rounded object-cover bg-black"
+                    />
+                  ) : (
+                    <div className="my-3 flex flex-col items-center justify-center text-center">
+                      <div className="h-12 w-12 rounded-full bg-emerald-500/20 border border-emerald-400/50 flex items-center justify-center text-sm font-bold text-emerald-300">
+                        PT
+                      </div>
+                      <div className="mt-1.5 text-xs font-bold">{tc.patientName}</div>
+                      <div className="text-[11px] text-slate-400 font-mono">{tc.patientUhid}</div>
+                    </div>
+                  )}
+                  <div className="text-[10px] text-slate-400 flex items-center justify-between">
+                    <span>{participantRole === 'patient' && roomState.cameraOff ? 'Camera OFF' : 'Simulated HD'}</span>
+                    <span>{participantRole === 'patient' && roomState.audioMuted ? 'Muted' : 'Mic Active'}</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Media Controls Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/10">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => providerRef.current?.setAudioMuted(!roomState.audioMuted)}
+                    leftIcon={roomState.audioMuted ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                    className="bg-white/10 border-white/20 text-white hover:bg-white/20"
+                  >
+                    {roomState.audioMuted ? 'Unmute' : 'Mute'}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => providerRef.current?.setCameraOff(!roomState.cameraOff)}
+                    leftIcon={roomState.cameraOff ? <VideoOff className="h-3.5 w-3.5" /> : <Video className="h-3.5 w-3.5" />}
+                    className="bg-white/10 border-white/20 text-white hover:bg-white/20"
+                  >
+                    {roomState.cameraOff ? 'Camera On' : 'Camera Off'}
+                  </Button>
+                  {!roomState.localStreamActive && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={handleEnableCameraPreview}
+                      className="bg-white/10 border-white/20 text-white hover:bg-white/20"
+                    >
+                      Test Local Cam
+                    </Button>
+                  )}
+                </div>
+
+                {/* Recording Dual-Consent Gate */}
+                <div className="flex flex-wrap items-center gap-2">
+                  {participantRole === 'patient' && (
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={tc.patientRecordingConsent}
+                        onChange={(e) => handlePatientRecordingConsent(e.target.checked)}
+                        className="accent-[#12D9FF]"
+                      />
+                      I consent to call recording
+                    </label>
+                  )}
+                  <Button
+                    variant={tc.recordingEnabled ? 'danger' : 'outline'}
+                    size="sm"
+                    onClick={handleToggleRecording}
+                    className={tc.recordingEnabled ? '' : 'bg-white/10 border-white/20 text-white hover:bg-white/20'}
+                    title={
+                      !recordingGateOpen
+                        ? 'Requires BOTH Tenant Recording Allowed setting AND explicit Patient Recording Consent'
+                        : 'Toggle call recording'
+                    }
+                  >
+                    {tc.recordingEnabled ? 'Stop Recording' : 'Start Recording'}
+                  </Button>
+                </div>
+              </div>
+
+              <div className="text-[11px] text-slate-300 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Recording Privacy Gate: Tenant Setting=<strong>{policy.recordingAllowedByTenant ? 'ON' : 'OFF'}</strong> · Patient Consent=
+                  <strong>{tc.patientRecordingConsent ? 'GRANTED' : 'MISSING'}</strong>
+                </span>
+                {participantRole === 'doctor' && (tc.status === 'in_consultation' || tc.status === 'patient_waiting' || tc.status === 'booked') && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {tc.status === 'in_consultation' && (
+                      <Button variant="primary" size="sm" onClick={() => handleOutcome('completed')}>
+                        Complete Call
+                      </Button>
+                    )}
+                    {tc.status !== 'in_consultation' && (
+                      <Button variant="outline" size="sm" onClick={() => handleOutcome('no_show')} className="bg-white/10 border-white/20 text-white">
+                        Mark No-Show
+                      </Button>
+                    )}
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      leftIcon={<PhoneOff className="h-3.5 w-3.5" />}
+                      onClick={() => handleOutcome('technical_failure')}
+                    >
+                      Tech Failure
+                    </Button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* In-Room Chat & File Share */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {/* Text Chat */}
+              <div className="rounded-xl border border-slate-200 bg-white p-3.5 flex flex-col justify-between space-y-2.5">
+                <div>
+                  <h4 className="text-xs font-bold text-[#020B2D] mb-2">In-Room Text Chat ({messages.length})</h4>
+                  <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                    {messages.length === 0 ? (
+                      <p className="text-[11px] text-slate-400">No messages yet.</p>
+                    ) : (
+                      messages.map((m) => (
+                        <div
+                          key={m.id}
+                          className={`rounded-lg p-2 text-xs ${
+                            m.senderRole === 'doctor' ? 'bg-blue-50 text-[#020B2D]' : 'bg-slate-100 text-slate-800'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between text-[10px] text-slate-500">
+                            <span className="font-bold">{m.senderName}</span>
+                            <span>{formatISTDateTime(m.sentAt)}</span>
+                          </div>
+                          <div className="mt-0.5">{m.message}</div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 pt-1">
+                  <Input
+                    value={chatText}
+                    onChange={(e) => setChatText(e.target.value)}
+                    placeholder="Type message..."
+                  />
+                  <Button variant="primary" size="sm" onClick={handleSendChat} leftIcon={<Send className="h-3.5 w-3.5" />}>
+                    Send
+                  </Button>
+                </div>
+              </div>
+
+              {/* File Share (Reports & Image metadata only — zero video storage) */}
+              <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5">
+                <h4 className="text-xs font-bold text-[#020B2D] flex items-center gap-1.5">
+                  <Paperclip className="h-3.5 w-3.5" />
+                  Share Reports &amp; Clinical Images ({sharedFiles.length})
+                </h4>
+
+                <div className="flex items-end gap-1.5">
+                  <div className="flex-1">
+                    <Select
+                      label="Attach Released Report"
+                      value={selectedReportRef}
+                      onChange={(e) => setSelectedReportRef(e.target.value)}
+                      options={[
+                        { value: '', label: 'Select lab/rad report...' },
+                        ...releasedLabReports.map((r) => ({
+                          value: `lab:${r.id}`,
+                          label: `Lab: ${r.testName} (${r.accessionNumber})`,
+                        })),
+                        ...releasedRadReports.map((r) => ({
+                          value: `rad:${r.id}`,
+                          label: `Rad: ${r.studyName} (${r.accessionNumber})`,
+                        })),
+                      ]}
+                    />
+                  </div>
+                  <Button variant="outline" size="sm" onClick={handleShareReport} disabled={!selectedReportRef}>
+                    Share
+                  </Button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <Input
+                    label="Image Title"
+                    placeholder="e.g. Skin rash photo.jpg"
+                    value={imageTitle}
+                    onChange={(e) => setImageTitle(e.target.value)}
+                  />
+                  <Input
+                    label="Notes"
+                    placeholder="Left forearm view"
+                    value={imageSummary}
+                    onChange={(e) => setImageSummary(e.target.value)}
+                  />
+                </div>
+                <Button variant="outline" size="sm" onClick={handleShareImage} disabled={!imageTitle.trim()}>
+                  Share Image Metadata
+                </Button>
+
+                <div className="space-y-1 max-h-24 overflow-y-auto">
+                  {sharedFiles.map((f) => (
+                    <div key={f.id} className="rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[11px]">
+                      <span className="font-bold text-[#020B2D]">{f.title}</span> · {f.uploadedByName}
+                      <div className="text-slate-600 truncate">{f.summary}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* RIGHT: DOCTOR CLINICAL SIDE PANEL (PINNED BANNER, ALLERGIES, VITALS, PREV NOTES, SOAP & E-RX) */}
+          {participantRole === 'doctor' && (
+            <div className="lg:col-span-6 space-y-3">
+              <PatientBanner patient={patient} />
+
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-100 p-1">
+                <div className="flex flex-wrap gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setSideTab('summary')}
+                    className={`px-3 py-1.5 rounded text-xs font-semibold cursor-pointer ${
+                      sideTab === 'summary' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    Allergies, Vitals &amp; Notes
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenSoapAndRx('soap')}
+                    className={`px-3 py-1.5 rounded text-xs font-semibold cursor-pointer ${
+                      sideTab === 'soap' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    SOAP Note (EMR)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenSoapAndRx('rx')}
+                    className={`px-3 py-1.5 rounded text-xs font-semibold cursor-pointer ${
+                      sideTab === 'rx' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    E-Prescription
+                  </button>
+                </div>
+              </div>
+
+              {sideTab === 'summary' && (
+                <div className="space-y-3 max-h-[540px] overflow-y-auto pr-1">
+                  {/* Allergies */}
+                  <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+                    <div className="text-xs font-bold text-[#020B2D] mb-1.5">Coded Allergies ({allergies.length})</div>
+                    {allergies.length === 0 ? (
+                      <p className="text-xs text-slate-500">No active allergies recorded.</p>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {allergies.map((a) => (
+                          <StatusChip key={a.id} tone="red" label={`${a.substance} (${a.severity})`} />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Latest Vitals */}
+                  <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+                    <div className="text-xs font-bold text-[#020B2D] mb-1.5">Latest Recorded Vitals</div>
+                    {latestVitals ? (
+                      <div className="grid grid-cols-3 gap-2 text-xs">
+                        <div className="rounded bg-slate-50 p-2">
+                          <div className="text-[10px] text-slate-500">BP</div>
+                          <div className="font-bold tabular-nums">{latestVitals.bpSystolic}/{latestVitals.bpDiastolic} mmHg</div>
+                        </div>
+                        <div className="rounded bg-slate-50 p-2">
+                          <div className="text-[10px] text-slate-500">Pulse / SpO2</div>
+                          <div className="font-bold tabular-nums">{latestVitals.pulseBpm} bpm · {latestVitals.spo2Percent}%</div>
+                        </div>
+                        <div className="rounded bg-slate-50 p-2">
+                          <div className="text-[10px] text-slate-500">Temp / Wt</div>
+                          <div className="font-bold tabular-nums">{latestVitals.temperatureF}°F · {latestVitals.weightKg}kg</div>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-slate-500">No prior vitals recorded.</p>
+                    )}
+                  </div>
+
+                  {/* Previous Notes */}
+                  <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-[#020B2D] flex items-center gap-1.5">
+                        <FileText className="h-3.5 w-3.5" />
+                        Previous Clinical Notes ({previousEncounters.length})
+                      </span>
+                      <Button variant="primary" size="sm" onClick={() => handleOpenSoapAndRx('soap')}>
+                        Write Teleconsult SOAP &amp; Rx
+                      </Button>
+                    </div>
+                    {previousEncounters.length === 0 ? (
+                      <p className="text-xs text-slate-500">No prior encounter notes.</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {previousEncounters.slice(0, 4).map((enc) => (
+                          <div key={enc.id} className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs space-y-1">
+                            <div className="flex items-center justify-between">
+                              <span className="font-bold text-[#020B2D]">
+                                {enc.visitDate} · {enc.doctorName}
+                              </span>
+                              <StatusChip tone={enc.status === 'signed' ? 'green' : 'amber'} label={enc.status} />
+                            </div>
+                            <div className="text-slate-700">{enc.subjective || enc.assessment || enc.plan || 'Draft encounter'}</div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {sideTab === 'soap' && emrSupport && (
+                <div className="max-h-[540px] overflow-y-auto pr-1">
+                  <SoapNotesSection
+                    encounter={emrSupport.encounter}
+                    templates={emrSupport.templates}
+                    attendingDoctors={emrSupport.attendingDoctors}
+                    onRefresh={localRefresh}
+                  />
+                </div>
+              )}
+
+              {sideTab === 'rx' && emrSupport && (
+                <div className="space-y-2 max-h-[540px] overflow-y-auto pr-1">
+                  {/* UNVERIFIED Telemedicine Policy Notice & Restricted Drug Check */}
+                  <div className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-950 flex items-start gap-2">
+                    <Lock className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-700" />
+                    <div>
+                      <strong>UNVERIFIED Telemedicine Rx Policy:</strong> Restricted schedules ({policy.restrictedDrugClasses.join(', ') || 'None'}).{' '}
+                      {policy.legalDisclaimer}
+                    </div>
+                  </div>
+                  {rxPolicyCheck && rxPolicyCheck.restrictedMatches.length > 0 && (
+                    <div className="rounded-lg border border-red-300 bg-red-50 p-2.5 text-xs text-red-900 space-y-1">
+                      <div className="font-bold flex items-center gap-1.5">
+                        <ShieldAlert className="h-4 w-4 text-red-700" />
+                        Restricted Drug Schedule Alert on Teleconsultation
+                      </div>
+                      {rxPolicyCheck.restrictedMatches.map((m, idx) => (
+                        <div key={idx} className="text-[11px]">
+                          <strong>{m.drugName}</strong> [{m.scheduleClass}]: {m.reason}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <EPrescriptionPanel
+                    encounter={emrSupport.encounter}
+                    patient={emrSupport.chart.patient}
+                    allergies={emrSupport.chart.allergies}
+                    prescriptions={emrSupport.chart.prescriptions}
+                    attendingDoctors={emrSupport.attendingDoctors}
+                    onRefresh={() => {
+                      // Link latest signed Rx onto teleconsult record
+                      const latestRx = api.emr
+                        .getPatientChart(session, tc.patientId)
+                        .prescriptions.find((p) => p.encounterId === emrSupport.encounter.id);
+                      if (latestRx && latestRx.status === 'signed') {
+                        try {
+                          api.telemedicine.linkSignedPrescription(session, tc.id, latestRx.id);
+                        } catch {
+                          // ignore
+                        }
+                      }
+                      localRefresh();
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Completed Summary */}
+        {tc.status === 'completed' && (
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-950 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="h-4 w-4 text-emerald-700" />
+              <span>
+                Teleconsultation completed · Duration: <strong>{tc.durationMinutes ?? 0} mins</strong> · Signed Rx appears automatically in Patient Portal.
+              </span>
+            </div>
+            <Button variant="outline" size="sm" onClick={handleClose}>
+              Done
+            </Button>
+          </div>
+        )}
+      </div>
+    </Modal>
+  );
+}

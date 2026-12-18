@@ -1,0 +1,60 @@
+@import "tailwindcss";
+
+:root {
+  --hms-navy: #020B2D;
+  --hms-navy-hover: #0A184D;
+  --hms-navy-soft: #0F1D4A;
+  --hms-cyan: #12D9FF;
+  --hms-cyan-soft: rgba(18, 217, 255, 0.14);
+  --hms-bg: #F5F7FA;
+  --hms-surface: #FFFFFF;
+  --hms-border: #E2E8F0;
+  --hms-text: #020B2D;
+  --hms-text-muted: #475569;
+  --hms-font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  --hms-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--hms-font-sans);
+    background-color: var(--hms-bg);
+    color: var(--hms-text);
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .font-mono {
+    font-family: var(--hms-font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Focus rings using TAQVION Cyan */
+.hms-focus:focus-visible {
+  outline: 2px solid var(--hms-cyan);
+  outline-offset: 2px;
+}
+
+/* Print styles for Letterhead, Reports, Receipts */
+@media print {
+  body {
+    background: #FFFFFF !important;
+    color: #000000 !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only-container {
+    position: static !important;
+    box-shadow: none !important;
+    border: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+}

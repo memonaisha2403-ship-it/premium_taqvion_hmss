@@ -1,0 +1,438 @@
+import type { AuditEvent } from '../types/common';
+import type { Role, User, Membership, SessionContext } from '../types/auth';
+import type {
+  Bed,
+  Branch,
+  Department,
+  Hospital,
+  NumberingConfig,
+  NumberingEntityType,
+  Tenant,
+} from '../types/tenant';
+import type { Invoice, InvoiceLine, PriceVersion, Service } from '../types/catalog';
+import type {
+  BreakGlassEvent,
+  Consent,
+  Patient,
+  PatientIdentifier,
+  PatientMergeRequest,
+} from '../types/patient';
+import type {
+  Appointment,
+  Charge,
+  DoctorLeave,
+  DoctorSchedule,
+  QueueToken,
+  Vitals,
+  WaitlistEntry,
+} from '../types/opd';
+import type {
+  AllergyRecord,
+  ClinicalDocument,
+  ClinicalOrder,
+  Encounter,
+  HealthReading,
+  LabDiagnosticResult,
+  Prescription,
+  PrescriptionTemplate,
+  ProblemListItem,
+  SpecialtyTemplate,
+  VaccinationRecord,
+} from '../types/emr';
+import type { LabQcEntry, LabReportVersion, LabTestCatalogItem, LabWorkOrder } from '../types/lis';
+import type {
+  FormularyDrug,
+  NarcoticRegisterEntry,
+  PharmacyDispense,
+  PharmacyReturn,
+  StockBatch,
+} from '../types/pharmacy';
+import type {
+  DepartmentIndent,
+  GoodsReceiptNote,
+  PurchaseOrder,
+  StockAdjustment,
+  StockTake,
+  StoreItem,
+  Vendor,
+} from '../types/store';
+import type {
+  BillingDocument,
+  CashierClosing,
+  CreditNote,
+  DepositAdvance,
+  DiscountRequest,
+  IpdStayRecord,
+  PackageMaster,
+  PaymentRecord,
+  RefundRequest,
+} from '../types/billing';
+import type { InsuranceClaim, InsurancePolicy, PayerTpaMaster } from '../types/insurance';
+import type {
+  BedTransferRequest,
+  DischargeClearanceItem,
+  DischargeSummaryDoc,
+  IpdAdmission,
+  IpdMarAdminRecord,
+  IpdMarSchedule,
+  IpdRoundNote,
+  IpdVitalIoEntry,
+  NursingCarePlan,
+  NursingRiskAssessment,
+  SbarHandover,
+} from '../types/ipd';
+import type {
+  ErEncounter,
+  IcuFlowsheetEntry,
+  News2EscalationAlert,
+  OtBooking,
+  OtRoom,
+  RadOrder,
+  RadReportTemplate,
+} from '../types/erIcuOtRad';
+import type {
+  AmbulanceTrip,
+  AmbulanceVehicle,
+  BiomedAsset,
+  BiomedBreakdown,
+  BiomedServiceLog,
+  BloodCrossmatch,
+  BloodDonor,
+  BloodUnit,
+  BmwLog,
+  ControlledDocument,
+  CssdCycle,
+  CssdSet,
+  DietOrder,
+  FacilityTicket,
+  GrievanceTicket,
+  HaiCase,
+  HandHygieneAudit,
+  HkTask,
+  HrAttendanceRecord,
+  HrEmployee,
+  HrLeaveRequest,
+  HrPayrollRun,
+  HrRosterShift,
+  LinenLog,
+  MortuaryRecord,
+  QualityChecklist,
+  QualityIncident,
+  QualityIndicator,
+  TransfusionReaction,
+} from '../types/support';
+import type {
+  AiInteractionLog,
+  OtpChallenge,
+  PatientPortalPreferences,
+  ScheduledReportConfig,
+  TenantAiConfig,
+} from '../types/step9';
+import type {
+  TeleconsultChatMessage,
+  TeleconsultNotification,
+  TeleconsultPolicyConfig,
+  TeleconsultSchedule,
+  TeleconsultSession,
+  TeleconsultSharedFile,
+} from '../types/telemedicine';
+import type {
+  AbdmCareContext,
+  AbdmConsentArtefact,
+  DpdpBreachRecord,
+  DpdpPrincipalRequest,
+  DpdpRetentionRule,
+  OfflineQueueItem,
+} from '../types/compliance';
+import { getStorageAdapter } from './storage';
+import { buildSeedDatabase } from './seed';
+
+export const DB_STORAGE_KEY = 'taqvion_hms_db_v11';
+export const SESSION_STORAGE_KEY = 'taqvion_hms_session_v1';
+export const OPD_BROADCAST_CHANNEL = 'taqvion_hms_opd_sync';
+
+export interface HmsDatabase {
+  schemaVersion: number;
+  auditSequence: number;
+  tenants: Tenant[];
+  hospitals: Hospital[];
+  branches: Branch[];
+  departments: Department[];
+  beds: Bed[];
+  roles: Role[];
+  users: User[];
+  memberships: Membership[];
+  services: Service[];
+  priceVersions: PriceVersion[];
+  invoices: Invoice[];
+  invoiceLines: InvoiceLine[];
+  numberingConfigs: NumberingConfig[];
+  patients: Patient[];
+  patientIdentifiers: PatientIdentifier[];
+  consents: Consent[];
+  mergeRequests: PatientMergeRequest[];
+  doctorSchedules: DoctorSchedule[];
+  doctorLeaves: DoctorLeave[];
+  appointments: Appointment[];
+  waitlist: WaitlistEntry[];
+  queueTokens: QueueToken[];
+  vitals: Vitals[];
+  charges: Charge[];
+  specialtyTemplates: SpecialtyTemplate[];
+  encounters: Encounter[];
+  allergies: AllergyRecord[];
+  problems: ProblemListItem[];
+  vaccinations: VaccinationRecord[];
+  healthReadings: HealthReading[];
+  clinicalOrders: ClinicalOrder[];
+  prescriptions: Prescription[];
+  prescriptionTemplates: PrescriptionTemplate[];
+  clinicalDocuments: ClinicalDocument[];
+  labResults: LabDiagnosticResult[];
+  labTestCatalog: LabTestCatalogItem[];
+  labWorkOrders: LabWorkOrder[];
+  labReportVersions: LabReportVersion[];
+  labQcEntries: LabQcEntry[];
+  formularyDrugs: FormularyDrug[];
+  stockBatches: StockBatch[];
+  pharmacyDispenses: PharmacyDispense[];
+  pharmacyReturns: PharmacyReturn[];
+  narcoticRegister: NarcoticRegisterEntry[];
+  vendors: Vendor[];
+  storeItems: StoreItem[];
+  indents: DepartmentIndent[];
+  purchaseOrders: PurchaseOrder[];
+  grns: GoodsReceiptNote[];
+  stockAdjustments: StockAdjustment[];
+  stockTakes: StockTake[];
+  billingDocuments: BillingDocument[];
+  paymentRecords: PaymentRecord[];
+  deposits: DepositAdvance[];
+  creditNotes: CreditNote[];
+  discountRequests: DiscountRequest[];
+  refundRequests: RefundRequest[];
+  packages: PackageMaster[];
+  cashierClosings: CashierClosing[];
+  ipdStays: IpdStayRecord[];
+  payers: PayerTpaMaster[];
+  insurancePolicies: InsurancePolicy[];
+  insuranceClaims: InsuranceClaim[];
+  ipdAdmissions: IpdAdmission[];
+  bedTransfers: BedTransferRequest[];
+  ipdRoundNotes: IpdRoundNote[];
+  nursingCarePlans: NursingCarePlan[];
+  ipdVitalsIo: IpdVitalIoEntry[];
+  marSchedules: IpdMarSchedule[];
+  marAdminRecords: IpdMarAdminRecord[];
+  nursingRiskAssessments: NursingRiskAssessment[];
+  sbarHandovers: SbarHandover[];
+  dischargeClearances: DischargeClearanceItem[];
+  dischargeSummaries: DischargeSummaryDoc[];
+  erEncounters: ErEncounter[];
+  icuFlowsheets: IcuFlowsheetEntry[];
+  news2Alerts: News2EscalationAlert[];
+  otRooms: OtRoom[];
+  otBookings: OtBooking[];
+  radReportTemplates: RadReportTemplate[];
+  radOrders: RadOrder[];
+  bloodDonors: BloodDonor[];
+  bloodUnits: BloodUnit[];
+  bloodCrossmatches: BloodCrossmatch[];
+  transfusionReactions: TransfusionReaction[];
+  cssdSets: CssdSet[];
+  cssdCycles: CssdCycle[];
+  dietOrders: DietOrder[];
+  hkTasks: HkTask[];
+  linenLogs: LinenLog[];
+  bmwLogs: BmwLog[];
+  facilityTickets: FacilityTicket[];
+  biomedAssets: BiomedAsset[];
+  biomedServiceLogs: BiomedServiceLog[];
+  biomedBreakdowns: BiomedBreakdown[];
+  ambulanceVehicles: AmbulanceVehicle[];
+  ambulanceTrips: AmbulanceTrip[];
+  mortuaryRecords: MortuaryRecord[];
+  haiCases: HaiCase[];
+  handHygieneAudits: HandHygieneAudit[];
+  qualityIndicators: QualityIndicator[];
+  qualityIncidents: QualityIncident[];
+  qualityChecklists: QualityChecklist[];
+  controlledDocuments: ControlledDocument[];
+  grievanceTickets: GrievanceTicket[];
+  hrEmployees: HrEmployee[];
+  hrRosterShifts: HrRosterShift[];
+  hrAttendance: HrAttendanceRecord[];
+  hrLeaves: HrLeaveRequest[];
+  hrPayrollRuns: HrPayrollRun[];
+  aiFeatureConfigs: TenantAiConfig[];
+  aiInteractionLogs: AiInteractionLog[];
+  scheduledReports: ScheduledReportConfig[];
+  patientPortalPrefs: PatientPortalPreferences[];
+  otpChallenges: OtpChallenge[];
+  teleconsultSchedules: TeleconsultSchedule[];
+  teleconsultPolicies: TeleconsultPolicyConfig[];
+  teleconsultSessions: TeleconsultSession[];
+  teleconsultMessages: TeleconsultChatMessage[];
+  teleconsultSharedFiles: TeleconsultSharedFile[];
+  teleconsultNotifications: TeleconsultNotification[];
+  abdmCareContexts: AbdmCareContext[];
+  abdmConsentArtefacts: AbdmConsentArtefact[];
+  dpdpRequests: DpdpPrincipalRequest[];
+  dpdpBreachLogs: DpdpBreachRecord[];
+  dpdpRetentionRules: DpdpRetentionRule[];
+  offlineSyncQueue: OfflineQueueItem[];
+  breakGlassEvents: BreakGlassEvent[];
+  auditEvents: AuditEvent[];
+}
+
+let cachedDb: HmsDatabase | null = null;
+
+export function broadcastOpdSync(): void {
+  if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
+    try {
+      const ch = new BroadcastChannel(OPD_BROADCAST_CHANNEL);
+      ch.postMessage({ type: 'sync', ts: Date.now() });
+      ch.close();
+    } catch {
+      // ignore in restricted environments
+    }
+  }
+}
+
+export function getDb(): HmsDatabase {
+  if (cachedDb) {
+    return cachedDb;
+  }
+  const storage = getStorageAdapter();
+  const raw = storage.getItem(DB_STORAGE_KEY);
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as HmsDatabase;
+      if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
+        cachedDb = parsed;
+        return cachedDb;
+      }
+    } catch {
+      // Fall back to fresh seed if corrupted
+    }
+  }
+  cachedDb = buildSeedDatabase();
+  persistDb(cachedDb);
+  return cachedDb;
+}
+
+export function persistDb(db: HmsDatabase): void {
+  cachedDb = db;
+  getStorageAdapter().setItem(DB_STORAGE_KEY, JSON.stringify(db));
+  broadcastOpdSync();
+}
+
+export function resetDbToSeed(): HmsDatabase {
+  const fresh = buildSeedDatabase();
+  persistDb(fresh);
+  return fresh;
+}
+
+export function clearDbCache(): void {
+  cachedDb = null;
+}
+
+export function generateId(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  const ts = Date.now().toString(36);
+  return `${prefix}-${ts}-${rand}`;
+}
+
+export function allocateNumber(
+  db: HmsDatabase,
+  tenantId: string,
+  branchId: string,
+  entityType: NumberingEntityType,
+  actorId: string
+): string {
+  let cfg = db.numberingConfigs.find(
+    (c) =>
+      c.tenantId === tenantId &&
+      c.branchId === branchId &&
+      c.entityType === entityType &&
+      c.deletedAt === null
+  );
+  if (!cfg) {
+    const branch = db.branches.find(
+      (b) => b.id === branchId && b.tenantId === tenantId && b.deletedAt === null
+    );
+    if (!branch) {
+      throw new Error(`Numbering config missing for ${entityType} on branch ${branchId}`);
+    }
+    const prefixMap: Record<NumberingEntityType, string> = {
+      uhid: branch.code,
+      bill: `INV-${branch.code}`,
+      opd_bill: `OPD-${branch.code}`,
+      pharm_bill: `PHB-${branch.code}`,
+      lab_bill: `LBB-${branch.code}`,
+      ipd_bill: `IPB-${branch.code}`,
+      receipt: `RCPT-${branch.code}`,
+      credit_note: `CN-${branch.code}`,
+      refund: `REF-${branch.code}`,
+      cashier_close: `CLS-${branch.code}`,
+      claim: `CLM-${branch.code}`,
+      lab_accession: `LAB-${branch.code}`,
+      ipd: `IPD-${branch.code}`,
+      er: `ER-${branch.code}`,
+      ot: `OT-${branch.code}`,
+      rad: `RAD-${branch.code}`,
+      bb_unit: `BB-${branch.code}`,
+      cssd_cycle: `CSSD-${branch.code}`,
+      hk_task: `HK-${branch.code}`,
+      amb_trip: `AMB-${branch.code}`,
+      mortuary: `MORT-${branch.code}`,
+      grievance: `GRV-${branch.code}`,
+      payroll: `PAY-${branch.code}`,
+    };
+    const ts = new Date().toISOString();
+    cfg = {
+      id: generateId('num'),
+      tenantId,
+      hospitalId: branch.hospitalId,
+      branchId,
+      entityType,
+      prefix: prefixMap[entityType],
+      financialYear: '2026-27',
+      padding: 5,
+      nextSequence: 1,
+      createdAt: ts,
+      createdBy: actorId,
+      updatedAt: ts,
+      updatedBy: actorId,
+      version: 1,
+      deletedAt: null,
+    };
+    db.numberingConfigs.push(cfg);
+  }
+  const seq = cfg.nextSequence;
+  cfg.nextSequence += 1;
+  cfg.version += 1;
+  cfg.updatedAt = new Date().toISOString();
+  cfg.updatedBy = actorId;
+  const padded = String(seq).padStart(cfg.padding, '0');
+  return `${cfg.prefix}/${cfg.financialYear}/${padded}`;
+}
+
+export function getStoredSession(): SessionContext | null {
+  const raw = getStorageAdapter().getItem(SESSION_STORAGE_KEY);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as SessionContext;
+  } catch {
+    return null;
+  }
+}
+
+export function saveStoredSession(session: SessionContext | null): void {
+  const storage = getStorageAdapter();
+  if (!session) {
+    storage.removeItem(SESSION_STORAGE_KEY);
+    return;
+  }
+  storage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+}

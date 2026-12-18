@@ -1,0 +1,462 @@
+import { NotFoundError, ValidationError } from '../types/common';
+import type { SessionContext } from '../types/auth';
+import type {
+  HrAttendanceRecord,
+  HrEmployee,
+  HrLeaveRequest,
+  HrPayrollLine,
+  HrPayrollRun,
+  HrRosterShift,
+} from '../types/support';
+import { allocateNumber, generateId, getDb, persistDb } from './store';
+import { assertTenantScope, filterTenantRecords, recordAudit, requirePermission } from './guard';
+import { nowISO } from '../utils/format';
+
+export type LicenceComplianceStatus = 'valid' | 'grace_period' | 'expired_blocked' | 'not_required';
+
+export function getLicenceCompliance(
+  emp: Pick<HrEmployee, 'licenceExpiryDate' | 'graceDays'>,
+  targetDateStr?: string
+): { status: LicenceComplianceStatus; daysPastExpiry: number } {
+  if (!emp.licenceExpiryDate) {
+    return { status: 'not_required', daysPastExpiry: 0 };
+  }
+  const refDate = (targetDateStr || nowISO().slice(0, 10)).slice(0, 10);
+  const expMs = new Date(`${emp.licenceExpiryDate}T00:00:00Z`).getTime();
+  const refMs = new Date(`${refDate}T00:00:00Z`).getTime();
+  const daysPastExpiry = Math.floor((refMs - expMs) / 86400000);
+  if (daysPastExpiry <= 0) {
+    return { status: 'valid', daysPastExpiry };
+  }
+  if (daysPastExpiry <= (emp.graceDays ?? 15)) {
+    return { status: 'grace_period', daysPastExpiry };
+  }
+  return { status: 'expired_blocked', daysPastExpiry };
+}
+
+export const hrPayrollApi = {
+  getWorkspace(session: SessionContext) {
+    const db = getDb();
+    requirePermission(db, session, 'hr_payroll.view', 'hr_payroll');
+    const today = nowISO().slice(0, 10);
+    const employees = filterTenantRecords(session, db.hrEmployees)
+      .filter((e) => e.branchId === session.branchId)
+      .map((e) => ({
+        ...e,
+        licenceCompliance: getLicenceCompliance(e, today),
+      }));
+    const rosters = filterTenantRecords(session, db.hrRosterShifts)
+      .filter((r) => r.branchId === session.branchId)
+      .sort((a, b) => b.shiftDate.localeCompare(a.shiftDate));
+    const attendance = filterTenantRecords(session, db.hrAttendance)
+      .filter((a) => a.branchId === session.branchId)
+      .sort((a, b) => b.date.localeCompare(a.date));
+    const leaves = filterTenantRecords(session, db.hrLeaves)
+      .filter((l) => l.branchId === session.branchId)
+      .sort((a, b) => b.fromDate.localeCompare(a.fromDate));
+    const payrollRuns = filterTenantRecords(session, db.hrPayrollRuns)
+      .filter((p) => p.branchId === session.branchId)
+      .sort((a, b) => b.month.localeCompare(a.month));
+    return { employees, rosters, attendance, leaves, payrollRuns };
+  },
+
+  addEmployee(
+    session: SessionContext,
+    input: {
+      fullName: string;
+      roleTitle: string;
+      department: string;
+      mobile: string;
+      email: string;
+      linkedUserId?: string;
+      basicSalaryPaise: number;
+      hraPaise: number;
+      allowancesPaise: number;
+      pfApplicable: boolean;
+      esicApplicable: boolean;
+      professionalTaxPaise: number;
+      revenueSharePercent: number;
+      licenceType?: string;
+      licenceNumber?: string;
+      licenceExpiryDate?: string;
+      graceDays?: number;
+    }
+  ): HrEmployee {
+    const db = getDb();
+    requirePermission(db, session, 'hr_payroll.create', 'hr_payroll');
+    if (!input.fullName.trim() || !input.roleTitle.trim()) {
+      throw new ValidationError('Employee full name and designation are required.');
+    }
+    const ts = nowISO();
+    const seq = db.hrEmployees.filter((e) => e.tenantId === session.tenantId).length + 1;
+    const emp: HrEmployee = {
+      id: generateId('emp'),
+      tenantId: session.tenantId,
+      hospitalId: session.hospitalId,
+      branchId: session.branchId,
+      employeeCode: `EMP-${String(seq).padStart(4, '0')}`,
+      fullName: input.fullName.trim(),
+      roleTitle: input.roleTitle.trim(),
+      department: input.department.trim() || 'Clinical',
+      mobile: input.mobile.trim() || '9825000000',
+      email: input.email.trim(),
+      linkedUserId: input.linkedUserId || undefined,
+      joiningDate: ts.slice(0, 10),
+      basicSalaryPaise: Math.max(0, Math.round(input.basicSalaryPaise)),
+      hraPaise: Math.max(0, Math.round(input.hraPaise)),
+      allowancesPaise: Math.max(0, Math.round(input.allowancesPaise)),
+      pfApplicable: input.pfApplicable,
+      esicApplicable: input.esicApplicable,
+      professionalTaxPaise: Math.max(0, Math.round(input.professionalTaxPaise)),
+      revenueSharePercent: Math.max(0, Math.min(80, input.revenueSharePercent)),
+      licenceType: input.licenceType?.trim() || undefined,
+      licenceNumber: input.licenceNumber?.trim() || undefined,
+      licenceExpiryDate: input.licenceExpiryDate || undefined,
+      graceDays: input.graceDays ?? 15,
+      status: 'active',
+      createdAt: ts,
+      createdBy: session.userId,
+      updatedAt: ts,
+      updatedBy: session.userId,
+      version: 1,
+      deletedAt: null,
+    };
+    db.hrEmployees.unshift(emp);
+    persistDb(db);
+    return emp;
+  },
+
+  renewLicence(session: SessionContext, employeeId: string, newExpiryDate: string, licenceNumber?: string): HrEmployee {
+    const db = getDb();
+    requirePermission(db, session, 'hr_payroll.update', 'hr_payroll');
+    const emp = db.hrEmployees.find((e) => e.id === employeeId && e.deletedAt === null);
+    if (!emp) throw new NotFoundError('Employee not found.');
+    assertTenantScope(db, session, emp.tenantId, 'hr_payroll', emp.id);
+    emp.licenceExpiryDate = newExpiryDate;
+    if (licenceNumber?.trim()) emp.licenceNumber = licenceNumber.trim();
+    emp.updatedAt = nowISO();
+    emp.version += 1;
+    persistDb(db);
+    return emp;
+  },
+
+  scheduleShift(
+    session: SessionContext,
+    input: { employeeId: string; shiftDate: string; shiftCode: HrRosterShift['shiftCode'] }
+  ): HrRosterShift {
+    const db = getDb();
+    requirePermission(db, session, 'hr_payroll.create', 'hr_payroll');
+    const emp = db.hrEmployees.find((e) => e.id === input.employeeId && e.deletedAt === null);
+    if (!emp) throw new NotFoundError('Employee not found.');
+    assertTenantScope(db, session, emp.tenantId, 'hr_payroll', emp.id);
+
+    const compliance = getLicenceCompliance(emp, input.shiftDate);
+    if (compliance.status === 'expired_blocked') {
+      throw new ValidationError(
+        `Scheduling blocked: ${emp.fullName}'s ${emp.licenceType ?? 'professional licence'} expired ${compliance.daysPastExpiry} days ago (exceeded ${emp.graceDays}-day grace period).`
+      );
+    }
+
+    const dup = db.hrRosterShifts.some(
+      (r) =>
+        r.tenantId === session.tenantId &&
+        r.employeeId === emp.id &&
+        r.shiftDate === input.shiftDate &&
+        r.shiftCode === input.shiftCode &&
+        r.deletedAt === null
+    );
+    if (dup) {
+      throw new ValidationError(`${emp.fullName} is already scheduled for ${input.shiftCode} on ${input.shiftDate}.`);
+    }
+
+    const ts = nowISO();
+    const shift: HrRosterShift = {
+      id: generateId('ros'),
+      tenantId: session.tenantId,
+      hospitalId: session.hospitalId,
+      branchId: session.branchId,
+      employeeId: emp.id,
+      employeeCode: emp.employeeCode,
+      employeeName: emp.fullName,
+      department: emp.department,
+      shiftDate: input.shiftDate,
+      shiftCode: input.shiftCode,
+      status: 'scheduled',
+      createdAt: ts,
+      createdBy: session.userId,
+      updatedAt: ts,
+      updatedBy: session.userId,
+      version: 1,
+      deletedAt: null,
+    };
+    db.hrRosterShifts.unshift(shift);
+    persistDb(db);
+    return shift;
+  },
+
+  importAttendanceCsv(
+    session: SessionContext,
+    csvText: string
+  ): { importedCount: number; skippedLines: string[] } {
+    const db = getDb();
+    requirePermission(db, session, 'hr_payroll.update', 'hr_payroll');
+    const lines = csvText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) throw new ValidationError('CSV content is empty.');
+
+    let importedCount = 0;
+    const skippedLines: string[] = [];
+    const ts = nowISO();
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (i === 0 && line.toLowerCase().startsWith('employeecode')) continue;
+      const [empCodeRaw, dateRaw, statusRaw, hoursRaw] = line.split(',').map((s) => s.trim());
+      const emp = db.hrEmployees.find(
+        (e) =>
+          e.tenantId === session.tenantId &&
+          e.employeeCode.toUpperCase() === (empCodeRaw || '').toUpperCase() &&
+          e.deletedAt === null
+      );
+      if (!emp || !/^\d{4}-\d{2}-\d{2}$/.test(dateRaw || '')) {
+        skippedLines.push(line);
+        continue;
+      }
+      const st = (statusRaw || 'present').toLowerCase() as HrAttendanceRecord['status'];
+      const validSt: HrAttendanceRecord['status'] = ['present', 'absent', 'half_day', 'leave'].includes(st)
+        ? st
+        : 'present';
+      const hours = Number(hoursRaw) || (validSt === 'present' ? 8 : validSt === 'half_day' ? 4 : 0);
+
+      const existing = db.hrAttendance.find(
+        (a) => a.tenantId === session.tenantId && a.employeeId === emp.id && a.date === dateRaw && a.deletedAt === null
+      );
+      if (existing) {
+        existing.status = validSt;
+        existing.hoursWorked = hours;
+        existing.updatedAt = ts;
+      } else {
+        db.hrAttendance.unshift({
+          id: generateId('att'),
+          tenantId: session.tenantId,
+          hospitalId: session.hospitalId,
+          branchId: session.branchId,
+          employeeId: emp.id,
+          employeeCode: emp.employeeCode,
+          employeeName: emp.fullName,
+          date: dateRaw,
+          status: validSt,
+          hoursWorked: hours,
+          source: 'csv_import',
+          createdAt: ts,
+          createdBy: session.userId,
+          updatedAt: ts,
+          updatedBy: session.userId,
+          version: 1,
+          deletedAt: null,
+        });
+      }
+      importedCount += 1;
+    }
+
+    if (importedCount > 0) {
+      recordAudit(db, session, {
+        action: 'update',
+        resource: 'hr_payroll',
+        recordId: session.branchId,
+        summary: `Imported ${importedCount} attendance CSV record(s)`,
+      });
+      persistDb(db);
+    }
+    return { importedCount, skippedLines };
+  },
+
+  applyLeave(
+    session: SessionContext,
+    input: {
+      employeeId: string;
+      leaveType: HrLeaveRequest['leaveType'];
+      fromDate: string;
+      toDate: string;
+      days: number;
+      reason: string;
+    }
+  ): HrLeaveRequest {
+    const db = getDb();
+    requirePermission(db, session, 'hr_payroll.create', 'hr_payroll');
+    const emp = db.hrEmployees.find((e) => e.id === input.employeeId && e.deletedAt === null);
+    if (!emp) throw new NotFoundError('Employee not found.');
+    assertTenantScope(db, session, emp.tenantId, 'hr_payroll', emp.id);
+    const ts = nowISO();
+    const lv: HrLeaveRequest = {
+      id: generateId('lv'),
+      tenantId: session.tenantId,
+      hospitalId: session.hospitalId,
+      branchId: session.branchId,
+      employeeId: emp.id,
+      employeeName: emp.fullName,
+      leaveType: input.leaveType,
+      fromDate: input.fromDate,
+      toDate: input.toDate,
+      days: Math.max(1, input.days),
+      reason: input.reason.trim(),
+      status: 'pending',
+      createdAt: ts,
+      createdBy: session.userId,
+      updatedAt: ts,
+      updatedBy: session.userId,
+      version: 1,
+      deletedAt: null,
+    };
+    db.hrLeaves.unshift(lv);
+    persistDb(db);
+    return lv;
+  },
+
+  decideLeave(session: SessionContext, leaveId: string, approve: boolean): HrLeaveRequest {
+    const db = getDb();
+    requirePermission(db, session, 'hr_payroll.approve', 'hr_payroll');
+    const lv = db.hrLeaves.find((l) => l.id === leaveId && l.deletedAt === null);
+    if (!lv) throw new NotFoundError('Leave request not found.');
+    assertTenantScope(db, session, lv.tenantId, 'hr_payroll', lv.id);
+    const ts = nowISO();
+    lv.status = approve ? 'approved' : 'rejected';
+    lv.reviewedByName = session.userName;
+    lv.reviewedAt = ts;
+    lv.updatedAt = ts;
+    persistDb(db);
+    return lv;
+  },
+
+  runPayroll(session: SessionContext, month: string): HrPayrollRun {
+    const db = getDb();
+    requirePermission(db, session, 'hr_payroll.create', 'hr_payroll');
+    if (!/^\d{4}-\d{2}$/.test(month)) {
+      throw new ValidationError('Payroll month must be in YYYY-MM format.');
+    }
+    const existing = db.hrPayrollRuns.find(
+      (r) => r.tenantId === session.tenantId && r.branchId === session.branchId && r.month === month && r.deletedAt === null
+    );
+    if (existing) {
+      throw new ValidationError(`Payroll run ${existing.runNumber} already exists for ${month}.`);
+    }
+
+    const employees = filterTenantRecords(session, db.hrEmployees).filter(
+      (e) => e.branchId === session.branchId && e.status === 'active'
+    );
+    const ts = nowISO();
+    const runNumber = allocateNumber(db, session.tenantId, session.branchId, 'payroll', session.userId);
+
+    const lines: HrPayrollLine[] = employees.map((emp) => {
+      const monthAtt = db.hrAttendance.filter(
+        (a) => a.tenantId === session.tenantId && a.employeeId === emp.id && a.date.startsWith(month)
+      );
+      const absentCount = monthAtt.filter((a) => a.status === 'absent').length;
+      const halfCount = monthAtt.filter((a) => a.status === 'half_day').length;
+      const lopDays = absentCount + halfCount * 0.5;
+      const daysPresent = Math.max(0, 30 - lopDays);
+      const factor = daysPresent / 30;
+
+      const basicPaise = Math.round(emp.basicSalaryPaise * factor);
+      const hraPaise = Math.round(emp.hraPaise * factor);
+      const allowancesPaise = Math.round(emp.allowancesPaise * factor);
+
+      // Doctor revenue share computed from branch patient charges attributed to linkedUserId
+      let revenueSharePaise = 0;
+      if (emp.revenueSharePercent > 0 && emp.linkedUserId) {
+        const docChargesTotal = db.charges
+          .filter(
+            (c) =>
+              c.tenantId === session.tenantId &&
+              c.doctorId === emp.linkedUserId &&
+              c.deletedAt === null
+          )
+          .reduce((sum, c) => sum + c.totalPaise, 0);
+        revenueSharePaise = Math.round((docChargesTotal * emp.revenueSharePercent) / 100);
+      }
+
+      const grossPaise = basicPaise + hraPaise + allowancesPaise + revenueSharePaise;
+      const epfPaise = emp.pfApplicable ? Math.min(180000, Math.round(basicPaise * 0.12)) : 0;
+      const esicPaise = emp.esicApplicable && grossPaise <= 2100000 ? Math.round(grossPaise * 0.0075) : 0;
+      const professionalTaxPaise = grossPaise >= 1200000 ? emp.professionalTaxPaise : 0;
+      const tdsPaise = grossPaise > 8000000 ? Math.round((grossPaise - 8000000) * 0.1) : 0;
+      const netPayPaise = Math.max(0, grossPaise - (epfPaise + esicPaise + professionalTaxPaise + tdsPaise));
+
+      return {
+        employeeId: emp.id,
+        employeeCode: emp.employeeCode,
+        employeeName: emp.fullName,
+        department: emp.department,
+        daysPresent,
+        lopDays,
+        basicPaise,
+        hraPaise,
+        allowancesPaise,
+        revenueSharePaise,
+        grossPaise,
+        epfPaise,
+        esicPaise,
+        professionalTaxPaise,
+        tdsPaise,
+        netPayPaise,
+      };
+    });
+
+    const totalGrossPaise = lines.reduce((s, l) => s + l.grossPaise, 0);
+    const totalNetPaise = lines.reduce((s, l) => s + l.netPayPaise, 0);
+    const totalDeductionsPaise = totalGrossPaise - totalNetPaise;
+
+    const run: HrPayrollRun = {
+      id: generateId('payr'),
+      tenantId: session.tenantId,
+      hospitalId: session.hospitalId,
+      branchId: session.branchId,
+      runNumber,
+      month,
+      status: 'draft',
+      lines,
+      totalGrossPaise,
+      totalDeductionsPaise,
+      totalNetPaise,
+      createdAt: ts,
+      createdBy: session.userId,
+      updatedAt: ts,
+      updatedBy: session.userId,
+      version: 1,
+      deletedAt: null,
+    };
+    db.hrPayrollRuns.unshift(run);
+    recordAudit(db, session, {
+      action: 'create',
+      resource: 'hr_payroll',
+      recordId: run.id,
+      summary: `Generated Payroll Run ${run.runNumber} for ${month} (${lines.length} employees)`,
+    });
+    persistDb(db);
+    return run;
+  },
+
+  approveOrPayPayroll(session: SessionContext, runId: string, action: 'approve' | 'pay'): HrPayrollRun {
+    const db = getDb();
+    requirePermission(db, session, 'hr_payroll.approve', 'hr_payroll');
+    const run = db.hrPayrollRuns.find((r) => r.id === runId && r.deletedAt === null);
+    if (!run) throw new NotFoundError('Payroll run not found.');
+    assertTenantScope(db, session, run.tenantId, 'hr_payroll', run.id);
+    const ts = nowISO();
+    if (action === 'approve') {
+      if (run.status !== 'draft') throw new ValidationError('Only draft payroll can be approved.');
+      run.status = 'approved';
+      run.approvedByName = session.userName;
+      run.approvedAt = ts;
+    } else {
+      if (run.status !== 'approved') throw new ValidationError('Payroll must be approved before marking paid.');
+      run.status = 'paid';
+      run.paidAt = ts;
+    }
+    run.updatedAt = ts;
+    persistDb(db);
+    return run;
+  },
+};
