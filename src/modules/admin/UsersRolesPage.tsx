@@ -9,6 +9,7 @@ import {
   DataTable,
   Input,
   Modal,
+  Select,
   StatusChip,
   type DataColumn,
 } from '../../components/ui';
@@ -27,19 +28,22 @@ export function UsersRolesPage() {
   const [email, setEmail] = useState('');
   const [mobile, setMobile] = useState('');
   const [designation, setDesignation] = useState('');
+  const [branchId, setBranchId] = useState('');
+  const [departmentName, setDepartmentName] = useState('');
   const [selectedRoleIds, setSelectedRoleIds] = useState<string[]>([]);
 
   // Role matrix selection
   const [selectedRoleId, setSelectedRoleId] = useState<string>('');
 
-  const { users, roles, branches, hospitals } = useMemo(() => {
+  const { users, roles, branches, hospitals, departments } = useMemo(() => {
     void tick;
-    if (!session) return { users: [], roles: [], branches: [], hospitals: [] };
+    if (!session) return { users: [], roles: [], branches: [], hospitals: [], departments: [] };
     return {
       users: api.admin.getUsersWithMemberships(session),
       roles: can('roles.view') ? api.admin.getRoles(session) : [],
-      branches: api.admin.getBranches(session),
-      hospitals: api.admin.getHospitals(session),
+      branches: can('branches.view') ? api.admin.getBranches(session) : [],
+      hospitals: can('hospitals.view') ? api.admin.getHospitals(session) : [],
+      departments: can('departments.view') ? api.admin.getDepartments(session) : [],
     };
   }, [session, tick, can]);
 
@@ -48,6 +52,9 @@ export function UsersRolesPage() {
   const activeRole =
     roles.find((r) => r.id === selectedRoleId) ?? roles[0] ?? null;
 
+  const activeBranchId = branchId || session.branchId;
+  const branchDepts = departments.filter((d) => d.branchId === activeBranchId && d.isActive);
+
   const handleCreateUser = () => {
     try {
       api.admin.createUser(session, {
@@ -55,9 +62,10 @@ export function UsersRolesPage() {
         email,
         mobile,
         designation,
+        departmentName: departmentName || branchDepts[0]?.name || undefined,
         hospitalId: hospitals[0]?.id ?? session.hospitalId,
-        branchId: session.branchId,
-        allowedBranchIds: branches.map((b) => b.id),
+        branchId: activeBranchId,
+        allowedBranchIds: branches.length > 0 ? branches.map((b) => b.id) : [activeBranchId],
         roleIds: selectedRoleIds,
       });
       setUserModal(false);
@@ -65,6 +73,7 @@ export function UsersRolesPage() {
       setEmail('');
       setMobile('');
       setDesignation('');
+      setDepartmentName('');
       setSelectedRoleIds([]);
       setTick((x) => x + 1);
       pushToast({ variant: 'success', title: 'Staff account created (demo password: demo123)' });
@@ -300,6 +309,36 @@ export function UsersRolesPage() {
           <Input label="Work Email" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="arjun@arogyacare.in" />
           <Input label="10-Digit Mobile" required value={mobile} onChange={(e) => setMobile(e.target.value)} placeholder="9825012345" />
           <Input label="Designation" required value={designation} onChange={(e) => setDesignation(e.target.value)} placeholder="Consultant Physician" />
+          <div className="grid grid-cols-2 gap-3">
+            {branches.length > 0 && (
+              <Select
+                label="Primary Branch"
+                value={activeBranchId}
+                onChange={(e) => {
+                  const nb = e.target.value;
+                  setBranchId(nb);
+                  const depts = departments.filter((d) => d.branchId === nb && d.isActive);
+                  if (depts.length > 0) setDepartmentName(depts[0].name);
+                }}
+                options={branches.map((b) => ({ value: b.id, label: b.name }))}
+              />
+            )}
+            {branchDepts.length > 0 ? (
+              <Select
+                label="Department"
+                value={departmentName || branchDepts[0]?.name || ''}
+                onChange={(e) => setDepartmentName(e.target.value)}
+                options={branchDepts.map((d) => ({ value: d.name, label: d.name }))}
+              />
+            ) : (
+              <Input
+                label="Department"
+                value={departmentName}
+                onChange={(e) => setDepartmentName(e.target.value)}
+                placeholder="General Medicine"
+              />
+            )}
+          </div>
           <div>
             <div className="text-xs font-semibold text-[#020B2D] mb-1.5">Assign Role(s) *</div>
             <div className="grid grid-cols-2 gap-1.5 max-h-40 overflow-y-auto border border-slate-200 rounded-lg p-2">

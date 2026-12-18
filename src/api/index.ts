@@ -5,7 +5,7 @@ export { servicesApi } from './services';
 export { auditApi } from './audit';
 export { breakGlassApi } from './breakGlass';
 export { patientsApi } from './patients';
-export { opdApi } from './opd';
+export { opdApi, type RegisteredDoctorOption } from './opd';
 export { emrApi } from './emr';
 export { ordersApi } from './orders';
 export { rxApi } from './rx';

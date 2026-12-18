@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { CalendarClock, FileSpreadsheet, IndianRupee, Plus, Printer, ShieldAlert, Users } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { CalendarClock, CalendarPlus, FileSpreadsheet, IndianRupee, Plus, Printer, ShieldAlert, Users } from 'lucide-react';
 import { api, getDb } from '../../api';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
@@ -13,6 +14,7 @@ EMP-0002,${new Date().toISOString().slice(0, 10)},present,8
 EMP-0003,${new Date().toISOString().slice(0, 10)},half_day,4`;
 
 export function HrPayrollPage() {
+  const navigate = useNavigate();
   const { session, can } = useAuthStore();
   const pushToast = useToastStore((s) => s.push);
   const [tick, setTick] = useState(0);
@@ -25,10 +27,15 @@ export function HrPayrollPage() {
 
   const [eName, setEName] = useState('');
   const [eTitle, setETitle] = useState('Staff Nurse');
-  const [eDept, setEDept] = useState('Nursing');
+  const [eDept, setEDept] = useState('General Medicine');
+  const [eMobile, setEMobile] = useState('');
+  const [eEmail, setEEmail] = useState('');
+  const [eRegisterAsDoctor, setERegisterAsDoctor] = useState(false);
+  const [eLinkedUserId, setELinkedUserId] = useState('');
   const [eBasic, setEBasic] = useState('25000');
   const [eRevShare, setERevShare] = useState('0');
   const [eLicType, setELicType] = useState('GNC Nursing Council');
+  const [eLicNum, setELicNum] = useState('');
   const [eLicExp, setELicExp] = useState(new Date(Date.now() + 180 * 86400000).toISOString().slice(0, 10));
 
   const [rEmpId, setREmpId] = useState('');
@@ -42,6 +49,26 @@ export function HrPayrollPage() {
   const db = getDb();
   const ws = api.hrPayroll.getWorkspace(session);
   const hosp = db.hospitals.find((h) => h.id === session.hospitalId);
+  const branchDepts = db.departments.filter(
+    (d) =>
+      d.tenantId === session.tenantId &&
+      d.branchId === session.branchId &&
+      d.isActive &&
+      d.deletedAt === null
+  );
+  const linkedUserIds = new Set(
+    db.hrEmployees
+      .filter((e) => e.tenantId === session.tenantId && e.deletedAt === null && e.linkedUserId)
+      .map((e) => e.linkedUserId!)
+  );
+  const unlinkedTenantUsers = db.users.filter(
+    (u) =>
+      u.tenantId === session.tenantId &&
+      !u.isSuperAdmin &&
+      u.deletedAt === null &&
+      u.isActive &&
+      !linkedUserIds.has(u.id)
+  );
   const blockedStaff = ws.employees.filter((e) => e.licenceCompliance.status === 'expired_blocked');
 
   const runAction = (fn: () => void, title: string) => {
@@ -137,10 +164,34 @@ export function HrPayrollPage() {
             <tbody className="divide-y divide-slate-100">
               {ws.employees.map((e) => (
                 <tr key={e.id} className={e.licenceCompliance.status === 'expired_blocked' ? 'bg-red-50/50' : ''}>
-                  <td className="p-3 font-mono font-semibold">{e.employeeCode}</td>
+                  <td className="p-3 font-mono font-semibold">
+                    <div>{e.employeeCode}</div>
+                    <div className="mt-1">
+                      <StatusChip
+                        tone={e.status === 'active' ? 'green' : e.status === 'on_leave' ? 'amber' : 'red'}
+                        label={e.status}
+                      />
+                    </div>
+                  </td>
                   <td className="p-3">
-                    <div className="font-medium text-[#020B2D]">{e.fullName}</div>
-                    <div className="text-[11px] text-slate-500">{e.roleTitle} · {e.department}</div>
+                    <div className="font-medium text-[#020B2D] flex flex-wrap items-center gap-1.5">
+                      <span>{e.fullName}</span>
+                      {e.isDoctor && (
+                        <StatusChip
+                          tone={e.opdScheduleId && e.opdScheduleActive ? 'blue' : 'amber'}
+                          label={
+                            e.opdScheduleId
+                              ? e.opdScheduleActive
+                                ? 'OPD Scheduled'
+                                : 'OPD Paused'
+                              : 'Doctor · No OPD Schedule'
+                          }
+                        />
+                      )}
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      {e.roleTitle} · {e.department} · {e.email}
+                    </div>
                   </td>
                   <td className="p-3 font-mono text-[11px]">
                     Basic: {formatINR(e.basicSalaryPaise)}
@@ -159,7 +210,36 @@ export function HrPayrollPage() {
                       label={`${e.licenceCompliance.status} (${e.licenceExpiryDate ?? 'none'})`}
                     />
                   </td>
-                  <td className="p-3 text-right">
+                  <td className="p-3 text-right space-x-1.5">
+                    {e.isDoctor && !e.opdScheduleId && can('appointments.approve') && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        leftIcon={<CalendarPlus className="h-3.5 w-3.5" />}
+                        onClick={() => navigate('/opd/schedules')}
+                      >
+                        OPD Schedule
+                      </Button>
+                    )}
+                    {can('hr_payroll.update') && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() =>
+                          runAction(
+                            () =>
+                              api.hrPayroll.updateEmployeeStatus(
+                                session,
+                                e.id,
+                                e.status === 'active' ? 'inactive' : 'active'
+                              ),
+                            `${e.fullName} marked ${e.status === 'active' ? 'inactive' : 'active'}`
+                          )
+                        }
+                      >
+                        {e.status === 'active' ? 'Deactivate' : 'Activate'}
+                      </Button>
+                    )}
                     {can('hr_payroll.update') && e.licenceCompliance.status === 'expired_blocked' && (
                       <Button
                         size="sm"
@@ -349,19 +429,77 @@ export function HrPayrollPage() {
         </div>
       )}
 
-      <Modal open={empModal} onClose={() => setEmpModal(false)} title="Add Employee & Credential">
+      <Modal open={empModal} onClose={() => setEmpModal(false)} title="Add Employee & Credential" maxWidthClass="max-w-xl">
         <div className="space-y-3">
+          {(can('users.create') || can('users.update')) && (
+            <label className="flex items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs font-semibold text-[#020B2D] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={eRegisterAsDoctor}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setERegisterAsDoctor(checked);
+                  if (checked) {
+                    if (eTitle === 'Staff Nurse') setETitle('Consultant Specialist');
+                    if (eLicType === 'GNC Nursing Council') setELicType('NMC / State Medical Council');
+                    if (eRevShare === '0') setERevShare('15');
+                    if (eBasic === '25000') setEBasic('120000');
+                  }
+                }}
+              />
+              <span>Register / Link as Clinical Doctor (enables Doctor role &amp; OPD Schedule setup)</span>
+            </label>
+          )}
+
+          {unlinkedTenantUsers.length > 0 && (
+            <Select
+              label="Link to Existing Staff User (Optional)"
+              placeholderOption="Create new login (or leave unlinked for non-login HR staff)"
+              value={eLinkedUserId}
+              onChange={(e) => {
+                const uid = e.target.value;
+                setELinkedUserId(uid);
+                const u = unlinkedTenantUsers.find((usr) => usr.id === uid);
+                if (u) {
+                  setEName(u.fullName);
+                  setEEmail(u.email);
+                  setEMobile(u.mobile);
+                  setETitle(u.designation);
+                  if (u.departmentName) setEDept(u.departmentName);
+                }
+              }}
+              options={unlinkedTenantUsers.map((u) => ({
+                value: u.id,
+                label: `${u.fullName} (${u.email})`,
+              }))}
+            />
+          )}
+
           <div className="grid grid-cols-2 gap-3">
-            <Input label="Full Name" value={eName} onChange={(e) => setEName(e.target.value)} />
-            <Input label="Designation" value={eTitle} onChange={(e) => setETitle(e.target.value)} />
+            <Input label="Full Name" required value={eName} onChange={(e) => setEName(e.target.value)} placeholder="Dr. Arjun Deshpande" />
+            <Input label="Designation" required value={eTitle} onChange={(e) => setETitle(e.target.value)} />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <Input label="Work Email" type="email" required value={eEmail} onChange={(e) => setEEmail(e.target.value)} placeholder="doctor@arogyacare.in" />
+            <Input label="10-Digit Mobile" required value={eMobile} onChange={(e) => setEMobile(e.target.value)} placeholder="9825012345" />
           </div>
           <div className="grid grid-cols-3 gap-3">
-            <Input label="Department" value={eDept} onChange={(e) => setEDept(e.target.value)} />
+            {branchDepts.length > 0 ? (
+              <Select
+                label="Department"
+                value={eDept}
+                onChange={(e) => setEDept(e.target.value)}
+                options={branchDepts.map((d) => ({ value: d.name, label: d.name }))}
+              />
+            ) : (
+              <Input label="Department" value={eDept} onChange={(e) => setEDept(e.target.value)} />
+            )}
             <Input label="Basic Salary (₹)" type="number" value={eBasic} onChange={(e) => setEBasic(e.target.value)} />
             <Input label="Doctor Rev Share %" type="number" value={eRevShare} onChange={(e) => setERevShare(e.target.value)} />
           </div>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-3 gap-3">
             <Input label="Licence Type" value={eLicType} onChange={(e) => setELicType(e.target.value)} />
+            <Input label="Licence Number" value={eLicNum} onChange={(e) => setELicNum(e.target.value)} placeholder="GMC-12345" />
             <Input label="Licence Expiry Date" type="date" value={eLicExp} onChange={(e) => setELicExp(e.target.value)} />
           </div>
           <div className="flex justify-end gap-2 pt-2">
@@ -375,8 +513,11 @@ export function HrPayrollPage() {
                     fullName: eName,
                     roleTitle: eTitle,
                     department: eDept,
-                    mobile: '9825011199',
-                    email: `${eName.toLowerCase().replace(/\s+/g, '.')}@arogyacare.in`,
+                    mobile: eMobile,
+                    email: eEmail,
+                    branchId: session.branchId,
+                    linkedUserId: eLinkedUserId || undefined,
+                    registerAsDoctor: eRegisterAsDoctor,
                     basicSalaryPaise: basicPaise,
                     hraPaise: Math.round(basicPaise * 0.35),
                     allowancesPaise: 300000,
@@ -385,14 +526,20 @@ export function HrPayrollPage() {
                     professionalTaxPaise: 20000,
                     revenueSharePercent: Number(eRevShare),
                     licenceType: eLicType,
-                    licenceNumber: `LIC-${Date.now().toString().slice(-4)}`,
+                    licenceNumber: eLicNum.trim() || `LIC-${Date.now().toString().slice(-4)}`,
                     licenceExpiryDate: eLicExp,
                   });
                   setEmpModal(false);
-                }, 'Employee added')
+                  setEName('');
+                  setEEmail('');
+                  setEMobile('');
+                  setELinkedUserId('');
+                  setELicNum('');
+                  setERegisterAsDoctor(false);
+                }, eRegisterAsDoctor ? 'Doctor registered & linked to Users/HR' : 'Employee added')
               }
             >
-              Save Employee
+              {eRegisterAsDoctor ? 'Save & Link Doctor' : 'Save Employee'}
             </Button>
           </div>
         </div>

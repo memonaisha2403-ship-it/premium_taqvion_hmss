@@ -128,7 +128,9 @@ export function ComplianceHardeningPage() {
     const offlineQueue = api.compliance.listOfflineQueue(session);
     const patients = can('patients.view') ? api.patients.search(session, '') : [];
     const appointments = can('appointments.view') ? api.opd.listAppointments(session) : [];
-    const schedules = can('appointments.view') ? api.opd.getSchedules(session) : [];
+    const schedules = can('appointments.view')
+      ? api.opd.getBookableSchedules(session, session.branchId)
+      : [];
     const bills = can('billing.view') ? api.billing.listBills(session) : [];
     return { abdm, dpdp, offlineQueue, patients, appointments, schedules, bills };
   }, [session, can, tick]);

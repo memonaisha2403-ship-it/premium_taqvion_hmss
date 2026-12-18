@@ -110,13 +110,15 @@ export function AppointmentsOpdPage() {
     return {
       appointments: statusFilter === 'all' ? apts : apts.filter((a) => a.status === statusFilter),
       tokens: api.opd.getQueueBoard(session, selectedDate),
-      schedules: api.opd.getSchedules(session),
+      schedules: api.opd.getBookableSchedules(session, session.branchId),
       waitlist: api.opd.listWaitlist(session),
       matchingPatients: api.patients.search(session, patientQuery),
     };
   }, [session, tick, selectedDate, statusFilter, patientQuery]);
 
-  const activeDocId = bookDoctorId || schedules[0]?.doctorId || '';
+  const activeDocId = schedules.some((s) => s.doctorId === bookDoctorId)
+    ? bookDoctorId
+    : schedules[0]?.doctorId ?? '';
   const slotInfo = useMemo(() => {
     void tick;
     if (!session || !activeDocId || !bookDate) return { schedule: null, leave: null, slots: [] };
@@ -532,15 +534,32 @@ export function AppointmentsOpdPage() {
             <Select
               label="Doctor"
               value={activeDocId}
+              disabled={schedules.length === 0}
               onChange={(e) => {
                 setBookDoctorId(e.target.value);
                 setBookSlot('');
               }}
+              placeholderOption={schedules.length === 0 ? 'No active scheduled doctors in this branch' : undefined}
               options={schedules.map((s) => ({
                 value: s.doctorId,
-                label: `${s.doctorName} (${s.departmentName})`,
+                label: `${s.doctorName} (${s.departmentName} · ${s.roomNumber})`,
               }))}
             />
+            {schedules.length === 0 && can('appointments.approve') && (
+              <div className="sm:col-span-2 rounded-lg border border-amber-300 bg-amber-50 p-2.5 flex items-center justify-between gap-2 text-xs text-amber-950">
+                <span>No active Doctor OPD schedules configured for this branch.</span>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setBookModal(false);
+                    navigate('/opd/schedules');
+                  }}
+                >
+                  Open Doctor Schedules
+                </Button>
+              </div>
+            )}
             <DatePicker
               label="Appointment Date"
               value={bookDate}

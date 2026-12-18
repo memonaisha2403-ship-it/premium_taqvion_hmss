@@ -61,7 +61,7 @@ export function WaitingRoomBoardPage() {
     void tick;
     if (!session) return [];
     const tokens = api.opd.getQueueBoard(session);
-    const schedules = api.opd.getSchedules(session);
+    const schedules = api.opd.getBookableSchedules(session, session.branchId);
     return schedules.map((sch) => {
       const docTokens = tokens.filter(
         (t) => t.doctorId === sch.doctorId && t.status !== 'completed'

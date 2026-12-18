@@ -20,6 +20,15 @@ import { patientsApi } from './patients';
 import { APPOINTMENT_TRANSITIONS, assertTransition } from '../utils/stateMachine';
 import { calculateBmi } from '../utils/validation';
 import { nowISO } from '../utils/format';
+import {
+  buildRegisteredDoctors,
+  hasDoctorRole,
+  isScheduleBookable,
+  resolveDoctorActiveState,
+  type RegisteredDoctorOption,
+} from './doctorDirectory';
+
+export type { RegisteredDoctorOption };
 
 export interface SlotAvailability {
   time: string;
@@ -42,7 +51,65 @@ function formatMinutes(total: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
+function validateSessionsAndDays(
+  workingDays: DayOfWeek[],
+  sessions: { label: string; startTime: string; endTime: string }[]
+): { days: DayOfWeek[]; sessions: { label: string; startTime: string; endTime: string }[] } {
+  const validDays = new Set<DayOfWeek>(WEEKDAYS);
+  const dedupDays = [...new Set(workingDays)].filter((d) => validDays.has(d));
+  if (dedupDays.length === 0) {
+    throw new ValidationError('Select at least one working day for the OPD schedule.');
+  }
+  if (!sessions || sessions.length === 0) {
+    throw new ValidationError('Configure at least one OPD session with valid start and end times.');
+  }
+  const normalizedSessions = sessions.map((s, idx) => {
+    const label = s.label.trim() || `Session ${idx + 1}`;
+    if (!/^\d{2}:\d{2}$/.test(s.startTime) || !/^\d{2}:\d{2}$/.test(s.endTime)) {
+      throw new ValidationError(`Session "${label}" must use HH:MM 24-hour time format.`);
+    }
+    if (parseMinutes(s.startTime) >= parseMinutes(s.endTime)) {
+      throw new ValidationError(`Session "${label}" end time must be after start time.`);
+    }
+    return { label, startTime: s.startTime, endTime: s.endTime };
+  });
+  return { days: dedupDays, sessions: normalizedSessions };
+}
+
 export const opdApi = {
+  getRegisteredDoctors(
+    session: SessionContext,
+    opts?: { branchId?: string; includeInactive?: boolean }
+  ): RegisteredDoctorOption[] {
+    const db = getDb();
+    requirePermission(db, session, 'appointments.view', 'appointments');
+    return buildRegisteredDoctors(db, session.tenantId, opts);
+  },
+
+  getScheduleFormOptions(session: SessionContext) {
+    const db = getDb();
+    requirePermission(db, session, 'appointments.view', 'appointments');
+    const branches = filterTenantRecords(session, db.branches).filter((b) => b.isActive);
+    const departments = filterTenantRecords(session, db.departments).filter((d) => d.isActive);
+    const consultationServices = filterTenantRecords(session, db.services)
+      .filter((s) => s.isActive && s.category === 'consultation')
+      .map((s) => {
+        const cashPv = db.priceVersions.find(
+          (p) =>
+            p.tenantId === session.tenantId &&
+            p.serviceId === s.id &&
+            p.priceList === 'cash' &&
+            p.isCurrent &&
+            p.deletedAt === null
+        );
+        return {
+          ...s,
+          cashPricePaise: cashPv?.amountPaise ?? 0,
+        };
+      });
+    return { branches, departments, consultationServices };
+  },
+
   getSchedules(session: SessionContext, branchId?: string): DoctorSchedule[] {
     const db = getDb();
     requirePermission(db, session, 'appointments.view', 'appointments');
@@ -51,13 +118,193 @@ export const opdApi = {
     );
   },
 
+  getBookableSchedules(session: SessionContext, branchId?: string): DoctorSchedule[] {
+    const db = getDb();
+    requirePermission(db, session, 'appointments.view', 'appointments');
+    return filterTenantRecords(session, db.doctorSchedules).filter(
+      (s) => (branchId ? s.branchId === branchId : true) && isScheduleBookable(db, session.tenantId, s)
+    );
+  },
+
+  createSchedule(
+    session: SessionContext,
+    input: {
+      doctorId: string;
+      branchId: string;
+      departmentName: string;
+      roomNumber: string;
+      workingDays: DayOfWeek[];
+      sessions: { label: string; startTime: string; endTime: string }[];
+      slotLengthMinutes: number;
+      overbookLimit: number;
+      followUpFreeDays: number;
+      consultationServiceId: string;
+      isActive?: boolean;
+    }
+  ): DoctorSchedule {
+    const db = getDb();
+    requirePermission(db, session, 'appointments.approve', 'appointments');
+
+    const user = db.users.find((u) => u.id === input.doctorId && u.deletedAt === null);
+    if (!user) throw new NotFoundError('Doctor account not found.');
+    assertTenantScope(db, session, user.tenantId, 'users', user.id);
+
+    const activeState = resolveDoctorActiveState(db, session.tenantId, user.id);
+    if (!activeState.membership || !hasDoctorRole(db, session.tenantId, activeState.membership.roleIds)) {
+      throw new ValidationError(`"${user.fullName}" does not hold the Doctor clinical role.`);
+    }
+    if (!activeState.isActive) {
+      throw new ValidationError(
+        `Cannot create OPD schedule: "${user.fullName}" is currently inactive in Users or HR.`
+      );
+    }
+
+    const branch = db.branches.find((b) => b.id === input.branchId && b.deletedAt === null);
+    if (!branch) throw new NotFoundError('Branch not found.');
+    assertTenantScope(db, session, branch.tenantId, 'branches', branch.id);
+    if (!branch.isActive) {
+      throw new ValidationError(`Branch "${branch.name}" is inactive.`);
+    }
+    if (
+      activeState.membership.allowedBranchIds.length > 0 &&
+      !activeState.membership.allowedBranchIds.includes(branch.id)
+    ) {
+      throw new ValidationError(
+        `Doctor "${user.fullName}" is not assigned to branch "${branch.name}". Update branch access first.`
+      );
+    }
+
+    const dupSchedule = db.doctorSchedules.find(
+      (s) =>
+        s.tenantId === session.tenantId &&
+        s.doctorId === user.id &&
+        s.branchId === branch.id &&
+        s.deletedAt === null
+    );
+    if (dupSchedule) {
+      throw new ValidationError(
+        `An OPD schedule already exists for ${user.fullName} at ${branch.name}. Edit the existing schedule instead.`
+      );
+    }
+
+    const deptInput = input.departmentName.trim();
+    if (!deptInput) throw new ValidationError('Department is required.');
+    const branchDepts = db.departments.filter(
+      (d) =>
+        d.tenantId === session.tenantId &&
+        d.branchId === branch.id &&
+        d.isActive &&
+        d.deletedAt === null
+    );
+    const matchedDept = branchDepts.find(
+      (d) => d.name.toLowerCase() === deptInput.toLowerCase()
+    );
+    if (branchDepts.length > 0 && !matchedDept) {
+      throw new ValidationError(
+        `Department "${deptInput}" does not exist in branch "${branch.name}".`
+      );
+    }
+    const canonicalDept = matchedDept?.name ?? deptInput;
+
+    const roomNumber = input.roomNumber.trim();
+    if (!roomNumber) throw new ValidationError('Consultation room is required.');
+
+    const { days, sessions } = validateSessionsAndDays(input.workingDays, input.sessions);
+
+    if (
+      !Number.isFinite(input.slotLengthMinutes) ||
+      input.slotLengthMinutes < 5 ||
+      input.slotLengthMinutes > 120
+    ) {
+      throw new ValidationError('Slot duration must be between 5 and 120 minutes.');
+    }
+    if (
+      !Number.isFinite(input.overbookLimit) ||
+      input.overbookLimit < 0 ||
+      input.overbookLimit > 10
+    ) {
+      throw new ValidationError('Overbooking limit must be between 0 and 10.');
+    }
+    if (
+      !Number.isFinite(input.followUpFreeDays) ||
+      input.followUpFreeDays < 0 ||
+      input.followUpFreeDays > 90
+    ) {
+      throw new ValidationError('Follow-up free window must be between 0 and 90 days.');
+    }
+
+    const service = db.services.find(
+      (s) => s.id === input.consultationServiceId && s.deletedAt === null
+    );
+    if (!service) throw new NotFoundError('Consultation service not found.');
+    assertTenantScope(db, session, service.tenantId, 'services', service.id);
+    if (!service.isActive || service.category !== 'consultation') {
+      throw new ValidationError('Selected service must be an active Consultation service.');
+    }
+
+    const ts = nowISO();
+    // Keep doctor department consistent across User & linked HR Employee
+    user.departmentName = canonicalDept;
+    user.updatedAt = ts;
+    user.updatedBy = session.userId;
+    user.version += 1;
+    if (activeState.hrEmp) {
+      activeState.hrEmp.department = canonicalDept;
+      activeState.hrEmp.updatedAt = ts;
+      activeState.hrEmp.updatedBy = session.userId;
+      activeState.hrEmp.version += 1;
+    }
+
+    const sch: DoctorSchedule = {
+      id: generateId('sch'),
+      tenantId: session.tenantId,
+      hospitalId: branch.hospitalId,
+      branchId: branch.id,
+      doctorId: user.id,
+      doctorName: user.fullName,
+      departmentName: canonicalDept,
+      roomNumber,
+      workingDays: days,
+      sessions,
+      slotLengthMinutes: Math.round(input.slotLengthMinutes),
+      overbookLimit: Math.round(input.overbookLimit),
+      followUpFreeDays: Math.round(input.followUpFreeDays),
+      consultationServiceId: service.id,
+      isActive: input.isActive !== false,
+      createdAt: ts,
+      createdBy: session.userId,
+      updatedAt: ts,
+      updatedBy: session.userId,
+      version: 1,
+      deletedAt: null,
+    };
+    db.doctorSchedules.push(sch);
+    recordAudit(db, session, {
+      action: 'create',
+      resource: 'doctor_schedules',
+      recordId: sch.id,
+      summary: `Created OPD schedule for ${sch.doctorName} (${sch.departmentName}, ${branch.name}, room ${sch.roomNumber})`,
+    });
+    persistDb(db);
+    return sch;
+  },
+
   saveSchedule(
     session: SessionContext,
     scheduleId: string,
     patch: Partial<
       Pick<
         DoctorSchedule,
-        'workingDays' | 'sessions' | 'slotLengthMinutes' | 'overbookLimit' | 'followUpFreeDays' | 'roomNumber' | 'isActive'
+        | 'workingDays'
+        | 'sessions'
+        | 'slotLengthMinutes'
+        | 'overbookLimit'
+        | 'followUpFreeDays'
+        | 'roomNumber'
+        | 'isActive'
+        | 'departmentName'
+        | 'branchId'
+        | 'consultationServiceId'
       >
     >
   ): DoctorSchedule {
@@ -67,16 +314,127 @@ export const opdApi = {
     if (!sch) throw new NotFoundError('Doctor schedule not found.');
     assertTenantScope(db, session, sch.tenantId, 'doctor_schedules', scheduleId);
 
+    const activeState = resolveDoctorActiveState(db, session.tenantId, sch.doctorId);
+    if (patch.isActive === true && !activeState.isActive) {
+      throw new ValidationError(
+        `Cannot activate OPD schedule while doctor "${sch.doctorName}" is inactive in Users or HR.`
+      );
+    }
+
+    let nextBranchId = sch.branchId;
+    if (patch.branchId && patch.branchId !== sch.branchId) {
+      const branch = db.branches.find((b) => b.id === patch.branchId && b.deletedAt === null);
+      if (!branch) throw new NotFoundError('Branch not found.');
+      assertTenantScope(db, session, branch.tenantId, 'branches', branch.id);
+      if (
+        db.doctorSchedules.some(
+          (s) =>
+            s.id !== sch.id &&
+            s.tenantId === session.tenantId &&
+            s.doctorId === sch.doctorId &&
+            s.branchId === branch.id &&
+            s.deletedAt === null
+        )
+      ) {
+        throw new ValidationError(`Another schedule already exists for ${sch.doctorName} at ${branch.name}.`);
+      }
+      if (
+        activeState.membership &&
+        activeState.membership.allowedBranchIds.length > 0 &&
+        !activeState.membership.allowedBranchIds.includes(branch.id)
+      ) {
+        throw new ValidationError(
+          `Doctor "${sch.doctorName}" is not assigned to branch "${branch.name}".`
+        );
+      }
+      nextBranchId = branch.id;
+    }
+
+    let nextDept = sch.departmentName;
+    if (patch.departmentName !== undefined) {
+      const deptTrim = patch.departmentName.trim();
+      if (!deptTrim) throw new ValidationError('Department is required.');
+      const branchDepts = db.departments.filter(
+        (d) =>
+          d.tenantId === session.tenantId &&
+          d.branchId === nextBranchId &&
+          d.isActive &&
+          d.deletedAt === null
+      );
+      const matchedDept = branchDepts.find(
+        (d) => d.name.toLowerCase() === deptTrim.toLowerCase()
+      );
+      if (branchDepts.length > 0 && !matchedDept) {
+        throw new ValidationError(`Department "${deptTrim}" is not active on this branch.`);
+      }
+      nextDept = matchedDept?.name ?? deptTrim;
+    }
+
+    if (patch.consultationServiceId !== undefined) {
+      const srv = db.services.find(
+        (s) => s.id === patch.consultationServiceId && s.deletedAt === null
+      );
+      if (!srv) throw new NotFoundError('Consultation service not found.');
+      assertTenantScope(db, session, srv.tenantId, 'services', srv.id);
+      if (!srv.isActive || srv.category !== 'consultation') {
+        throw new ValidationError('Selected service must be an active Consultation service.');
+      }
+    }
+
+    if (patch.roomNumber !== undefined && !patch.roomNumber.trim()) {
+      throw new ValidationError('Consultation room is required.');
+    }
+
+    const nextDays = patch.workingDays ?? sch.workingDays;
+    const nextSessions = patch.sessions ?? sch.sessions;
+    const validated = validateSessionsAndDays(nextDays, nextSessions);
+
+    const nextSlotLen = patch.slotLengthMinutes ?? sch.slotLengthMinutes;
+    if (nextSlotLen < 5 || nextSlotLen > 120) {
+      throw new ValidationError('Slot duration must be between 5 and 120 minutes.');
+    }
+    const nextOverbook = patch.overbookLimit ?? sch.overbookLimit;
+    if (nextOverbook < 0 || nextOverbook > 10) {
+      throw new ValidationError('Overbooking limit must be between 0 and 10.');
+    }
+    const nextFreeDays = patch.followUpFreeDays ?? sch.followUpFreeDays;
+    if (nextFreeDays < 0 || nextFreeDays > 90) {
+      throw new ValidationError('Follow-up free window must be between 0 and 90 days.');
+    }
+
+    const ts = nowISO();
     Object.assign(sch, patch, {
+      branchId: nextBranchId,
+      departmentName: nextDept,
+      roomNumber: patch.roomNumber !== undefined ? patch.roomNumber.trim() : sch.roomNumber,
+      workingDays: validated.days,
+      sessions: validated.sessions,
+      slotLengthMinutes: Math.round(nextSlotLen),
+      overbookLimit: Math.round(nextOverbook),
+      followUpFreeDays: Math.round(nextFreeDays),
       version: sch.version + 1,
-      updatedAt: nowISO(),
+      updatedAt: ts,
       updatedBy: session.userId,
     });
+
+    if (patch.departmentName !== undefined && activeState.user) {
+      activeState.user.departmentName = nextDept;
+      activeState.user.updatedAt = ts;
+      activeState.user.updatedBy = session.userId;
+      activeState.user.version += 1;
+      if (activeState.hrEmp) {
+        activeState.hrEmp.department = nextDept;
+        activeState.hrEmp.updatedAt = ts;
+        activeState.hrEmp.updatedBy = session.userId;
+        activeState.hrEmp.version += 1;
+      }
+    }
+
     recordAudit(db, session, {
       action: 'update',
       resource: 'doctor_schedules',
       recordId: scheduleId,
-      summary: `Updated OPD schedule for ${sch.doctorName} (${sch.slotLengthMinutes}m slots, overbook ${sch.overbookLimit}, free follow-up ${sch.followUpFreeDays}d)`,
+      summary: `Updated OPD schedule for ${sch.doctorName} (${sch.slotLengthMinutes}m slots, overbook ${sch.overbookLimit}, free follow-up ${sch.followUpFreeDays}d, active=${sch.isActive})`,
     });
     persistDb(db);
     return sch;
@@ -97,13 +455,30 @@ export const opdApi = {
     const db = getDb();
     requirePermission(db, session, 'appointments.update', 'appointments');
     if (!input.reason.trim()) throw new ValidationError('Leave/holiday reason is required.');
+
+    let branchId = session.branchId;
+    let doctorName = input.doctorName.trim();
+    if (input.kind === 'leave') {
+      const user = db.users.find((u) => u.id === input.doctorId && u.deletedAt === null);
+      if (!user) throw new NotFoundError('Registered doctor not found.');
+      assertTenantScope(db, session, user.tenantId, 'users', user.id);
+      doctorName = user.fullName;
+      const sch = db.doctorSchedules.find(
+        (s) => s.tenantId === session.tenantId && s.doctorId === user.id && s.deletedAt === null
+      );
+      const mem = db.memberships.find(
+        (m) => m.userId === user.id && m.tenantId === session.tenantId && m.deletedAt === null
+      );
+      branchId = sch?.branchId ?? mem?.branchId ?? session.branchId;
+    }
+
     const ts = nowISO();
     const lv: DoctorLeave = {
       id: generateId('lv'),
       tenantId: session.tenantId,
-      branchId: session.branchId,
+      branchId,
       doctorId: input.doctorId,
-      doctorName: input.doctorName,
+      doctorName,
       date: input.date,
       kind: input.kind,
       reason: input.reason.trim(),
@@ -119,7 +494,7 @@ export const opdApi = {
       action: 'create',
       resource: 'doctor_leaves',
       recordId: lv.id,
-      summary: `Marked ${input.kind} on ${input.date} for ${input.doctorName}`,
+      summary: `Marked ${input.kind} on ${input.date} for ${doctorName}`,
       reason: input.reason.trim(),
     });
     persistDb(db);
@@ -133,10 +508,20 @@ export const opdApi = {
   } {
     const db = getDb();
     requirePermission(db, session, 'appointments.view', 'appointments');
-    const sch = db.doctorSchedules.find(
-      (s) => s.tenantId === session.tenantId && s.doctorId === doctorId && s.isActive && s.deletedAt === null
-    );
-    if (!sch) return { schedule: null, leave: null, slots: [] };
+    const sch =
+      db.doctorSchedules.find(
+        (s) =>
+          s.tenantId === session.tenantId &&
+          s.doctorId === doctorId &&
+          s.branchId === session.branchId &&
+          s.deletedAt === null
+      ) ??
+      db.doctorSchedules.find(
+        (s) => s.tenantId === session.tenantId && s.doctorId === doctorId && s.deletedAt === null
+      );
+    if (!sch || !isScheduleBookable(db, session.tenantId, sch)) {
+      return { schedule: null, leave: null, slots: [] };
+    }
 
     const leave = db.doctorLeaves.find(
       (l) =>
@@ -211,10 +596,27 @@ export const opdApi = {
     if (!patient) throw new NotFoundError('Patient not found.');
     assertTenantScope(db, session, patient.tenantId, 'patients', patient.id);
 
-    const sch = db.doctorSchedules.find(
-      (s) => s.tenantId === session.tenantId && s.doctorId === input.doctorId && s.deletedAt === null
-    );
+    const sch =
+      db.doctorSchedules.find(
+        (s) =>
+          s.tenantId === session.tenantId &&
+          s.doctorId === input.doctorId &&
+          s.branchId === session.branchId &&
+          s.deletedAt === null
+      ) ??
+      db.doctorSchedules.find(
+        (s) => s.tenantId === session.tenantId && s.doctorId === input.doctorId && s.deletedAt === null
+      );
     if (!sch) throw new NotFoundError('Doctor schedule not found.');
+    if (!sch.isActive) {
+      throw new ValidationError(`OPD schedule for ${sch.doctorName} is currently inactive.`);
+    }
+    if (!resolveDoctorActiveState(db, session.tenantId, sch.doctorId).isActive) {
+      throw new ValidationError(`Doctor "${sch.doctorName}" is inactive and cannot receive OPD appointments.`);
+    }
+    if (sch.workingDays.length === 0 || sch.sessions.length === 0 || sch.slotLengthMinutes < 5) {
+      throw new ValidationError(`OPD schedule for ${sch.doctorName} has invalid working days or sessions.`);
+    }
 
     const leave = db.doctorLeaves.find(
       (l) =>
@@ -546,6 +948,19 @@ export const opdApi = {
     const sch = db.doctorSchedules.find(
       (s) => s.tenantId === session.tenantId && s.doctorId === apt.doctorId && s.deletedAt === null
     );
+    if (!sch || !isScheduleBookable(db, session.tenantId, sch)) {
+      throw new ValidationError(`Doctor "${apt.doctorName}" or their OPD schedule is currently inactive.`);
+    }
+    const leave = db.doctorLeaves.find(
+      (l) =>
+        l.tenantId === session.tenantId &&
+        l.date === newDate &&
+        (l.doctorId === apt.doctorId || l.kind === 'holiday') &&
+        l.deletedAt === null
+    );
+    if (leave) {
+      throw new ValidationError(`Doctor unavailable on ${newDate}: ${leave.reason}`);
+    }
     const slotCount = db.appointments.filter(
       (a) =>
         a.tenantId === session.tenantId &&
@@ -594,6 +1009,9 @@ export const opdApi = {
       (s) => s.tenantId === session.tenantId && s.doctorId === input.doctorId && s.deletedAt === null
     );
     if (!patient || !sch) throw new NotFoundError('Patient or doctor schedule not found.');
+    if (!isScheduleBookable(db, session.tenantId, sch)) {
+      throw new ValidationError(`Doctor "${sch.doctorName}" or schedule is currently inactive.`);
+    }
     const ts = nowISO();
     const wl: WaitlistEntry = {
       id: generateId('wl'),

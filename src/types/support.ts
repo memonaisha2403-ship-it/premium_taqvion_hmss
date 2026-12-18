@@ -573,7 +573,7 @@ export interface HrEmployee extends BaseEntity {
   licenceNumber?: string;
   licenceExpiryDate?: string;
   graceDays: number;
-  status: 'active' | 'on_leave' | 'suspended';
+  status: 'active' | 'inactive' | 'on_leave' | 'suspended';
 }
 
 export interface HrRosterShift extends BaseEntity {

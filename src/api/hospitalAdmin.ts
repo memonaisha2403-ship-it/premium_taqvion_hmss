@@ -17,6 +17,14 @@ import { assertTenantScope, filterTenantRecords, recordAudit, requirePermission 
 import { assertTransition, BED_TRANSITIONS } from '../utils/stateMachine';
 import { nowISO } from '../utils/format';
 import { enqueueBedTurnaroundTask } from './supportClinical';
+import type { Membership } from '../types/auth';
+import type { HrEmployee } from '../types/support';
+import {
+  assertNoDuplicateDoctorContact,
+  ensureHrEmployeeForDoctorUser,
+  hasDoctorRole,
+  resolveTenantDoctorRoleId,
+} from './doctorDirectory';
 
 export interface SetupChecklistItem {
   key: string;
@@ -438,6 +446,15 @@ export const hospitalAdminApi = {
       deletedAt: null,
     });
 
+    if (hasDoctorRole(db, session.tenantId, input.roleIds)) {
+      assertNoDuplicateDoctorContact(db, session.tenantId, input.email, input.mobile);
+      ensureHrEmployeeForDoctorUser(db, session, user, {
+        hospitalId: input.hospitalId,
+        branchId: input.branchId,
+        department: input.departmentName?.trim() || 'General Medicine',
+      });
+    }
+
     recordAudit(db, session, {
       action: 'create',
       resource: 'users',
@@ -446,6 +463,204 @@ export const hospitalAdminApi = {
     });
     persistDb(db);
     return user;
+  },
+
+  registerDoctor(
+    session: SessionContext,
+    input: {
+      existingUserId?: string;
+      fullName?: string;
+      email?: string;
+      mobile?: string;
+      designation?: string;
+      departmentName: string;
+      hospitalId?: string;
+      branchId: string;
+      allowedBranchIds?: string[];
+      licenceType?: string;
+      licenceNumber?: string;
+      licenceExpiryDate?: string;
+      basicSalaryPaise?: number;
+      revenueSharePercent?: number;
+      createHrProfile?: boolean;
+    }
+  ): { user: User; membership: Membership; hrEmployee?: HrEmployee } {
+    const db = getDb();
+    requirePermission(db, session, 'users.create', 'users');
+
+    const hospitalId = input.hospitalId || session.hospitalId;
+    const hosp = db.hospitals.find((h) => h.id === hospitalId && h.deletedAt === null);
+    if (!hosp) throw new NotFoundError('Hospital not found.');
+    assertTenantScope(db, session, hosp.tenantId, 'hospitals', hosp.id);
+
+    const branch = db.branches.find((b) => b.id === input.branchId && b.deletedAt === null);
+    if (!branch) throw new NotFoundError('Branch not found.');
+    assertTenantScope(db, session, branch.tenantId, 'branches', branch.id);
+    if (branch.hospitalId !== hosp.id) {
+      throw new ValidationError('Selected branch does not belong to the selected hospital.');
+    }
+
+    const allowedBranchIds =
+      input.allowedBranchIds && input.allowedBranchIds.length > 0
+        ? [...new Set([branch.id, ...input.allowedBranchIds])]
+        : [branch.id];
+    for (const bid of allowedBranchIds) {
+      const ab = db.branches.find((b) => b.id === bid && b.deletedAt === null);
+      if (!ab) throw new NotFoundError(`Branch "${bid}" not found.`);
+      assertTenantScope(db, session, ab.tenantId, 'branches', ab.id);
+    }
+
+    const deptName = input.departmentName.trim();
+    if (!deptName) {
+      throw new ValidationError('Doctor department is required.');
+    }
+    const branchDepts = db.departments.filter(
+      (d) =>
+        d.tenantId === session.tenantId &&
+        d.branchId === branch.id &&
+        d.isActive &&
+        d.deletedAt === null
+    );
+    if (
+      branchDepts.length > 0 &&
+      !branchDepts.some((d) => d.name.toLowerCase() === deptName.toLowerCase())
+    ) {
+      throw new ValidationError(
+        `Department "${deptName}" is not configured for branch "${branch.name}".`
+      );
+    }
+    const canonicalDept =
+      branchDepts.find((d) => d.name.toLowerCase() === deptName.toLowerCase())?.name ?? deptName;
+
+    const doctorRoleId = resolveTenantDoctorRoleId(db, session.tenantId);
+    const ts = nowISO();
+
+    let user: User;
+    let membership: Membership;
+
+    if (input.existingUserId) {
+      const found = db.users.find((u) => u.id === input.existingUserId && u.deletedAt === null);
+      if (!found) throw new NotFoundError('Existing staff user not found.');
+      assertTenantScope(db, session, found.tenantId, 'users', found.id);
+
+      user = found;
+      user.departmentName = canonicalDept;
+      if (input.designation?.trim()) user.designation = input.designation.trim();
+      user.isActive = true;
+      user.version += 1;
+      user.updatedAt = ts;
+      user.updatedBy = session.userId;
+
+      const existingMem = db.memberships.find(
+        (m) => m.userId === user.id && m.tenantId === session.tenantId && m.deletedAt === null
+      );
+      if (existingMem) {
+        existingMem.hospitalId = hosp.id;
+        existingMem.branchId = existingMem.branchId || branch.id;
+        existingMem.allowedBranchIds = [...new Set([...existingMem.allowedBranchIds, ...allowedBranchIds])];
+        if (!existingMem.roleIds.includes(doctorRoleId)) {
+          existingMem.roleIds = [...existingMem.roleIds, doctorRoleId];
+        }
+        existingMem.isActive = true;
+        existingMem.version += 1;
+        existingMem.updatedAt = ts;
+        existingMem.updatedBy = session.userId;
+        membership = existingMem;
+      } else {
+        membership = {
+          id: generateId('mem'),
+          tenantId: session.tenantId,
+          userId: user.id,
+          hospitalId: hosp.id,
+          branchId: branch.id,
+          allowedBranchIds,
+          roleIds: [doctorRoleId],
+          isActive: true,
+          createdAt: ts,
+          createdBy: session.userId,
+          updatedAt: ts,
+          updatedBy: session.userId,
+          version: 1,
+          deletedAt: null,
+        };
+        db.memberships.push(membership);
+      }
+    } else {
+      const fullName = input.fullName?.trim() ?? '';
+      const email = input.email?.trim().toLowerCase() ?? '';
+      const mobile = input.mobile?.trim() ?? '';
+      const designation = input.designation?.trim() || 'Consultant Doctor';
+
+      if (!fullName || !email) {
+        throw new ValidationError('Doctor full name and email are required.');
+      }
+      if (!/^\d{10}$/.test(mobile)) {
+        throw new ValidationError('Mobile number must be exactly 10 digits.');
+      }
+      assertNoDuplicateDoctorContact(db, session.tenantId, email, mobile);
+
+      const userId = generateId('usr');
+      user = {
+        id: userId,
+        tenantId: session.tenantId,
+        fullName,
+        email,
+        mobile,
+        passwordDemo: 'demo123',
+        designation,
+        departmentName: canonicalDept,
+        isSuperAdmin: false,
+        isActive: true,
+        createdAt: ts,
+        createdBy: session.userId,
+        updatedAt: ts,
+        updatedBy: session.userId,
+        version: 1,
+        deletedAt: null,
+      };
+      db.users.push(user);
+
+      membership = {
+        id: generateId('mem'),
+        tenantId: session.tenantId,
+        userId,
+        hospitalId: hosp.id,
+        branchId: branch.id,
+        allowedBranchIds,
+        roleIds: [doctorRoleId],
+        isActive: true,
+        createdAt: ts,
+        createdBy: session.userId,
+        updatedAt: ts,
+        updatedBy: session.userId,
+        version: 1,
+        deletedAt: null,
+      };
+      db.memberships.push(membership);
+    }
+
+    let hrEmployee: HrEmployee | undefined;
+    if (input.createHrProfile !== false) {
+      hrEmployee = ensureHrEmployeeForDoctorUser(db, session, user, {
+        hospitalId: hosp.id,
+        branchId: branch.id,
+        department: canonicalDept,
+        basicSalaryPaise: input.basicSalaryPaise,
+        revenueSharePercent: input.revenueSharePercent,
+        licenceType: input.licenceType,
+        licenceNumber: input.licenceNumber,
+        licenceExpiryDate: input.licenceExpiryDate,
+      });
+    }
+
+    recordAudit(db, session, {
+      action: input.existingUserId ? 'update' : 'create',
+      resource: 'users',
+      recordId: user.id,
+      summary: `Registered doctor "${user.fullName}" (${canonicalDept}, ${branch.name})${hrEmployee ? ` linked to ${hrEmployee.employeeCode}` : ''}`,
+    });
+    persistDb(db);
+    return { user, membership, hrEmployee };
   },
 
   updateUserRoles(session: SessionContext, userId: string, roleIds: string[], isActive: boolean): void {
@@ -468,6 +683,23 @@ export const hospitalAdminApi = {
       mem.version += 1;
       mem.updatedAt = nowISO();
       mem.updatedBy = session.userId;
+    }
+
+    const hrEmp = db.hrEmployees.find(
+      (e) => e.tenantId === session.tenantId && e.linkedUserId === userId && e.deletedAt === null
+    );
+    if (hrEmp) {
+      if (!isActive && hrEmp.status === 'active') {
+        hrEmp.status = 'inactive';
+        hrEmp.version += 1;
+        hrEmp.updatedAt = nowISO();
+        hrEmp.updatedBy = session.userId;
+      } else if (isActive && (hrEmp.status === 'inactive' || hrEmp.status === 'suspended')) {
+        hrEmp.status = 'active';
+        hrEmp.version += 1;
+        hrEmp.updatedAt = nowISO();
+        hrEmp.updatedBy = session.userId;
+      }
     }
 
     recordAudit(db, session, {

@@ -7,6 +7,7 @@ import type { PatientPortalPreferences } from '../types/step9';
 import { allocateNumber, generateId, getDb, persistDb, saveStoredSession, type HmsDatabase } from './store';
 import { recordAudit, requirePermission } from './guard';
 import { nowISO } from '../utils/format';
+import { isScheduleBookable } from './doctorDirectory';
 
 function resolveFamilyPatients(db: HmsDatabase, session: SessionContext): { primary: Patient; family: Patient[] } {
   const user = db.users.find((u) => u.id === session.userId && u.deletedAt === null);
@@ -260,7 +261,11 @@ export const patientPortalApi = {
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
     const doctors = db.doctorSchedules.filter(
-      (s) => s.tenantId === session.tenantId && s.branchId === activePatient.branchId && s.deletedAt === null
+      (s) =>
+        s.tenantId === session.tenantId &&
+        s.branchId === activePatient.branchId &&
+        s.deletedAt === null &&
+        isScheduleBookable(db, session.tenantId, s)
     );
 
     const preferences: PatientPortalPreferences = db.patientPortalPrefs.find(
@@ -342,10 +347,21 @@ export const patientPortalApi = {
       throw new ValidationError('Appointment booking blocked: Treatment consent is currently revoked. Re-grant in Consent Centre.');
     }
 
-    const sch = db.doctorSchedules.find(
-      (s) => s.tenantId === session.tenantId && s.doctorId === input.doctorId && s.deletedAt === null
-    );
+    const sch =
+      db.doctorSchedules.find(
+        (s) =>
+          s.tenantId === session.tenantId &&
+          s.doctorId === input.doctorId &&
+          s.branchId === activePatient.branchId &&
+          s.deletedAt === null
+      ) ??
+      db.doctorSchedules.find(
+        (s) => s.tenantId === session.tenantId && s.doctorId === input.doctorId && s.deletedAt === null
+      );
     if (!sch) throw new NotFoundError('Doctor schedule not found.');
+    if (!isScheduleBookable(db, session.tenantId, sch)) {
+      throw new ValidationError(`Doctor "${sch.doctorName}" is currently inactive or unavailable for booking.`);
+    }
 
     const leave = db.doctorLeaves.find(
       (l) =>

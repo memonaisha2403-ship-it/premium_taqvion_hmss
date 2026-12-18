@@ -20,6 +20,7 @@ import { assertTenantScope, filterTenantRecords, hasPermission, recordAudit, req
 import { patientsApi } from './patients';
 import { nowISO } from '../utils/format';
 import type { LetterheadConfig } from '../types/tenant';
+import { buildRegisteredDoctors } from './doctorDirectory';
 
 function syncPatientAllergyTags(db: ReturnType<typeof getDb>, patientId: string) {
   const pat = db.patients.find((p) => p.id === patientId && p.deletedAt === null);
@@ -63,10 +64,12 @@ export const emrApi = {
       (d) => d.status !== 'signed' && (isResident || d.doctorId === session.userId || d.cosignRequestedToDoctorId === session.userId)
     );
 
-    const attendingDoctors = filterTenantRecords(session, db.doctorSchedules).map((s) => ({
-      id: s.doctorId,
-      name: s.doctorName,
-      department: s.departmentName,
+    const attendingDoctors = buildRegisteredDoctors(db, session.tenantId, {
+      includeInactive: false,
+    }).map((d) => ({
+      id: d.doctorId,
+      name: d.fullName,
+      department: d.departmentName,
     }));
 
     return {
