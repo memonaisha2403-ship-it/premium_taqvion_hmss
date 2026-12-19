@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { KeyRound, Link2, Plus, Settings2, Shield } from 'lucide-react';
 import { api, PERMISSION_ACTIONS, PERMISSION_RESOURCES } from '../../api';
+import { flushSyncNow, syncLocalChangesToServerNow } from '../../api/cloudSync';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import { ApiError } from '../../types/common';
@@ -124,6 +125,7 @@ export function UsersRolesPage() {
       setUserModal(false);
       resetAddModal();
       setTick((x) => x + 1);
+      void flushSyncNow().then(() => syncLocalChangesToServerNow());
       pushToast({
         variant: 'success',
         title: initialPassword.trim()
@@ -160,6 +162,7 @@ export function UsersRolesPage() {
       setUserModal(false);
       resetAddModal();
       setTick((x) => x + 1);
+      void flushSyncNow().then(() => syncLocalChangesToServerNow());
       pushToast({
         variant: 'success',
         title: `Linked ${res.user.fullName} to this hospital`,
@@ -216,6 +219,7 @@ export function UsersRolesPage() {
       api.admin.resetUserPassword(session, managedRow.user.id, resetPasswordValue, requireResetChange);
       setResetPasswordValue('');
       setTick((x) => x + 1);
+      void flushSyncNow().then(() => syncLocalChangesToServerNow());
       pushToast({ variant: 'success', title: `Password reset for ${managedRow.user.fullName}` });
     } catch (err) {
       pushToast({ variant: 'error', title: 'Password reset failed', message: err instanceof Error ? err.message : '' });

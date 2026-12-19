@@ -17,7 +17,7 @@ const loginSchema = z.object({
 type LoginForm = z.infer<typeof loginSchema>;
 
 export function LoginPage() {
-  const login = useAuthStore((s) => s.login);
+  const loginAsync = useAuthStore((s) => s.loginAsync);
   const loginPatientOtp = useAuthStore((s) => s.loginPatientOtp);
   const pushToast = useToastStore((s) => s.push);
   const [authMode, setAuthMode] = useState<'staff' | 'patient_otp'>('staff');
@@ -40,10 +40,10 @@ export function LoginPage() {
     defaultValues: { email: 'admin@arogyacare.in', password: 'demo123' },
   });
 
-  const onSubmit = (data: LoginForm) => {
+  const onSubmit = async (data: LoginForm) => {
     setAuthError(null);
     try {
-      const session = login(data.email, data.password);
+      const session = await loginAsync(data.email, data.password);
       pushToast({
         variant: 'success',
         title: `Welcome, ${session.userName}`,
@@ -54,12 +54,12 @@ export function LoginPage() {
     }
   };
 
-  const quickSignIn = (email: string, passwordDemo: string) => {
+  const quickSignIn = async (email: string, passwordDemo: string) => {
     setValue('email', email);
     setValue('password', passwordDemo);
     setAuthError(null);
     try {
-      const session = login(email, passwordDemo);
+      const session = await loginAsync(email, passwordDemo);
       pushToast({
         variant: 'success',
         title: `Signed in as ${session.activeRoleName}`,
@@ -169,7 +169,7 @@ export function LoginPage() {
                   {...register('email')}
                 />
                 <Input
-                  label="Demo Password"
+                  label="Password"
                   type="password"
                   autoComplete="current-password"
                   error={errors.password?.message}

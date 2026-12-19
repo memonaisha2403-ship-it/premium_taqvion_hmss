@@ -99,12 +99,28 @@ function syncCredsFromUsers(users: HmsDatabase['users']): void {
   let changed = false;
   for (const u of users) {
     const normEmail = u.email.trim().toLowerCase();
-    const rawPw = typeof u.passwordDemo === 'string' && u.passwordDemo.length > 0 ? u.passwordDemo : '';
-    if (!serverCreds[u.id] || (rawPw && rawPw !== '__SERVER_MANAGED__')) {
-      const { salt, hash } = hashPasswordScrypt(rawPw || 'demo123');
+    const rawPw = typeof u.passwordDemo === 'string' ? u.passwordDemo : '';
+    const hasRealIncomingPw = rawPw.length > 0 && rawPw !== '__SERVER_MANAGED__';
+    if (!serverCreds[u.id] && hasRealIncomingPw) {
+      const { salt, hash } = hashPasswordScrypt(rawPw);
       serverCreds[u.id] = { userId: u.id, email: normEmail, salt, hash };
       changed = true;
-    } else if (serverCreds[u.id].email !== normEmail) {
+    } else if (!serverCreds[u.id] && !hasRealIncomingPw) {
+      // Fallback only for legacy records that never supplied a password
+      const { salt, hash } = hashPasswordScrypt('demo123');
+      serverCreds[u.id] = { userId: u.id, email: normEmail, salt, hash };
+      changed = true;
+    } else if (serverCreds[u.id] && hasRealIncomingPw) {
+      // Update server-side scrypt hash when a real password is created or reset
+      if (!verifyPasswordScrypt(rawPw, serverCreds[u.id].salt, serverCreds[u.id].hash)) {
+        const { salt, hash } = hashPasswordScrypt(rawPw);
+        serverCreds[u.id] = { userId: u.id, email: normEmail, salt, hash };
+        changed = true;
+      } else if (serverCreds[u.id].email !== normEmail) {
+        serverCreds[u.id].email = normEmail;
+        changed = true;
+      }
+    } else if (serverCreds[u.id] && serverCreds[u.id].email !== normEmail) {
       serverCreds[u.id].email = normEmail;
       changed = true;
     }
@@ -319,6 +335,13 @@ async function startServer(): Promise<void> {
     app.post('/api/v1/auth/login', (req, res) => {
       const email = String(req.body?.email || '').trim().toLowerCase();
       const password = String(req.body?.password || '');
+      const preferredTenantId = String(req.body?.tenantId || '').trim() || undefined;
+
+      if (!email || !password) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Email and password are required.' });
+        return;
+      }
+
       const user = serverDb.users.find(
         (u) => u.email.trim().toLowerCase() === email && u.deletedAt === null
       );
@@ -327,27 +350,61 @@ async function startServer(): Promise<void> {
         return;
       }
       const cred = serverCreds[user.id];
-      if (!cred || !verifyPasswordScrypt(password, cred.salt, cred.hash)) {
+      const matchesScrypt = cred ? verifyPasswordScrypt(password, cred.salt, cred.hash) : false;
+      if (!matchesScrypt) {
         res.status(401).json({ code: 'INVALID_CREDENTIALS', message: 'Invalid email or password.' });
         return;
       }
       if (!user.isActive) {
-        res.status(403).json({ code: 'ACCOUNT_INACTIVE', message: 'Account is deactivated.' });
+        res.status(403).json({ code: 'ACCOUNT_INACTIVE', message: 'This user account is deactivated.' });
         return;
       }
-      const usableMems = serverDb.memberships.filter(
-        (m) =>
-          m.userId === user.id &&
-          m.deletedAt === null &&
-          m.isActive &&
-          m.status !== 'inactive' &&
-          m.status !== 'revoked'
+
+      const allMemberships = serverDb.memberships.filter(
+        (m) => m.userId === user.id && m.deletedAt === null
       );
+      const usableMems = allMemberships.filter((m) => {
+        if (!m.isActive || m.status === 'inactive' || m.status === 'revoked') return false;
+        if (!Array.isArray(m.roleIds) || m.roleIds.length === 0) return false;
+        if (user.isSuperAdmin) return true;
+        const tenant = serverDb.tenants.find((t) => t.id === m.tenantId && t.deletedAt === null);
+        return Boolean(tenant && tenant.subscriptionStatus !== 'suspended');
+      });
+
       if (usableMems.length === 0) {
-        res.status(403).json({ code: 'NO_ACTIVE_MEMBERSHIP', message: 'No active hospital membership.' });
+        if (allMemberships.length > 0 && allMemberships.every((m) => m.status === 'revoked')) {
+          res.status(403).json({
+            code: 'MEMBERSHIP_REVOKED',
+            message: 'Your hospital access has been revoked. Contact the hospital administrator.',
+          });
+          return;
+        }
+        if (!user.isSuperAdmin && allMemberships.some((m) => m.isActive && m.status !== 'revoked')) {
+          res.status(403).json({
+            code: 'TENANT_SUSPENDED',
+            message: 'Tenant subscription is suspended. Contact TAQVION Platform Admin.',
+          });
+          return;
+        }
+        res.status(403).json({
+          code: 'NO_ACTIVE_MEMBERSHIP',
+          message: 'No active branch or role membership assigned to this user.',
+        });
         return;
       }
-      const mem = usableMems[0];
+
+      const mem =
+        (preferredTenantId ? usableMems.find((m) => m.tenantId === preferredTenantId) : undefined) ??
+        usableMems[0];
+
+      const activeRole = serverDb.roles.find(
+        (r) => r.id === mem.roleIds[0] && r.deletedAt === null
+      );
+      if (!activeRole) {
+        res.status(403).json({ code: 'ROLE_MISSING', message: 'Assigned role definition is missing.' });
+        return;
+      }
+
       const { token, exp } = signToken({
         sub: user.id,
         email: user.email,
@@ -355,11 +412,47 @@ async function startServer(): Promise<void> {
         hospitalId: mem.hospitalId,
         isSuperAdmin: user.isSuperAdmin,
       });
+
+      const availableHospitals = usableMems.map((m) => {
+        const tenant = serverDb.tenants.find((t) => t.id === m.tenantId);
+        const hospital = serverDb.hospitals.find((h) => h.id === m.hospitalId);
+        return {
+          membershipId: m.id,
+          tenantId: m.tenantId,
+          tenantName: tenant?.name ?? m.tenantId,
+          hospitalId: m.hospitalId,
+          hospitalName: hospital?.name ?? m.hospitalId,
+          branchId: m.branchId,
+          roleIds: [...m.roleIds],
+        };
+      });
+
+      const session = {
+        userId: user.id,
+        userName: user.fullName,
+        userEmail: user.email,
+        tenantId: mem.tenantId,
+        hospitalId: mem.hospitalId,
+        branchId: mem.branchId,
+        allowedBranchIds: [...mem.allowedBranchIds],
+        activeRoleId: activeRole.id,
+        activeRoleCode: activeRole.code,
+        activeRoleName: activeRole.name,
+        availableRoleIds: [...mem.roleIds],
+        permissions: [...activeRole.permissions],
+        isSuperAdmin: user.isSuperAdmin,
+        loginAt: new Date().toISOString(),
+        sessionToken: token,
+        availableHospitals,
+        passwordResetRequired: user.passwordResetRequired,
+      };
+
       res.json({
         accessToken: token,
         expiresAt: new Date(exp * 1000).toISOString(),
         userId: user.id,
         tenantId: mem.tenantId,
+        session,
       });
     });
 
@@ -412,9 +505,19 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      // Preserve existing server-side password hashes while applying updates
-      syncCredsFromUsers(incoming.users || []);
-      serverDb = incoming;
+      // Preserve existing server-side password values so scrubbed client snapshots never clobber real passwords
+      const existingUsersById = new Map((serverDb.users || []).map((u) => [u.id, u]));
+      const reconciledUsers = (incoming.users || []).map((u) => {
+        const prev = existingUsersById.get(u.id);
+        if (u.passwordDemo === '__SERVER_MANAGED__' && prev && prev.passwordDemo !== '__SERVER_MANAGED__') {
+          return { ...u, passwordDemo: prev.passwordDemo };
+        }
+        return u;
+      });
+      const nextServerDb: HmsDatabase = { ...incoming, users: reconciledUsers };
+
+      syncCredsFromUsers(nextServerDb.users);
+      serverDb = nextServerDb;
       if (mutationId) {
         serverMeta.processedMutations = [...serverMeta.processedMutations.slice(-200), mutationId];
       }
@@ -460,12 +563,24 @@ async function startServer(): Promise<void> {
         auditSequence: Math.max(serverDb.auditSequence || 0, incoming.auditSequence || 0),
       };
 
+      const existingUsersById = new Map((serverDb.users || []).map((u) => [u.id, u]));
+
       for (const [key, value] of Object.entries(incoming)) {
         if (!Array.isArray(value)) continue;
         const currentArr = Array.isArray((serverDb as unknown as Record<string, unknown>)[key])
           ? ((serverDb as unknown as Record<string, unknown>)[key] as { id?: string; version?: number }[])
           : [];
-        const { merged, importedCount } = mergeArrayById(currentArr, value as { id?: string; version?: number }[]);
+        const incomingArr =
+          key === 'users'
+            ? (value as HmsDatabase['users']).map((u) => {
+                const prev = u?.id ? existingUsersById.get(u.id) : undefined;
+                if (u.passwordDemo === '__SERVER_MANAGED__' && prev && prev.passwordDemo !== '__SERVER_MANAGED__') {
+                  return { ...u, passwordDemo: prev.passwordDemo };
+                }
+                return u;
+              })
+            : value;
+        const { merged, importedCount } = mergeArrayById(currentArr, incomingArr as { id?: string; version?: number }[]);
         nextDb[key] = merged;
         importedCounts[key] = importedCount;
       }

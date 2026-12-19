@@ -1,5 +1,7 @@
 import { create } from 'zustand';
 import { api } from '../api';
+import { flushSyncNow, pullServerSnapshot, syncLocalChangesToServerNow } from '../api/cloudSync';
+import { saveStoredSession } from '../api/store';
 import type { LanguageCode, PermissionCode, SessionContext } from '../types/auth';
 
 interface AuthState {
@@ -7,6 +9,7 @@ interface AuthState {
   language: LanguageCode;
   sidebarCollapsed: boolean;
   login: (email: string, password: string) => SessionContext;
+  loginAsync: (email: string, password: string) => Promise<SessionContext>;
   loginPatientOtp: (mobile: string, otpCode: string) => SessionContext;
   logout: (reason?: string) => void;
   switchRole: (roleId: string) => void;
@@ -24,6 +27,67 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   login: (email, password) => {
     const session = api.auth.login(email, password);
+    set({ session });
+    return session;
+  },
+
+  loginAsync: async (email, password) => {
+    const normEmail = email.trim().toLowerCase();
+
+    // Flush any pending writes (e.g. newly onboarded hospital tenant) before authenticating
+    await flushSyncNow();
+
+    let authRejected = false;
+    try {
+      const res = await fetch('/api/v1/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: normEmail, password }),
+      });
+
+      if (res.ok) {
+        const body = (await res.json()) as { session?: SessionContext; accessToken?: string };
+        if (body.session) {
+          const session: SessionContext = {
+            ...body.session,
+            sessionToken: body.accessToken ?? body.session.sessionToken,
+          };
+          saveStoredSession(session);
+          // Refresh client snapshot so newly provisioned tenant/roles are present locally
+          await pullServerSnapshot(false);
+          set({ session });
+          return session;
+        }
+      }
+
+      if (res.status === 403) {
+        const errBody = (await res.json().catch(() => ({}))) as { message?: string };
+        authRejected = true;
+        throw new Error(errBody.message || 'Access denied for this account.');
+      }
+
+      if (res.status === 401) {
+        const errBody = (await res.json().catch(() => ({}))) as { message?: string };
+        // If this browser created a valid account locally that hasn't reached the server yet,
+        // verify it locally and immediately push/merge it to the server.
+        try {
+          const localSession = api.auth.login(normEmail, password);
+          void syncLocalChangesToServerNow();
+          set({ session: localSession });
+          return localSession;
+        } catch {
+          authRejected = true;
+          throw new Error(errBody.message || 'Invalid email or password.');
+        }
+      }
+    } catch (err) {
+      if (authRejected) {
+        throw err;
+      }
+    }
+
+    // Offline / static-host fallback
+    const session = api.auth.login(normEmail, password);
     set({ session });
     return session;
   },

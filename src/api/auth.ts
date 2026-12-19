@@ -70,8 +70,8 @@ export const authApi = {
     const user: User | undefined = db.users.find(
       (u) => u.email.trim().toLowerCase() === trimmed && u.deletedAt === null
     );
-    if (!user || user.passwordDemo !== password) {
-      throw new ValidationError('Invalid email or demo password.');
+    if (!user || !password || user.passwordDemo === '__SERVER_MANAGED__' || user.passwordDemo !== password) {
+      throw new ValidationError('Invalid email or password.');
     }
     if (!user.isActive) {
       throw new ForbiddenError('This user account is deactivated.');

@@ -5,6 +5,7 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { ArrowLeft, ArrowRight, CheckCircle2 } from 'lucide-react';
 import { api } from '../../api';
+import { flushSyncNow, syncLocalChangesToServerNow } from '../../api/cloudSync';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import type { HmsModuleKey } from '../../types/tenant';
@@ -91,17 +92,19 @@ export function CreateTenantWizard() {
     if (valid) setStep((s) => Math.min(3, s + 1));
   };
 
-  const onSubmit = (data: WizardForm) => {
+  const onSubmit = async (data: WizardForm) => {
     setSubmitError('');
     try {
       const created = api.tenants.createFromWizard(session, {
         ...data,
         modules,
       });
+      await flushSyncNow();
+      await syncLocalChangesToServerNow();
       pushToast({
         variant: 'success',
         title: `Tenant "${created.name}" onboarded`,
-        message: `Owner account ${data.ownerEmail} is ready.`,
+        message: `Owner account ${data.ownerEmail} is ready to sign in.`,
       });
       navigate('/platform/tenants');
     } catch (err) {
@@ -286,9 +289,10 @@ export function CreateTenantWizard() {
               {...register('ownerMobile')}
             />
             <Input
-              label="Initial Demo Password"
+              label="Owner Password"
               type="password"
               required
+              hint="Default is demo123 — or set any password (min 4 chars)."
               error={errors.ownerPassword?.message}
               {...register('ownerPassword')}
             />
