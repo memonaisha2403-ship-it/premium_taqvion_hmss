@@ -1,9 +1,12 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Bell,
   Building,
+  Building2,
   ChevronDown,
+  Cloud,
+  CloudOff,
   Globe,
   LogOut,
   Menu,
@@ -11,6 +14,12 @@ import {
   Timer,
 } from 'lucide-react';
 import { api, getDb } from '../../api';
+import {
+  getCloudSyncStatus,
+  pullServerSnapshot,
+  subscribeCloudSync,
+  type CloudSyncStatus,
+} from '../../api/cloudSync';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import { LANGUAGE_LABELS, t } from '../../i18n/translations';
@@ -26,10 +35,13 @@ interface TopBarProps {
 
 export function TopBar({ onOpenMobileMenu, idleFormatted, idleWarning }: TopBarProps) {
   const navigate = useNavigate();
-  const { session, language, setLanguage, switchBranch, switchRole, logout, can } = useAuthStore();
+  const { session, language, setLanguage, switchBranch, switchHospital, switchRole, logout, can } = useAuthStore();
   const pushToast = useToastStore((s) => s.push);
   const [notifOpen, setNotifOpen] = useState(false);
   const [userOpen, setUserOpen] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<CloudSyncStatus>(() => getCloudSyncStatus());
+
+  useEffect(() => subscribeCloudSync(setSyncStatus), []);
 
   const branches = useMemo(() => {
     if (!session || session.isSuperAdmin) return [];
@@ -188,6 +200,36 @@ export function TopBar({ onOpenMobileMenu, idleFormatted, idleWarning }: TopBarP
           <Menu className="h-4 w-4" />
         </button>
 
+        {!session.isSuperAdmin && (session.availableHospitals?.length ?? 0) > 1 && (
+          <div className="hidden xl:flex items-center gap-1.5 shrink-0">
+            <Building2 className="h-4 w-4 text-cyan-700" />
+            <select
+              aria-label="Switch hospital"
+              value={`${session.tenantId}::${session.hospitalId}`}
+              onChange={(e) => {
+                const [tid, hid] = e.target.value.split('::');
+                try {
+                  switchHospital(tid, hid);
+                  pushToast({ variant: 'info', title: 'Switched hospital context' });
+                } catch (err) {
+                  pushToast({
+                    variant: 'error',
+                    title: 'Hospital switch blocked',
+                    message: err instanceof Error ? err.message : undefined,
+                  });
+                }
+              }}
+              className="hms-focus h-9 max-w-[190px] truncate rounded-lg border border-cyan-300 bg-cyan-50/50 px-2.5 text-xs font-semibold text-[#020B2D]"
+            >
+              {session.availableHospitals!.map((h) => (
+                <option key={h.membershipId} value={`${h.tenantId}::${h.hospitalId}`}>
+                  {h.hospitalName}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
         {!session.isSuperAdmin && branches.length > 0 && (
           <div className="hidden md:flex items-center gap-1.5 shrink-0">
             <Building className="h-4 w-4 text-slate-500" />
@@ -221,6 +263,44 @@ export function TopBar({ onOpenMobileMenu, idleFormatted, idleWarning }: TopBarP
       </div>
 
       <div className="flex items-center gap-2 shrink-0">
+        {/* Cloud Sync Status & Refresh */}
+        <button
+          type="button"
+          onClick={() => {
+            void pullServerSnapshot(syncStatus.state === 'conflict').then((ok) => {
+              if (ok) {
+                pushToast({ variant: 'success', title: 'Synced with server' });
+              }
+            });
+          }}
+          title={syncStatus.lastError || `Cloud sync revision #${syncStatus.revision} (${syncStatus.backendMode})`}
+          aria-label="Sync with server"
+          className={`hms-focus hidden sm:inline-flex items-center gap-1.5 rounded-lg border px-2.5 h-9 text-[11px] font-semibold cursor-pointer ${
+            syncStatus.state === 'synced'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+              : syncStatus.state === 'syncing'
+                ? 'border-cyan-200 bg-cyan-50 text-cyan-800'
+                : syncStatus.state === 'conflict'
+                  ? 'border-amber-300 bg-amber-50 text-amber-900'
+                  : 'border-slate-200 bg-slate-50 text-slate-600'
+          }`}
+        >
+          {syncStatus.state === 'offline' ? (
+            <CloudOff className="h-3.5 w-3.5" />
+          ) : (
+            <Cloud className={`h-3.5 w-3.5 ${syncStatus.state === 'syncing' ? 'animate-pulse' : ''}`} />
+          )}
+          <span className="capitalize">
+            {syncStatus.state === 'synced'
+              ? 'Synced'
+              : syncStatus.state === 'syncing'
+                ? 'Syncing'
+                : syncStatus.state === 'conflict'
+                  ? 'Conflict'
+                  : 'Local'}
+          </span>
+        </button>
+
         {/* Language Switcher */}
         <div className="hidden sm:flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 h-9">
           <Globe className="h-3.5 w-3.5 text-slate-500" />

@@ -11,6 +11,7 @@ interface AuthState {
   logout: (reason?: string) => void;
   switchRole: (roleId: string) => void;
   switchBranch: (branchId: string) => void;
+  switchHospital: (tenantId: string, hospitalId?: string) => void;
   setLanguage: (lang: LanguageCode) => void;
   toggleSidebar: () => void;
   can: (permission: PermissionCode) => boolean;
@@ -49,6 +50,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const current = get().session;
     if (!current) return;
     const updated = api.auth.switchBranch(current, branchId);
+    set({ session: updated });
+  },
+
+  switchHospital: (tenantId, hospitalId) => {
+    const current = get().session;
+    if (!current) return;
+    const updated = api.auth.switchHospital(current, tenantId, hospitalId);
     set({ session: updated });
   },
 

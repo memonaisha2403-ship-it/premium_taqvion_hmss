@@ -37,6 +37,12 @@ export function hasDoctorRole(db: HmsDatabase, tenantId: string, roleIds: string
   });
 }
 
+export function isMembershipUsable(m: Membership | undefined): boolean {
+  if (!m || m.deletedAt !== null) return false;
+  if (m.status === 'revoked' || m.status === 'inactive') return false;
+  return m.isActive;
+}
+
 export function resolveDoctorActiveState(
   db: HmsDatabase,
   tenantId: string,
@@ -49,17 +55,23 @@ export function resolveDoctorActiveState(
   isHrActive: boolean;
   isActive: boolean;
 } {
-  const user = db.users.find(
-    (u) => u.id === doctorId && u.tenantId === tenantId && u.deletedAt === null
-  );
   const membership = db.memberships.find(
     (m) => m.userId === doctorId && m.tenantId === tenantId && m.deletedAt === null
+  );
+  // Authorize global user via active membership in this tenant (supports multi-hospital doctors)
+  const user = db.users.find(
+    (u) =>
+      u.id === doctorId &&
+      u.deletedAt === null &&
+      (u.tenantId === tenantId || Boolean(membership))
   );
   const hrEmp = db.hrEmployees.find(
     (e) => e.tenantId === tenantId && e.linkedUserId === doctorId && e.deletedAt === null
   );
 
-  const isUserActive = Boolean(user && user.isActive && (!membership || membership.isActive));
+  const isUserActive = Boolean(
+    user && user.isActive && (!membership ? user.tenantId === tenantId : isMembershipUsable(membership))
+  );
   const isHrActive = hrEmp ? hrEmp.status === 'active' : true;
   const isActive = isUserActive && isHrActive;
 
@@ -89,8 +101,17 @@ export function buildRegisteredDoctors(
   const includeInactive = opts?.includeInactive ?? true;
   const branchId = opts?.branchId;
 
+  // Include both home-tenant users and global users linked via hospital Membership
+  const memberUserIds = new Set(
+    db.memberships
+      .filter((m) => m.tenantId === tenantId && m.deletedAt === null)
+      .map((m) => m.userId)
+  );
   const tenantUsers = db.users.filter(
-    (u) => u.tenantId === tenantId && !u.isSuperAdmin && u.deletedAt === null
+    (u) =>
+      !u.isSuperAdmin &&
+      u.deletedAt === null &&
+      (memberUserIds.has(u.id) || u.tenantId === tenantId)
   );
 
   const results: RegisteredDoctorOption[] = [];
@@ -113,7 +134,6 @@ export function buildRegisteredDoctors(
     const primaryBranchId = membership?.branchId ?? hrEmp?.branchId ?? doctorSchedules[0]?.branchId ?? '';
 
     if (branchId && !allowedBranchIds.includes(branchId) && primaryBranchId !== branchId) {
-      // Also include if user has an explicit schedule on this branch
       if (!doctorSchedules.some((s) => s.branchId === branchId)) continue;
     }
 
@@ -131,8 +151,9 @@ export function buildRegisteredDoctors(
       mobile: user.mobile,
       designation: user.designation,
       departmentName:
-        user.departmentName ||
+        membership?.departmentName ||
         hrEmp?.department ||
+        user.departmentName ||
         matchedSchedule?.departmentName ||
         'General Medicine',
       hospitalId: membership?.hospitalId ?? hrEmp?.hospitalId ?? matchedSchedule?.hospitalId ?? '',
@@ -161,18 +182,28 @@ export function assertNoDuplicateDoctorContact(
   tenantId: string,
   email: string,
   mobile: string,
-  excludeUserId?: string
+  excludeUserId?: string,
+  allowExistingGlobalUser = false
 ): void {
   const normEmail = email.trim().toLowerCase();
   const normMobile = mobile.trim();
 
-  if (
-    normEmail &&
-    db.users.some(
-      (u) => u.deletedAt === null && u.id !== excludeUserId && u.email.toLowerCase() === normEmail
-    )
-  ) {
-    throw new ValidationError(`Duplicate doctor/staff email: "${normEmail}" is already registered.`);
+  if (normEmail) {
+    const existingUser = db.users.find(
+      (u) => u.deletedAt === null && u.id !== excludeUserId && u.email.trim().toLowerCase() === normEmail
+    );
+    if (existingUser) {
+      const sameTenantMem = db.memberships.find(
+        (m) => m.userId === existingUser.id && m.tenantId === tenantId && m.deletedAt === null
+      );
+      if (sameTenantMem || !allowExistingGlobalUser) {
+        throw new ValidationError(
+          sameTenantMem
+            ? `Duplicate doctor/staff membership: "${normEmail}" is already registered in this hospital.`
+            : `Email "${normEmail}" already belongs to an existing TAQVION user in another hospital. Use "Link Existing User" to add them to this hospital.`
+        );
+      }
+    }
   }
 
   if (
@@ -182,7 +213,7 @@ export function assertNoDuplicateDoctorContact(
         e.deletedAt === null &&
         e.tenantId === tenantId &&
         e.linkedUserId !== excludeUserId &&
-        e.email.toLowerCase() === normEmail
+        e.email.trim().toLowerCase() === normEmail
     )
   ) {
     throw new ValidationError(`Duplicate HR record: an employee with email "${normEmail}" already exists.`);
@@ -190,19 +221,15 @@ export function assertNoDuplicateDoctorContact(
 
   if (
     normMobile &&
-    db.users.some(
-      (u) =>
-        u.deletedAt === null &&
-        u.tenantId === tenantId &&
-        u.id !== excludeUserId &&
-        u.mobile === normMobile &&
-        (() => {
-          const mem = db.memberships.find((m) => m.userId === u.id && m.deletedAt === null);
-          return mem ? hasDoctorRole(db, tenantId, mem.roleIds) : false;
-        })()
-    )
+    db.users.some((u) => {
+      if (u.deletedAt !== null || u.id === excludeUserId || u.mobile !== normMobile) return false;
+      const mem = db.memberships.find(
+        (m) => m.userId === u.id && m.tenantId === tenantId && m.deletedAt === null
+      );
+      return mem ? hasDoctorRole(db, tenantId, mem.roleIds) : false;
+    })
   ) {
-    throw new ValidationError(`Duplicate doctor mobile: another doctor already uses mobile "${normMobile}".`);
+    throw new ValidationError(`Duplicate doctor mobile: another doctor in this hospital already uses mobile "${normMobile}".`);
   }
 }
 

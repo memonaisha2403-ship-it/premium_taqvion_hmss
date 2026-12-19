@@ -1,7 +1,8 @@
-import { useCallback, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import { useIdleTimeout } from '../../hooks/useIdleTimeout';
+import { subscribeDbChange } from '../../api/store';
 import { Sidebar } from './Sidebar';
 import { TopBar } from './TopBar';
 import { ToastContainer } from '../ui/ToastContainer';
@@ -11,6 +12,19 @@ export function AppShell({ children }: { children: ReactNode }) {
   const { session, logout } = useAuthStore();
   const pushToast = useToastStore((s) => s.push);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [syncRenderTick, setSyncRenderTick] = useState(0);
+
+  useEffect(() => {
+    let raf = 0;
+    const unsub = subscribeDbChange(() => {
+      if (raf) cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => setSyncRenderTick((x) => x + 1));
+    });
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      unsub();
+    };
+  }, []);
 
   const handleTimeout = useCallback(() => {
     logout('Session expired after 15 minutes of inactivity');
@@ -38,7 +52,12 @@ export function AppShell({ children }: { children: ReactNode }) {
           idleFormatted={formatted}
           idleWarning={isWarning}
         />
-        <main id="main-content" tabIndex={-1} className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto outline-none">
+        <main
+          id="main-content"
+          tabIndex={-1}
+          data-sync-tick={syncRenderTick}
+          className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto outline-none"
+        >
           {children}
         </main>
       </div>

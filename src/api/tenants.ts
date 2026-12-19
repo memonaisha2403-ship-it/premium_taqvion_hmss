@@ -79,15 +79,22 @@ export const tenantsApi = {
     if (!/^\d{6}$/.test(input.pinCode)) {
       throw new ValidationError('PIN code must be exactly 6 digits.');
     }
-    if (db.users.some((u) => u.email.toLowerCase() === input.ownerEmail.trim().toLowerCase())) {
-      throw new ValidationError('A user with this owner email already exists.');
+    const normalizedOwnerEmail = input.ownerEmail.trim().toLowerCase();
+    const existingOwner = db.users.find(
+      (u) => u.email.trim().toLowerCase() === normalizedOwnerEmail
+    );
+    if (existingOwner && existingOwner.deletedAt !== null) {
+      throw new ValidationError('An archived user with this owner email exists.');
+    }
+    if (existingOwner && !existingOwner.isActive) {
+      throw new ValidationError('This owner account is deactivated and cannot be assigned to a new hospital.');
     }
 
     const ts = nowISO();
     const tenantId = generateId('ten');
     const hospitalId = generateId('hosp');
     const branchId = generateId('br');
-    const ownerUserId = generateId('usr');
+    const ownerUserId = existingOwner ? existingOwner.id : generateId('usr');
 
     const tenant: Tenant = {
       id: tenantId,
@@ -206,25 +213,27 @@ export const tenantsApi = {
         });
       });
 
-    // Create owner user + membership
-    db.users.push({
-      id: ownerUserId,
-      tenantId,
-      fullName: input.ownerName.trim(),
-      email: input.ownerEmail.trim().toLowerCase(),
-      mobile: input.ownerMobile,
-      passwordDemo: input.ownerPassword,
-      designation: 'Hospital Owner',
-      isSuperAdmin: false,
-      isActive: true,
-      isDemoAccount: false,
-      createdAt: ts,
-      createdBy: session.userId,
-      updatedAt: ts,
-      updatedBy: session.userId,
-      version: 1,
-      deletedAt: null,
-    });
+    // Create global owner user if new; otherwise link existing global user via new hospital membership
+    if (!existingOwner) {
+      db.users.push({
+        id: ownerUserId,
+        tenantId,
+        fullName: input.ownerName.trim(),
+        email: normalizedOwnerEmail,
+        mobile: input.ownerMobile,
+        passwordDemo: input.ownerPassword,
+        designation: 'Hospital Owner',
+        isSuperAdmin: false,
+        isActive: true,
+        isDemoAccount: false,
+        createdAt: ts,
+        createdBy: session.userId,
+        updatedAt: ts,
+        updatedBy: session.userId,
+        version: 1,
+        deletedAt: null,
+      });
+    }
 
     db.memberships.push({
       id: generateId('mem'),
@@ -235,6 +244,7 @@ export const tenantsApi = {
       allowedBranchIds: [branchId],
       roleIds: [ownerRoleId, adminRoleId],
       isActive: true,
+      status: 'active',
       createdAt: ts,
       createdBy: session.userId,
       updatedAt: ts,

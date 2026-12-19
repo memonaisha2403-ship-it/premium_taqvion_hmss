@@ -263,7 +263,20 @@ export const telemedicineApi = {
       return sch;
     }
 
-    const doc = db.users.find((u) => u.id === input.doctorId && u.tenantId === session.tenantId && u.deletedAt === null);
+    const docMem = db.memberships.find(
+      (m) =>
+        m.userId === input.doctorId &&
+        m.tenantId === session.tenantId &&
+        m.deletedAt === null &&
+        m.isActive &&
+        m.status !== 'revoked'
+    );
+    const doc = db.users.find(
+      (u) =>
+        u.id === input.doctorId &&
+        u.deletedAt === null &&
+        (u.tenantId === session.tenantId || Boolean(docMem))
+    );
     if (!doc) throw new NotFoundError('Doctor not found in tenant.');
     const sch: TeleconsultSchedule = {
       id: generateId('telsch'),
@@ -272,7 +285,7 @@ export const telemedicineApi = {
       branchId: session.branchId,
       doctorId: doc.id,
       doctorName: doc.fullName,
-      departmentName: doc.departmentName ?? 'General Medicine',
+      departmentName: docMem?.departmentName ?? doc.departmentName ?? 'General Medicine',
       workingDays: input.workingDays,
       sessions: input.sessions,
       slotLengthMinutes: input.slotLengthMinutes,

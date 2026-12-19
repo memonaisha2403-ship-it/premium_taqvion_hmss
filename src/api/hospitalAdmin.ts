@@ -1,4 +1,4 @@
-import { NotFoundError, ValidationError } from '../types/common';
+import { ApiError, NotFoundError, ValidationError } from '../types/common';
 import type { PermissionCode, Role, SessionContext, User } from '../types/auth';
 import type {
   Bed,
@@ -356,14 +356,75 @@ export const hospitalAdminApi = {
   getUsersWithMemberships(session: SessionContext) {
     const db = getDb();
     requirePermission(db, session, 'users.view', 'users');
-    const users = filterTenantRecords(session, db.users).filter((u) => !u.isSuperAdmin);
+    const tenantMemberships = db.memberships.filter(
+      (m) => m.tenantId === session.tenantId && m.deletedAt === null
+    );
+    const memberByUserId = new Map(tenantMemberships.map((m) => [m.userId, m]));
+    const users = db.users.filter(
+      (u) =>
+        !u.isSuperAdmin &&
+        u.deletedAt === null &&
+        (memberByUserId.has(u.id) || u.tenantId === session.tenantId)
+    );
     return users.map((u) => {
-      const membership = db.memberships.find((m) => m.userId === u.id && m.deletedAt === null);
+      const membership = memberByUserId.get(u.id);
       const roleNames = (membership?.roleIds ?? []).map(
         (rid) => db.roles.find((r) => r.id === rid)?.name ?? rid
       );
       return { user: u, membership, roleNames };
     });
+  },
+
+  findUserByEmail(
+    session: SessionContext,
+    email: string
+  ): {
+    userId: string;
+    fullName: string;
+    email: string;
+    designation: string;
+    isActive: boolean;
+    isDeleted: boolean;
+    hasMembershipInCurrentTenant: boolean;
+    currentTenantMembershipStatus?: 'active' | 'inactive' | 'revoked';
+    otherHospitalCount: number;
+  } | null {
+    const db = getDb();
+    requirePermission(db, session, 'users.create', 'users');
+    const normalized = email.trim().toLowerCase();
+    if (!normalized) return null;
+
+    const user = db.users.find((u) => u.email.trim().toLowerCase() === normalized);
+    if (!user) return null;
+
+    const currentMem = db.memberships.find(
+      (m) =>
+        m.userId === user.id &&
+        m.tenantId === session.tenantId &&
+        m.deletedAt === null
+    );
+    const otherHospitalCount = db.memberships.filter(
+      (m) =>
+        m.userId === user.id &&
+        m.tenantId !== session.tenantId &&
+        m.deletedAt === null
+    ).length;
+
+    const currentStatus = currentMem
+      ? currentMem.status ?? (currentMem.isActive ? 'active' : 'inactive')
+      : undefined;
+
+    return {
+      userId: user.id,
+      fullName: user.fullName,
+      email: user.email,
+      designation: user.designation,
+      isActive: user.isActive,
+      isDeleted: user.deletedAt !== null,
+      hasMembershipInCurrentTenant: Boolean(currentMem),
+      currentTenantMembershipStatus: currentStatus,
+      otherHospitalCount,
+    };
   },
 
   createUser(
@@ -378,10 +439,15 @@ export const hospitalAdminApi = {
       branchId: string;
       allowedBranchIds: string[];
       roleIds: string[];
+      initialPassword?: string;
     }
   ): User {
     const db = getDb();
     requirePermission(db, session, 'users.create', 'users');
+    const normalizedEmail = input.email.trim().toLowerCase();
+    if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      throw new ValidationError('Enter a valid email address.');
+    }
     if (!/^\d{10}$/.test(input.mobile)) {
       throw new ValidationError('Mobile number must be exactly 10 digits.');
     }
@@ -404,22 +470,54 @@ export const hospitalAdminApi = {
       if (!role) throw new NotFoundError(`Role "${rid}" not found.`);
       assertTenantScope(db, session, role.tenantId, 'roles', role.id);
     }
-    if (db.users.some((u) => u.email.toLowerCase() === input.email.trim().toLowerCase())) {
-      throw new ValidationError('A user with this email already exists.');
+
+    const existingUser = db.users.find((u) => u.email.trim().toLowerCase() === normalizedEmail);
+    if (existingUser) {
+      if (existingUser.deletedAt !== null) {
+        throw new ApiError(
+          409,
+          'USER_SOFT_DELETED',
+          `An archived account for "${normalizedEmail}" exists. Contact platform support or restore the account before linking.`
+        );
+      }
+      const sameHospitalMem = db.memberships.find(
+        (m) =>
+          m.userId === existingUser.id &&
+          m.tenantId === session.tenantId &&
+          m.hospitalId === input.hospitalId &&
+          m.deletedAt === null
+      );
+      if (sameHospitalMem) {
+        const st = sameHospitalMem.status ?? (sameHospitalMem.isActive ? 'active' : 'inactive');
+        throw new ApiError(
+          409,
+          'DUPLICATE_MEMBERSHIP',
+          st === 'revoked'
+            ? `"${existingUser.fullName}" (${normalizedEmail}) has a revoked membership in this hospital. Use "Link Existing User" or reactivate their membership.`
+            : `"${existingUser.fullName}" (${normalizedEmail}) already has a membership in this hospital.`
+        );
+      }
+      throw new ApiError(
+        409,
+        'USER_EXISTS_OTHER_HOSPITAL',
+        `A global account for "${normalizedEmail}" already exists in another hospital. Use "Link Existing User" to add a hospital membership without creating a duplicate account.`
+      );
     }
+
     const ts = nowISO();
     const userId = generateId('usr');
     const user: User = {
       id: userId,
       tenantId: session.tenantId,
       fullName: input.fullName.trim(),
-      email: input.email.trim().toLowerCase(),
+      email: normalizedEmail,
       mobile: input.mobile,
-      passwordDemo: 'demo123',
+      passwordDemo: input.initialPassword?.trim() || 'demo123',
       designation: input.designation.trim(),
       departmentName: input.departmentName?.trim(),
       isSuperAdmin: false,
       isActive: true,
+      passwordResetRequired: Boolean(input.initialPassword?.trim()),
       createdAt: ts,
       createdBy: session.userId,
       updatedAt: ts,
@@ -438,6 +536,8 @@ export const hospitalAdminApi = {
       allowedBranchIds: input.allowedBranchIds.length > 0 ? input.allowedBranchIds : [input.branchId],
       roleIds: input.roleIds,
       isActive: true,
+      status: 'active',
+      departmentName: input.departmentName?.trim(),
       createdAt: ts,
       createdBy: session.userId,
       updatedAt: ts,
@@ -447,7 +547,7 @@ export const hospitalAdminApi = {
     });
 
     if (hasDoctorRole(db, session.tenantId, input.roleIds)) {
-      assertNoDuplicateDoctorContact(db, session.tenantId, input.email, input.mobile);
+      assertNoDuplicateDoctorContact(db, session.tenantId, normalizedEmail, input.mobile, userId);
       ensureHrEmployeeForDoctorUser(db, session, user, {
         hospitalId: input.hospitalId,
         branchId: input.branchId,
@@ -459,10 +559,368 @@ export const hospitalAdminApi = {
       action: 'create',
       resource: 'users',
       recordId: userId,
-      summary: `Created user "${user.fullName}" (${user.email})`,
+      summary: `Created global user "${user.fullName}" (${user.email}) with hospital membership`,
     });
     persistDb(db);
     return user;
+  },
+
+  linkExistingUser(
+    session: SessionContext,
+    input: {
+      email: string;
+      hospitalId: string;
+      branchId: string;
+      allowedBranchIds: string[];
+      roleIds: string[];
+      departmentName?: string;
+    }
+  ): { user: User; membership: Membership } {
+    return this.addHospitalMembership(session, input);
+  },
+
+  addHospitalMembership(
+    session: SessionContext,
+    input: {
+      email?: string;
+      userId?: string;
+      hospitalId: string;
+      branchId: string;
+      allowedBranchIds: string[];
+      roleIds: string[];
+      departmentName?: string;
+    }
+  ): { user: User; membership: Membership } {
+    const db = getDb();
+    requirePermission(db, session, 'users.create', 'users');
+
+    const normalizedEmail = input.email?.trim().toLowerCase() ?? '';
+    const user = input.userId
+      ? db.users.find((u) => u.id === input.userId && u.deletedAt === null)
+      : db.users.find((u) => u.email.trim().toLowerCase() === normalizedEmail && u.deletedAt === null);
+
+    if (!user) {
+      throw new NotFoundError('No active global user found with that email address.');
+    }
+    if (!user.isActive) {
+      throw new ValidationError(
+        `User account "${user.email}" is globally deactivated. Reactivate the user or contact Platform Admin first.`
+      );
+    }
+    if (user.isSuperAdmin) {
+      throw new ValidationError('Platform Super Admin cannot be linked as hospital staff.');
+    }
+    if (input.roleIds.length === 0) {
+      throw new ValidationError('Select at least one role for this hospital membership.');
+    }
+
+    const hosp = db.hospitals.find((h) => h.id === input.hospitalId && h.deletedAt === null);
+    if (!hosp) throw new NotFoundError('Hospital not found.');
+    assertTenantScope(db, session, hosp.tenantId, 'hospitals', hosp.id);
+
+    const branch = db.branches.find((b) => b.id === input.branchId && b.deletedAt === null);
+    if (!branch) throw new NotFoundError('Branch not found.');
+    assertTenantScope(db, session, branch.tenantId, 'branches', branch.id);
+    if (branch.hospitalId !== hosp.id) {
+      throw new ValidationError('Selected branch does not belong to the selected hospital.');
+    }
+
+    const allowedBranchIds =
+      input.allowedBranchIds.length > 0
+        ? [...new Set([branch.id, ...input.allowedBranchIds])]
+        : [branch.id];
+    for (const bid of allowedBranchIds) {
+      const ab = db.branches.find((b) => b.id === bid && b.deletedAt === null);
+      if (!ab) throw new NotFoundError(`Branch "${bid}" not found.`);
+      assertTenantScope(db, session, ab.tenantId, 'branches', ab.id);
+    }
+    for (const rid of input.roleIds) {
+      const role = db.roles.find((r) => r.id === rid && r.deletedAt === null);
+      if (!role) throw new NotFoundError(`Role "${rid}" not found.`);
+      assertTenantScope(db, session, role.tenantId, 'roles', role.id);
+    }
+
+    const existingMem = db.memberships.find(
+      (m) =>
+        m.userId === user.id &&
+        m.tenantId === session.tenantId &&
+        m.hospitalId === hosp.id &&
+        m.deletedAt === null
+    );
+    const ts = nowISO();
+    let membership: Membership;
+
+    if (existingMem) {
+      if (existingMem.status !== 'revoked') {
+        throw new ApiError(
+          409,
+          'DUPLICATE_MEMBERSHIP',
+          `"${user.fullName}" (${user.email}) already has a membership in ${hosp.name}. Manage their existing roles and branches instead.`
+        );
+      }
+      // Reactivate previously revoked membership inside same hospital without duplicating rows
+      existingMem.branchId = branch.id;
+      existingMem.allowedBranchIds = allowedBranchIds;
+      existingMem.roleIds = [...new Set(input.roleIds)];
+      existingMem.departmentName = input.departmentName?.trim() || existingMem.departmentName;
+      existingMem.isActive = true;
+      existingMem.status = 'active';
+      existingMem.revokedAt = undefined;
+      existingMem.revokedReason = undefined;
+      existingMem.version += 1;
+      existingMem.updatedAt = ts;
+      existingMem.updatedBy = session.userId;
+      membership = existingMem;
+    } else {
+      membership = {
+        id: generateId('mem'),
+        tenantId: session.tenantId,
+        userId: user.id,
+        hospitalId: hosp.id,
+        branchId: branch.id,
+        allowedBranchIds,
+        roleIds: [...new Set(input.roleIds)],
+        isActive: true,
+        status: 'active',
+        departmentName: input.departmentName?.trim() || user.departmentName,
+        createdAt: ts,
+        createdBy: session.userId,
+        updatedAt: ts,
+        updatedBy: session.userId,
+        version: 1,
+        deletedAt: null,
+      };
+      db.memberships.push(membership);
+    }
+
+    if (hasDoctorRole(db, session.tenantId, input.roleIds)) {
+      ensureHrEmployeeForDoctorUser(db, session, user, {
+        hospitalId: hosp.id,
+        branchId: branch.id,
+        department: input.departmentName?.trim() || user.departmentName || 'General Medicine',
+      });
+    }
+
+    recordAudit(db, session, {
+      action: existingMem ? 'update' : 'create',
+      resource: 'memberships',
+      recordId: membership.id,
+      summary: `Linked existing user "${user.fullName}" (${user.email}) to ${hosp.name}`,
+    });
+    persistDb(db);
+    return { user, membership };
+  },
+
+  assignMembershipRoles(session: SessionContext, userId: string, roleIds: string[]): Membership {
+    const db = getDb();
+    requirePermission(db, session, 'users.update', 'users');
+    if (roleIds.length === 0) throw new ValidationError('Assign at least one role.');
+
+    for (const rid of roleIds) {
+      const role = db.roles.find((r) => r.id === rid && r.deletedAt === null);
+      if (!role) throw new NotFoundError(`Role "${rid}" not found.`);
+      assertTenantScope(db, session, role.tenantId, 'roles', role.id);
+    }
+
+    const mem = db.memberships.find(
+      (m) => m.userId === userId && m.tenantId === session.tenantId && m.deletedAt === null
+    );
+    if (!mem) throw new NotFoundError('Membership not found in this hospital.');
+
+    const ts = nowISO();
+    mem.roleIds = [...new Set(roleIds)];
+    mem.version += 1;
+    mem.updatedAt = ts;
+    mem.updatedBy = session.userId;
+
+    if (hasDoctorRole(db, session.tenantId, mem.roleIds)) {
+      const user = db.users.find((u) => u.id === userId && u.deletedAt === null);
+      if (user) {
+        ensureHrEmployeeForDoctorUser(db, session, user, {
+          hospitalId: mem.hospitalId,
+          branchId: mem.branchId,
+          department: mem.departmentName || user.departmentName || 'General Medicine',
+        });
+      }
+    }
+
+    recordAudit(db, session, {
+      action: 'update',
+      resource: 'memberships',
+      recordId: mem.id,
+      summary: `Updated role assignments (${mem.roleIds.length}) for user ${userId}`,
+    });
+    persistDb(db);
+    return mem;
+  },
+
+  updateMembershipBranches(
+    session: SessionContext,
+    userId: string,
+    branchId: string,
+    allowedBranchIds: string[]
+  ): Membership {
+    const db = getDb();
+    requirePermission(db, session, 'users.update', 'users');
+    const mem = db.memberships.find(
+      (m) => m.userId === userId && m.tenantId === session.tenantId && m.deletedAt === null
+    );
+    if (!mem) throw new NotFoundError('Membership not found in this hospital.');
+
+    const primary = db.branches.find((b) => b.id === branchId && b.deletedAt === null);
+    if (!primary) throw new NotFoundError('Primary branch not found.');
+    assertTenantScope(db, session, primary.tenantId, 'branches', primary.id);
+
+    const uniqueBranches = [...new Set([branchId, ...allowedBranchIds])];
+    for (const bid of uniqueBranches) {
+      const ab = db.branches.find((b) => b.id === bid && b.deletedAt === null);
+      if (!ab) throw new NotFoundError(`Branch "${bid}" not found.`);
+      assertTenantScope(db, session, ab.tenantId, 'branches', ab.id);
+    }
+
+    mem.branchId = branchId;
+    mem.hospitalId = primary.hospitalId;
+    mem.allowedBranchIds = uniqueBranches;
+    mem.version += 1;
+    mem.updatedAt = nowISO();
+    mem.updatedBy = session.userId;
+
+    recordAudit(db, session, {
+      action: 'update',
+      resource: 'memberships',
+      recordId: mem.id,
+      summary: `Updated branch access (${uniqueBranches.length} branch(es)) for user ${userId}`,
+    });
+    persistDb(db);
+    return mem;
+  },
+
+  setMembershipStatus(session: SessionContext, userId: string, isActive: boolean): Membership {
+    const db = getDb();
+    requirePermission(db, session, 'users.update', 'users');
+    const mem = db.memberships.find(
+      (m) => m.userId === userId && m.tenantId === session.tenantId && m.deletedAt === null
+    );
+    if (!mem) throw new NotFoundError('Membership not found in this hospital.');
+
+    const ts = nowISO();
+    mem.isActive = isActive;
+    mem.status = isActive ? 'active' : 'inactive';
+    if (isActive) {
+      mem.revokedAt = undefined;
+      mem.revokedReason = undefined;
+    }
+    mem.version += 1;
+    mem.updatedAt = ts;
+    mem.updatedBy = session.userId;
+
+    const hrEmp = db.hrEmployees.find(
+      (e) => e.tenantId === session.tenantId && e.linkedUserId === userId && e.deletedAt === null
+    );
+    if (hrEmp) {
+      if (!isActive && hrEmp.status === 'active') {
+        hrEmp.status = 'inactive';
+        hrEmp.version += 1;
+        hrEmp.updatedAt = ts;
+        hrEmp.updatedBy = session.userId;
+      } else if (isActive && (hrEmp.status === 'inactive' || hrEmp.status === 'suspended')) {
+        hrEmp.status = 'active';
+        hrEmp.version += 1;
+        hrEmp.updatedAt = ts;
+        hrEmp.updatedBy = session.userId;
+      }
+    }
+
+    recordAudit(db, session, {
+      action: 'update',
+      resource: 'memberships',
+      recordId: mem.id,
+      summary: `${isActive ? 'Activated' : 'Deactivated'} hospital membership for user ${userId}`,
+    });
+    persistDb(db);
+    return mem;
+  },
+
+  revokeMembership(session: SessionContext, userId: string, reason: string): Membership {
+    const db = getDb();
+    requirePermission(db, session, 'users.update', 'users');
+    if (!reason.trim()) {
+      throw new ValidationError('Provide a reason for revoking hospital access.');
+    }
+    const mem = db.memberships.find(
+      (m) => m.userId === userId && m.tenantId === session.tenantId && m.deletedAt === null
+    );
+    if (!mem) throw new NotFoundError('Membership not found in this hospital.');
+
+    const ts = nowISO();
+    mem.isActive = false;
+    mem.status = 'revoked';
+    mem.revokedAt = ts;
+    mem.revokedReason = reason.trim();
+    mem.version += 1;
+    mem.updatedAt = ts;
+    mem.updatedBy = session.userId;
+
+    const hrEmp = db.hrEmployees.find(
+      (e) => e.tenantId === session.tenantId && e.linkedUserId === userId && e.deletedAt === null
+    );
+    if (hrEmp && hrEmp.status === 'active') {
+      hrEmp.status = 'inactive';
+      hrEmp.version += 1;
+      hrEmp.updatedAt = ts;
+      hrEmp.updatedBy = session.userId;
+    }
+
+    recordAudit(db, session, {
+      action: 'update',
+      resource: 'memberships',
+      recordId: mem.id,
+      summary: `Revoked hospital membership for user ${userId}`,
+      reason: reason.trim(),
+    });
+    persistDb(db);
+    return mem;
+  },
+
+  resetUserPassword(
+    session: SessionContext,
+    userId: string,
+    newPassword: string,
+    requireChangeOnNextLogin = true
+  ): { userId: string; resetAt: string } {
+    const db = getDb();
+    requirePermission(db, session, 'users.update', 'users');
+    if (!newPassword || newPassword.length < 6) {
+      throw new ValidationError('New password must be at least 6 characters.');
+    }
+
+    const mem = db.memberships.find(
+      (m) => m.userId === userId && m.tenantId === session.tenantId && m.deletedAt === null
+    );
+    const user = db.users.find(
+      (u) =>
+        u.id === userId &&
+        u.deletedAt === null &&
+        (u.tenantId === session.tenantId || Boolean(mem))
+    );
+    if (!user) throw new NotFoundError('User not found in this hospital.');
+
+    const ts = nowISO();
+    user.passwordDemo = newPassword;
+    user.passwordResetRequired = requireChangeOnNextLogin;
+    user.lastPasswordResetAt = ts;
+    user.version += 1;
+    user.updatedAt = ts;
+    user.updatedBy = session.userId;
+
+    recordAudit(db, session, {
+      action: 'update',
+      resource: 'users',
+      recordId: user.id,
+      summary: `Reset password for ${user.fullName} (requireChange=${requireChangeOnNextLogin})`,
+    });
+    persistDb(db);
+    return { userId: user.id, resetAt: ts };
   },
 
   registerDoctor(
@@ -666,23 +1124,54 @@ export const hospitalAdminApi = {
   updateUserRoles(session: SessionContext, userId: string, roleIds: string[], isActive: boolean): void {
     const db = getDb();
     requirePermission(db, session, 'users.update', 'users');
-    const user = db.users.find((u) => u.id === userId && u.deletedAt === null);
+    const mem = db.memberships.find(
+      (m) => m.userId === userId && m.tenantId === session.tenantId && m.deletedAt === null
+    );
+    const user = db.users.find(
+      (u) =>
+        u.id === userId &&
+        u.deletedAt === null &&
+        (u.tenantId === session.tenantId || Boolean(mem))
+    );
     if (!user) throw new NotFoundError('User not found.');
-    assertTenantScope(db, session, user.tenantId, 'users', userId);
+    if (!mem) assertTenantScope(db, session, user.tenantId, 'users', userId);
     if (roleIds.length === 0) throw new ValidationError('At least one role must remain assigned.');
 
-    user.isActive = isActive;
-    user.version += 1;
-    user.updatedAt = nowISO();
-    user.updatedBy = session.userId;
-
-    const mem = db.memberships.find((m) => m.userId === userId && m.deletedAt === null);
+    const ts = nowISO();
     if (mem) {
       mem.roleIds = [...roleIds];
       mem.isActive = isActive;
+      mem.status = isActive ? 'active' : 'inactive';
+      if (isActive) {
+        mem.revokedAt = undefined;
+        mem.revokedReason = undefined;
+      }
       mem.version += 1;
-      mem.updatedAt = nowISO();
+      mem.updatedAt = ts;
       mem.updatedBy = session.userId;
+    }
+
+    // Only flip global user.isActive off when the user has no other active memberships in other hospitals
+    if (isActive) {
+      user.isActive = true;
+      user.version += 1;
+      user.updatedAt = ts;
+      user.updatedBy = session.userId;
+    } else {
+      const hasOtherActive = db.memberships.some(
+        (m) =>
+          m.userId === userId &&
+          m.tenantId !== session.tenantId &&
+          m.deletedAt === null &&
+          m.isActive &&
+          m.status !== 'revoked'
+      );
+      if (!hasOtherActive && user.tenantId === session.tenantId) {
+        user.isActive = false;
+        user.version += 1;
+        user.updatedAt = ts;
+        user.updatedBy = session.userId;
+      }
     }
 
     const hrEmp = db.hrEmployees.find(
@@ -692,12 +1181,12 @@ export const hospitalAdminApi = {
       if (!isActive && hrEmp.status === 'active') {
         hrEmp.status = 'inactive';
         hrEmp.version += 1;
-        hrEmp.updatedAt = nowISO();
+        hrEmp.updatedAt = ts;
         hrEmp.updatedBy = session.userId;
       } else if (isActive && (hrEmp.status === 'inactive' || hrEmp.status === 'suspended')) {
         hrEmp.status = 'active';
         hrEmp.version += 1;
-        hrEmp.updatedAt = nowISO();
+        hrEmp.updatedAt = ts;
         hrEmp.updatedBy = session.userId;
       }
     }
@@ -706,7 +1195,7 @@ export const hospitalAdminApi = {
       action: 'update',
       resource: 'users',
       recordId: userId,
-      summary: `Updated roles & active=${isActive} for ${user.fullName}`,
+      summary: `Updated roles & active=${isActive} for ${user.fullName} in tenant ${session.tenantId}`,
     });
     persistDb(db);
   },

@@ -147,9 +147,10 @@ export const opdApi = {
 
     const user = db.users.find((u) => u.id === input.doctorId && u.deletedAt === null);
     if (!user) throw new NotFoundError('Doctor account not found.');
-    assertTenantScope(db, session, user.tenantId, 'users', user.id);
-
     const activeState = resolveDoctorActiveState(db, session.tenantId, user.id);
+    if (!activeState.membership) {
+      assertTenantScope(db, session, user.tenantId, 'users', user.id);
+    }
     if (!activeState.membership || !hasDoctorRole(db, session.tenantId, activeState.membership.roleIds)) {
       throw new ValidationError(`"${user.fullName}" does not hold the Doctor clinical role.`);
     }
@@ -461,13 +462,15 @@ export const opdApi = {
     if (input.kind === 'leave') {
       const user = db.users.find((u) => u.id === input.doctorId && u.deletedAt === null);
       if (!user) throw new NotFoundError('Registered doctor not found.');
-      assertTenantScope(db, session, user.tenantId, 'users', user.id);
+      const mem = db.memberships.find(
+        (m) => m.userId === user.id && m.tenantId === session.tenantId && m.deletedAt === null
+      );
+      if (!mem) {
+        assertTenantScope(db, session, user.tenantId, 'users', user.id);
+      }
       doctorName = user.fullName;
       const sch = db.doctorSchedules.find(
         (s) => s.tenantId === session.tenantId && s.doctorId === user.id && s.deletedAt === null
-      );
-      const mem = db.memberships.find(
-        (m) => m.userId === user.id && m.tenantId === session.tenantId && m.deletedAt === null
       );
       branchId = sch?.branchId ?? mem?.branchId ?? session.branchId;
     }

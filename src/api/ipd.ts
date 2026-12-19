@@ -284,8 +284,19 @@ export const ipdApi = {
       throw new ValidationError(`Double-bed assignment blocked: Bed ${bed.bedCode} is currently "${bed.status}".`);
     }
 
-    const doctor = db.users.find((u) => u.id === input.admittingDoctorId && u.deletedAt === null);
-    if (!doctor) throw new NotFoundError('Admitting doctor not found.');
+    const docMem = db.memberships.find(
+      (m) =>
+        m.userId === input.admittingDoctorId &&
+        m.tenantId === session.tenantId &&
+        m.deletedAt === null
+    );
+    const doctor = db.users.find(
+      (u) =>
+        u.id === input.admittingDoctorId &&
+        u.deletedAt === null &&
+        (u.tenantId === session.tenantId || Boolean(docMem))
+    );
+    if (!doctor) throw new NotFoundError('Admitting doctor not found in this hospital.');
 
     const ts = nowISO();
     const today = ts.slice(0, 10);

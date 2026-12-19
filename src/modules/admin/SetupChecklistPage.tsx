@@ -4,6 +4,7 @@ import { ArrowRight, CheckCircle2, CircleDashed } from 'lucide-react';
 import { api } from '../../api';
 import { useAuthStore } from '../../store/useAuthStore';
 import { Button, StatusChip } from '../../components/ui';
+import { CloudMigrationCard } from '../../components/admin/CloudMigrationCard';
 
 export function SetupChecklistPage() {
   const navigate = useNavigate();
@@ -64,6 +65,8 @@ export function SetupChecklistPage() {
           </div>
         ))}
       </div>
+
+      <CloudMigrationCard />
     </div>
   );
 }

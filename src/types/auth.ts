@@ -84,7 +84,11 @@ export interface User extends BaseEntity {
   isSuperAdmin: boolean;
   isActive: boolean;
   isDemoAccount?: boolean;
+  passwordResetRequired?: boolean;
+  lastPasswordResetAt?: string;
 }
+
+export type MembershipStatus = 'active' | 'inactive' | 'revoked';
 
 export interface Membership extends BaseEntity {
   userId: string;
@@ -93,6 +97,20 @@ export interface Membership extends BaseEntity {
   allowedBranchIds: string[];
   roleIds: string[];
   isActive: boolean;
+  status?: MembershipStatus;
+  revokedAt?: string;
+  revokedReason?: string;
+  departmentName?: string;
+}
+
+export interface HospitalMembershipSummary {
+  membershipId: string;
+  tenantId: string;
+  tenantName: string;
+  hospitalId: string;
+  hospitalName: string;
+  branchId: string;
+  roleIds: string[];
 }
 
 export interface SessionContext {
@@ -110,6 +128,9 @@ export interface SessionContext {
   permissions: PermissionCode[];
   isSuperAdmin: boolean;
   loginAt: string;
+  sessionToken?: string;
+  availableHospitals?: HospitalMembershipSummary[];
+  passwordResetRequired?: boolean;
 }
 
 export type LanguageCode = 'en' | 'hi' | 'gu';

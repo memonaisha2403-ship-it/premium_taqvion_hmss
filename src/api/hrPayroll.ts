@@ -51,7 +51,12 @@ export const hrPayrollApi = {
           ? db.users.find((u) => u.id === e.linkedUserId && u.deletedAt === null)
           : undefined;
         const linkedMem = linkedUser
-          ? db.memberships.find((m) => m.userId === linkedUser.id && m.deletedAt === null)
+          ? db.memberships.find(
+              (m) =>
+                m.userId === linkedUser.id &&
+                m.tenantId === session.tenantId &&
+                m.deletedAt === null
+            )
           : undefined;
         const isDoctor = Boolean(
           linkedMem && hasDoctorRole(db, session.tenantId, linkedMem.roleIds)
@@ -196,7 +201,12 @@ export const hrPayrollApi = {
         (u) => u.id === linkedUserId && u.deletedAt === null
       );
       if (!existingUser) throw new NotFoundError('Linked staff user not found.');
-      assertTenantScope(db, session, existingUser.tenantId, 'users', existingUser.id);
+      const existingMemCheck = db.memberships.find(
+        (m) => m.userId === existingUser.id && m.tenantId === session.tenantId && m.deletedAt === null
+      );
+      if (!existingMemCheck) {
+        assertTenantScope(db, session, existingUser.tenantId, 'users', existingUser.id);
+      }
 
       if (input.registerAsDoctor) {
         requirePermission(db, session, 'users.update', 'users');
@@ -343,24 +353,48 @@ export const hrPayrollApi = {
     emp.updatedBy = session.userId;
 
     if (emp.linkedUserId) {
+      const mem = db.memberships.find(
+        (m) =>
+          m.userId === emp.linkedUserId &&
+          m.tenantId === session.tenantId &&
+          m.deletedAt === null
+      );
       const user = db.users.find(
-        (u) => u.id === emp.linkedUserId && u.tenantId === session.tenantId && u.deletedAt === null
+        (u) =>
+          u.id === emp.linkedUserId &&
+          u.deletedAt === null &&
+          (u.tenantId === session.tenantId || Boolean(mem))
       );
       if (user && (status === 'active' || status === 'inactive' || status === 'suspended')) {
         const shouldBeActive = status === 'active';
-        user.isActive = shouldBeActive;
-        user.version += 1;
-        user.updatedAt = ts;
-        user.updatedBy = session.userId;
-
-        const mem = db.memberships.find(
-          (m) => m.userId === user.id && m.tenantId === session.tenantId && m.deletedAt === null
-        );
-        if (mem) {
+        if (mem && mem.status !== 'revoked') {
           mem.isActive = shouldBeActive;
+          mem.status = shouldBeActive ? 'active' : 'inactive';
           mem.version += 1;
           mem.updatedAt = ts;
           mem.updatedBy = session.userId;
+        }
+        // Only deactivate the global user account when it has no other active hospital memberships
+        if (!shouldBeActive) {
+          const otherActive = db.memberships.some(
+            (m) =>
+              m.userId === user.id &&
+              m.tenantId !== session.tenantId &&
+              m.deletedAt === null &&
+              m.isActive &&
+              m.status !== 'revoked'
+          );
+          if (!otherActive && user.tenantId === session.tenantId) {
+            user.isActive = false;
+            user.version += 1;
+            user.updatedAt = ts;
+            user.updatedBy = session.userId;
+          }
+        } else {
+          user.isActive = true;
+          user.version += 1;
+          user.updatedAt = ts;
+          user.updatedBy = session.userId;
         }
       }
     }

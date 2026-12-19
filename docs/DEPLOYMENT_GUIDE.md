@@ -91,3 +91,46 @@ The PWA manifest (`vite.config.ts`) configures `display: "standalone"`, `start_u
 1. Open the HTTPS URL in Chrome or Edge.
 2. Click the **Install** icon inside the right side of the browser address bar (or Menu -> **Cast, save, and share -> Install page as app**).
 3. Pin to taskbar/dock for reception kiosks, lab stations, and doctor desktops.
+
+---
+
+## 5. Cloud Backend Deployment (Django REST Framework + PostgreSQL 16 RLS)
+
+The production backend lives in `/backend/` and implements the full `/api/v1/*` contract with **PostgreSQL 16 Row-Level Security**, global `users` identity separated from hospital `memberships`, Argon2 password hashing, JWT revocation, and append-only chained `audit_events`.
+
+### 5.1 Environment Setup
+```bash
+cp backend/.env.example backend/.env
+# Generate a strong secret and set real PostgreSQL credentials (never commit .env):
+#   DJANGO_SECRET_KEY=<random-64-char-hex>
+#   POSTGRES_PASSWORD=<strong-password>
+#   DJANGO_ALLOWED_HOSTS=api.yourhospital.in
+#   CORS_ALLOWED_ORIGINS=https://hms.yourhospital.in
+```
+
+### 5.2 Start PostgreSQL 16 + Django API with Docker Compose
+```bash
+cd backend
+docker compose up -d --build
+# sql/001_schema_and_rls.sql runs automatically on first volume initialization.
+```
+
+### 5.3 Safe Migration of Existing `taqvion_hms_db_v11` Browser Data
+1. In the web app, open **Admin -> Setup Checklist -> Cloud Database Backup & Idempotent Migration** and click **Download Full Backup JSON** (never clears `localStorage`).
+2. Dry-run validate the export file on the backend server:
+   ```bash
+   python manage.py import_taqvion_export --input /path/to/backup.json --dry-run
+   ```
+3. Run the idempotent, resumable import with checkpoint & reconciliation report:
+   ```bash
+   python manage.py import_taqvion_export \
+     --input /path/to/backup.json \
+     --checkpoint /var/lib/taqvion/import.ckpt.json \
+     --report /var/lib/taqvion/reconciliation.json
+   ```
+4. Point the Node web server (`server.ts`) to Django by setting `DJANGO_BACKEND_URL=http://127.0.0.1:8000` (when unset, `server.ts` runs its built-in atomic transactional store at `.data/` with live SSE multi-device sync).
+
+### 5.4 Rollback Procedure
+- **Before cutover**: `localStorage` key `taqvion_hms_db_v11` is untouched; unset `DJANGO_BACKEND_URL` to revert instantly.
+- **After server-side import**: Every `/api/v1/migration/import` run saves a timestamped snapshot in `.data/backups/pre-migration-rev*.json`. Restore by stopping the server, copying the snapshot back to `.data/taqvion_server_db.json`, or restoring the latest `pg_dump` backup for PostgreSQL.
+

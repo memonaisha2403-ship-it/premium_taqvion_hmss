@@ -1,7 +1,8 @@
 import { ForbiddenError, ValidationError } from '../types/common';
-import type { SessionContext, User } from '../types/auth';
+import type { HospitalMembershipSummary, Membership, SessionContext, User } from '../types/auth';
 import { getDb, persistDb, saveStoredSession, getStoredSession } from './store';
 import { recordAudit, requireSession } from './guard';
+import type { HmsDatabase } from './store';
 
 export interface DemoAccountSummary {
   userId: string;
@@ -12,17 +13,46 @@ export interface DemoAccountSummary {
   tenantName: string;
 }
 
+function getUsableMembershipsForUser(db: HmsDatabase, user: User): Membership[] {
+  return db.memberships.filter((m) => {
+    if (m.userId !== user.id || m.deletedAt !== null) return false;
+    if (!m.isActive || m.status === 'inactive' || m.status === 'revoked') return false;
+    if (m.roleIds.length === 0) return false;
+    if (user.isSuperAdmin) return true;
+    const tenant = db.tenants.find((t) => t.id === m.tenantId && t.deletedAt === null);
+    return Boolean(tenant && tenant.subscriptionStatus !== 'suspended');
+  });
+}
+
+function buildHospitalSummaries(db: HmsDatabase, memberships: Membership[]): HospitalMembershipSummary[] {
+  return memberships.map((m) => {
+    const tenant = db.tenants.find((t) => t.id === m.tenantId);
+    const hospital = db.hospitals.find((h) => h.id === m.hospitalId);
+    return {
+      membershipId: m.id,
+      tenantId: m.tenantId,
+      tenantName: tenant?.name ?? m.tenantId,
+      hospitalId: m.hospitalId,
+      hospitalName: hospital?.name ?? m.hospitalId,
+      branchId: m.branchId,
+      roleIds: [...m.roleIds],
+    };
+  });
+}
+
 export const authApi = {
   listDemoAccounts(): DemoAccountSummary[] {
     const db = getDb();
     return db.users
       .filter((u) => u.isDemoAccount && u.isActive && u.deletedAt === null)
       .map((u) => {
-        const mem = db.memberships.find((m) => m.userId === u.id && m.isActive);
+        const mem = db.memberships.find(
+          (m) => m.userId === u.id && m.deletedAt === null && m.isActive && m.status !== 'revoked'
+        );
         const roleNames = (mem?.roleIds ?? [])
           .map((rid) => db.roles.find((r) => r.id === rid)?.name ?? rid)
           .join(' / ');
-        const tenant = db.tenants.find((t) => t.id === u.tenantId);
+        const tenant = db.tenants.find((t) => t.id === (mem?.tenantId ?? u.tenantId));
         return {
           userId: u.id,
           fullName: u.fullName,
@@ -34,11 +64,11 @@ export const authApi = {
       });
   },
 
-  login(email: string, password: string): SessionContext {
+  login(email: string, password: string, preferredTenantId?: string): SessionContext {
     const db = getDb();
     const trimmed = email.trim().toLowerCase();
     const user: User | undefined = db.users.find(
-      (u) => u.email.toLowerCase() === trimmed && u.deletedAt === null
+      (u) => u.email.trim().toLowerCase() === trimmed && u.deletedAt === null
     );
     if (!user || user.passwordDemo !== password) {
       throw new ValidationError('Invalid email or demo password.');
@@ -46,17 +76,30 @@ export const authApi = {
     if (!user.isActive) {
       throw new ForbiddenError('This user account is deactivated.');
     }
-    const mem = db.memberships.find((m) => m.userId === user.id && m.isActive);
-    if (!mem || mem.roleIds.length === 0) {
-      throw new ForbiddenError('No active branch or role membership assigned to this user.');
-    }
-    if (!user.isSuperAdmin) {
-      const tenant = db.tenants.find((t) => t.id === user.tenantId && t.deletedAt === null);
-      if (!tenant || tenant.subscriptionStatus === 'suspended') {
+
+    const allMemberships = db.memberships.filter(
+      (m) => m.userId === user.id && m.deletedAt === null
+    );
+    const usable = getUsableMembershipsForUser(db, user);
+
+    if (usable.length === 0) {
+      if (allMemberships.length > 0 && allMemberships.every((m) => m.status === 'revoked')) {
+        throw new ForbiddenError('Your hospital access has been revoked. Contact the hospital administrator.');
+      }
+      if (
+        !user.isSuperAdmin &&
+        allMemberships.some((m) => m.isActive && m.status !== 'revoked')
+      ) {
         throw new ForbiddenError('Tenant subscription is suspended. Contact TAQVION Platform Admin.');
       }
+      throw new ForbiddenError('No active branch or role membership assigned to this user.');
     }
-    const activeRole = db.roles.find((r) => r.id === mem.roleIds[0]);
+
+    const mem =
+      (preferredTenantId ? usable.find((m) => m.tenantId === preferredTenantId) : undefined) ??
+      usable[0];
+
+    const activeRole = db.roles.find((r) => r.id === mem.roleIds[0] && r.deletedAt === null);
     if (!activeRole) {
       throw new ForbiddenError('Assigned role definition is missing.');
     }
@@ -65,7 +108,7 @@ export const authApi = {
       userId: user.id,
       userName: user.fullName,
       userEmail: user.email,
-      tenantId: user.tenantId,
+      tenantId: mem.tenantId,
       hospitalId: mem.hospitalId,
       branchId: mem.branchId,
       allowedBranchIds: mem.allowedBranchIds,
@@ -76,6 +119,8 @@ export const authApi = {
       permissions: [...activeRole.permissions],
       isSuperAdmin: user.isSuperAdmin,
       loginAt: new Date().toISOString(),
+      availableHospitals: buildHospitalSummaries(db, usable),
+      passwordResetRequired: user.passwordResetRequired,
     };
 
     recordAudit(db, session, {
@@ -89,13 +134,63 @@ export const authApi = {
     return session;
   },
 
+  switchHospital(session: SessionContext, targetTenantId: string, targetHospitalId?: string): SessionContext {
+    const db = getDb();
+    const active = requireSession(session);
+    const user = db.users.find((u) => u.id === active.userId && u.deletedAt === null);
+    if (!user || !user.isActive) {
+      throw new ForbiddenError('User account is inactive.');
+    }
+
+    const usable = getUsableMembershipsForUser(db, user);
+    const targetMem = usable.find(
+      (m) =>
+        m.tenantId === targetTenantId &&
+        (!targetHospitalId || m.hospitalId === targetHospitalId)
+    );
+    if (!targetMem) {
+      throw new ForbiddenError('You do not have an active membership in the requested hospital.');
+    }
+
+    const activeRole = db.roles.find((r) => r.id === targetMem.roleIds[0] && r.deletedAt === null);
+    if (!activeRole) {
+      throw new ValidationError('No valid role configured for the requested hospital membership.');
+    }
+
+    const updated: SessionContext = {
+      ...active,
+      tenantId: targetMem.tenantId,
+      hospitalId: targetMem.hospitalId,
+      branchId: targetMem.branchId,
+      allowedBranchIds: [...targetMem.allowedBranchIds],
+      activeRoleId: activeRole.id,
+      activeRoleCode: activeRole.code,
+      activeRoleName: activeRole.name,
+      availableRoleIds: [...targetMem.roleIds],
+      permissions: [...activeRole.permissions],
+      availableHospitals: buildHospitalSummaries(db, usable),
+    };
+
+    recordAudit(db, updated, {
+      action: 'role_switch',
+      resource: 'session_hospital',
+      recordId: targetMem.hospitalId,
+      summary: `Switched active hospital context to ${targetMem.hospitalId}`,
+    });
+    persistDb(db);
+    saveStoredSession(updated);
+    return updated;
+  },
+
   switchRole(session: SessionContext, nextRoleId: string): SessionContext {
     const db = getDb();
     const active = requireSession(session);
     if (!active.availableRoleIds.includes(nextRoleId)) {
       throw new ForbiddenError('You are not assigned to the requested role.');
     }
-    const role = db.roles.find((r) => r.id === nextRoleId && r.deletedAt === null);
+    const role = db.roles.find(
+      (r) => r.id === nextRoleId && r.tenantId === active.tenantId && r.deletedAt === null
+    );
     if (!role) {
       throw new ValidationError('Role not found.');
     }

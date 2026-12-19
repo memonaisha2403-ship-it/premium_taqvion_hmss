@@ -286,6 +286,29 @@ export interface HmsDatabase {
 }
 
 let cachedDb: HmsDatabase | null = null;
+let cloudSyncHook: ((db: HmsDatabase) => void) | null = null;
+const dbChangeListeners = new Set<() => void>();
+
+export function setCloudSyncHook(fn: ((db: HmsDatabase) => void) | null): void {
+  cloudSyncHook = fn;
+}
+
+export function subscribeDbChange(listener: () => void): () => void {
+  dbChangeListeners.add(listener);
+  return () => {
+    dbChangeListeners.delete(listener);
+  };
+}
+
+function notifyDbListeners(): void {
+  dbChangeListeners.forEach((fn) => {
+    try {
+      fn();
+    } catch {
+      // keep store notifications resilient
+    }
+  });
+}
 
 export function broadcastOpdSync(): void {
   if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
@@ -325,6 +348,18 @@ export function persistDb(db: HmsDatabase): void {
   cachedDb = db;
   getStorageAdapter().setItem(DB_STORAGE_KEY, JSON.stringify(db));
   broadcastOpdSync();
+  notifyDbListeners();
+  if (cloudSyncHook) {
+    cloudSyncHook(db);
+  }
+}
+
+/** Hydrate state from authoritative server snapshot without triggering an echo upload. */
+export function replaceDbFromServer(db: HmsDatabase): void {
+  cachedDb = db;
+  getStorageAdapter().setItem(DB_STORAGE_KEY, JSON.stringify(db));
+  broadcastOpdSync();
+  notifyDbListeners();
 }
 
 export function resetDbToSeed(): HmsDatabase {
