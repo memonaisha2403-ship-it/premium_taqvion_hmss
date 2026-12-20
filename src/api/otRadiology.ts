@@ -5,6 +5,9 @@ import type {
   OtBooking,
   OtBookingStatus,
   OtConsumableLine,
+  OtRoom,
+  OtRoomStatus,
+  OtRoomType,
   RadModality,
   RadOrder,
   RadOrderStatus,
@@ -48,6 +51,164 @@ export const otApi = {
     return { rooms, bookings, surgicalItems, storeBatches, equipmentCatalog: OT_EQUIPMENT_CATALOG };
   },
 
+  getLetterhead(session: SessionContext) {
+    const db = getDb();
+    requirePermission(db, session, 'ot.view', 'ot');
+    return db.hospitals.find(
+      (h) => h.tenantId === session.tenantId && h.id === session.hospitalId && h.deletedAt === null
+    )?.letterhead;
+  },
+
+  saveRoom(
+    session: SessionContext,
+    input: {
+      id?: string;
+      name: string;
+      code: string;
+      specialty: string;
+      department?: string;
+      floor?: string;
+      capacity?: number;
+      otType?: OtRoomType;
+      equipmentAvailable?: string[];
+      assignedStaff?: string;
+      status?: OtRoomStatus;
+      isEmergencyDedicated?: boolean;
+      notes?: string;
+    }
+  ): OtRoom {
+    const db = getDb();
+    requirePermission(db, session, input.id ? 'ot.update' : 'ot.create', 'ot');
+
+    const name = input.name.trim();
+    const code = input.code.trim().toUpperCase();
+    if (!name || !code) {
+      throw new ValidationError('OT Room name and OT number/code are required.');
+    }
+
+    const dup = db.otRooms.find(
+      (r) =>
+        r.branchId === session.branchId &&
+        r.code.trim().toUpperCase() === code &&
+        r.id !== input.id
+    );
+    if (dup) {
+      throw new ValidationError(`An OT room with code "${code}" already exists in this branch.`);
+    }
+
+    const status: OtRoomStatus = input.status ?? 'available';
+    const isActive = status !== 'inactive';
+    const isEmergencyDedicated = Boolean(input.isEmergencyDedicated || input.otType === 'Emergency');
+
+    if (input.id) {
+      const existing = db.otRooms.find((r) => r.id === input.id);
+      if (!existing) throw new NotFoundError('OT Room not found.');
+      const br = db.branches.find((b) => b.id === existing.branchId && b.deletedAt === null);
+      if (br) assertTenantScope(db, session, br.tenantId, 'ot', existing.id);
+
+      Object.assign(existing, {
+        tenantId: session.tenantId,
+        name,
+        code,
+        specialty: input.specialty.trim() || 'General Surgery',
+        department: input.department?.trim() || existing.department,
+        floor: input.floor?.trim() || existing.floor,
+        capacity: input.capacity !== undefined ? Math.max(1, Number(input.capacity) || 1) : existing.capacity ?? 1,
+        otType: input.otType ?? existing.otType ?? 'General',
+        equipmentAvailable: input.equipmentAvailable ?? existing.equipmentAvailable ?? [],
+        assignedStaff: input.assignedStaff?.trim() ?? existing.assignedStaff,
+        status,
+        isActive,
+        notes: input.notes?.trim() ?? existing.notes,
+        isEmergencyDedicated,
+      });
+
+      recordAudit(db, session, {
+        action: 'update',
+        resource: 'ot',
+        recordId: existing.id,
+        summary: `Updated OT Room ${code} (${name}) — status: ${status}`,
+      });
+      persistDb(db);
+      return existing;
+    }
+
+    const room: OtRoom = {
+      id: generateId('otr'),
+      tenantId: session.tenantId,
+      branchId: session.branchId,
+      name,
+      code,
+      specialty: input.specialty.trim() || 'General Surgery',
+      department: input.department?.trim() || 'Operation Theatre',
+      floor: input.floor?.trim() || '2nd Floor',
+      capacity: Math.max(1, Number(input.capacity) || 1),
+      otType: input.otType ?? 'General',
+      equipmentAvailable: input.equipmentAvailable ?? [],
+      assignedStaff: input.assignedStaff?.trim() || undefined,
+      status,
+      isActive,
+      notes: input.notes?.trim() || undefined,
+      isEmergencyDedicated,
+    };
+    db.otRooms.push(room);
+    recordAudit(db, session, {
+      action: 'create',
+      resource: 'ot',
+      recordId: room.id,
+      summary: `Created OT Room ${room.code} (${room.name})`,
+    });
+    persistDb(db);
+    return room;
+  },
+
+  setRoomStatus(session: SessionContext, roomId: string, status: OtRoomStatus): OtRoom {
+    const db = getDb();
+    requirePermission(db, session, 'ot.update', 'ot');
+    const room = db.otRooms.find((r) => r.id === roomId);
+    if (!room) throw new NotFoundError('OT Room not found.');
+    const br = db.branches.find((b) => b.id === room.branchId && b.deletedAt === null);
+    if (br) assertTenantScope(db, session, br.tenantId, 'ot', room.id);
+
+    room.status = status;
+    room.isActive = status !== 'inactive';
+    recordAudit(db, session, {
+      action: 'update',
+      resource: 'ot',
+      recordId: room.id,
+      summary: `OT Room ${room.code} status -> ${status}`,
+    });
+    persistDb(db);
+    return room;
+  },
+
+  deleteUnusedRoom(session: SessionContext, roomId: string): void {
+    const db = getDb();
+    requirePermission(db, session, 'ot.update', 'ot');
+    const idx = db.otRooms.findIndex((r) => r.id === roomId);
+    if (idx === -1) throw new NotFoundError('OT Room not found.');
+    const room = db.otRooms[idx];
+    const br = db.branches.find((b) => b.id === room.branchId && b.deletedAt === null);
+    if (br) assertTenantScope(db, session, br.tenantId, 'ot', room.id);
+
+    const used = db.otBookings.some(
+      (b) => b.otRoomId === roomId && b.deletedAt === null
+    );
+    if (used) {
+      throw new ValidationError(
+        `Cannot delete OT Room "${room.name}" because it has existing booking history. Deactivate it instead.`
+      );
+    }
+    db.otRooms.splice(idx, 1);
+    recordAudit(db, session, {
+      action: 'update',
+      resource: 'ot',
+      recordId: room.id,
+      summary: `Deleted unused OT Room ${room.code} (${room.name})`,
+    });
+    persistDb(db);
+  },
+
   bookSurgery(
     session: SessionContext,
     input: {
@@ -61,6 +222,8 @@ export const otApi = {
       startTime: string;
       endTime: string;
       isEmergency: boolean;
+      priority?: 'routine' | 'urgent' | 'emergency';
+      preOpInstructions?: string;
       allowEmergencyOverride?: boolean;
       surgeonId: string;
       anaesthetistId: string;
@@ -86,6 +249,13 @@ export const otApi = {
     const roomBranch = db.branches.find((br) => br.id === room.branchId && br.deletedAt === null);
     if (!roomBranch) throw new NotFoundError('OT Room branch not found.');
     assertTenantScope(db, session, roomBranch.tenantId, 'ot', room.id);
+
+    if (room.isActive === false || room.status === 'inactive') {
+      throw new ValidationError(`OT Room "${room.name}" is inactive and cannot be booked.`);
+    }
+    if (room.status === 'maintenance') {
+      throw new ValidationError(`OT Room "${room.name}" is currently under maintenance and cannot be booked.`);
+    }
 
     if (input.admissionId) {
       const adm = db.ipdAdmissions.find((a) => a.id === input.admissionId && a.deletedAt === null);
@@ -157,7 +327,9 @@ export const otApi = {
       scheduledDate: input.scheduledDate,
       startTime: input.startTime,
       endTime: input.endTime,
-      isEmergency: input.isEmergency,
+      isEmergency: input.isEmergency || input.priority === 'emergency',
+      priority: input.priority ?? (input.isEmergency ? 'emergency' : 'routine'),
+      preOpInstructions: input.preOpInstructions?.trim() || undefined,
       surgeonId: surgeon.id,
       surgeonName: surgeon.fullName,
       anaesthetistId: anaesthetist.id,

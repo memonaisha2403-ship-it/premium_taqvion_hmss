@@ -50,6 +50,7 @@ export function LabWorkspacePage() {
   const { session, can } = useAuthStore();
   const [tab, setTab] = useState<LisTab>('queue');
   const [statusFilter, setStatusFilter] = useState<'all' | LabSpecimenStatus>('all');
+  const [queueSearch, setQueueSearch] = useState('');
   const [tick, setTick] = useState(Date.now());
   const [versionTick, setVersionTick] = useState(0);
 
@@ -100,9 +101,18 @@ export function LabWorkspacePage() {
 
   if (!session || !data) return null;
 
-  const filteredOrders = data.workOrders.filter((w) =>
-    statusFilter === 'all' ? true : w.status === statusFilter
-  );
+  const qLower = queueSearch.trim().toLowerCase();
+  const filteredOrders = data.workOrders.filter((w) => {
+    const matchSt = statusFilter === 'all' ? true : w.status === statusFilter;
+    const matchQ =
+      !qLower ||
+      w.patientName.toLowerCase().includes(qLower) ||
+      w.patientUhid.toLowerCase().includes(qLower) ||
+      w.accessionNumber.toLowerCase().includes(qLower) ||
+      w.barcodeValue.toLowerCase().includes(qLower) ||
+      w.testName.toLowerCase().includes(qLower);
+    return matchSt && matchQ;
+  });
   const unackCritCount = data.workOrders.filter(
     (w) => w.hasCriticalValue && !w.criticalReadBackAt
   ).length;
@@ -224,6 +234,34 @@ export function LabWorkspacePage() {
         </div>
       </div>
 
+      {/* Lab Technician Stage Breakdown */}
+      <div className="grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-9 gap-2">
+        {[
+          { label: 'Pending Collect', val: data.workOrders.filter((w) => w.status === 'ordered' || w.status === 'recollect').length, st: 'ordered' as const },
+          { label: 'Collected', val: data.workOrders.filter((w) => w.status === 'collected').length, st: 'collected' as const },
+          { label: 'Received', val: data.workOrders.filter((w) => w.status === 'received').length, st: 'received' as const },
+          { label: 'Processing', val: data.workOrders.filter((w) => w.status === 'in_process').length, st: 'in_process' as const },
+          { label: 'Pending Verify', val: data.workOrders.filter((w) => w.status === 'resulted').length, st: 'resulted' as const },
+          { label: 'Path. Review', val: data.workOrders.filter((w) => w.status === 'verified').length, st: 'verified' as const },
+          { label: 'Urgent / STAT', val: data.workOrders.filter((w) => (w.priority === 'urgent' || w.priority === 'stat') && w.status !== 'released').length, st: 'all' as const },
+          { label: 'Rejected', val: data.workOrders.filter((w) => w.status === 'rejected_sample').length, st: 'rejected_sample' as const },
+          { label: 'Released', val: data.workOrders.filter((w) => w.status === 'released').length, st: 'released' as const },
+        ].map((card) => (
+          <button
+            key={card.label}
+            type="button"
+            onClick={() => {
+              setTab('queue');
+              setStatusFilter(card.st);
+            }}
+            className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-left hover:border-[#020B2D] cursor-pointer"
+          >
+            <div className="text-[10px] font-medium text-slate-500 truncate">{card.label}</div>
+            <div className="text-base font-bold tabular-nums text-[#020B2D]">{card.val}</div>
+          </button>
+        ))}
+      </div>
+
       {/* Tabs */}
       <div className="flex flex-wrap gap-1.5 border-b border-slate-200 pb-2">
         {(
@@ -287,7 +325,16 @@ export function LabWorkspacePage() {
             </div>
           )}
 
-          {/* Status filter bar */}
+          {/* Patient / Barcode Search + Status filter bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <input
+              type="text"
+              value={queueSearch}
+              onChange={(e) => setQueueSearch(e.target.value)}
+              placeholder="Scan barcode or search patient name, UHID, accession..."
+              className="hms-focus w-full sm:w-80 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs"
+            />
+          </div>
           <div className="flex flex-wrap gap-1.5">
             {(
               [

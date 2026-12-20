@@ -39,14 +39,82 @@
   outline-offset: 2px;
 }
 
-/* Print styles for Letterhead, Reports, Receipts */
+/* Print styles for isolated Prescription, Bill, Lab Report, OT Slip, and Receipt documents */
 @media print {
+  html,
   body {
     background: #FFFFFF !important;
     color: #000000 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
   .no-print {
     display: none !important;
+  }
+  body.taqvion-printing > #root {
+    display: none !important;
+  }
+  body.taqvion-printing > .taqvion-print-portal {
+    position: static !important;
+    inset: auto !important;
+    display: block !important;
+    background: #FFFFFF !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    box-shadow: none !important;
+  }
+  body.taqvion-printing .print-modal-card {
+    max-height: none !important;
+    max-width: 100% !important;
+    width: 100% !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    overflow: visible !important;
+  }
+  body.taqvion-printing .print-only-container {
+    position: static !important;
+    box-shadow: none !important;
+    border: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    overflow: visible !important;
+    background: #FFFFFF !important;
+  }
+  body.taqvion-printing table {
+    page-break-inside: auto;
+  }
+  body.taqvion-printing tr {
+    page-break-inside: avoid;
+    break-inside: avoid;
+  }
+  body.taqvion-printing thead {
+    display: table-header-group;
+  }
+  body.taqvion-printing .print-keep-together {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  body.taqvion-printing.taqvion-paper-thermal80 .print-only-container {
+    font-size: 10px !important;
+    line-height: 1.3 !important;
+  }
+  body.taqvion-printing.taqvion-paper-thermal80 th,
+  body.taqvion-printing.taqvion-paper-thermal80 td {
+    padding: 3px 4px !important;
+    font-size: 9px !important;
+  }
+  body.taqvion-printing.taqvion-paper-a5 .print-only-container {
+    font-size: 11px !important;
   }
   .print-only-container {
     position: static !important;

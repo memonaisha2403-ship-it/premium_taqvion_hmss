@@ -28,11 +28,11 @@ function pickReferenceRange(ranges: LabReferenceRange[], age: number, sex: 'M' |
 }
 
 function evaluateFlag(
-  dataType: 'numeric' | 'text',
+  dataType: LabTestCatalogItem['parameters'][number]['dataType'],
   rawText: string,
   range?: LabReferenceRange
 ): { flag: ResultFlag; numeric?: number; refLabel: string } {
-  if (dataType === 'text' || !range) {
+  if (dataType !== 'numeric' && dataType !== 'calculated' || !range) {
     const refLabel = range?.textReference ?? 'Reference';
     const isAbnormal = /positive|reactive|detected|growth/i.test(rawText) && !/no growth|non-reactive|negative/i.test(rawText);
     return { flag: isAbnormal ? 'abnormal' : 'normal', refLabel };
@@ -105,22 +105,55 @@ export const lisApi = {
       id?: string;
       code: string;
       name: string;
+      shortName?: string;
       category: LabTestCatalogItem['category'];
+      department?: string;
       isProfile: boolean;
+      panelTestIds?: string[];
       specimenType: LabTestCatalogItem['specimenType'];
       containerColor: string;
+      sampleVolume?: string;
+      collectionInstructions?: string;
+      patientPreparation?: string;
+      processingMethod?: string;
+      analyzer?: string;
+      methodology?: string;
+      reportFormat?: string;
+      loincCode?: string;
+      clinicalNotes?: string;
       tatMinutes: number;
       isOutsourced: boolean;
       outsourcedLabName?: string;
       cashPricePaise: number;
+      isActive?: boolean;
       parameters: LabTestCatalogItem['parameters'];
     }
   ): LabTestCatalogItem {
     const db = getDb();
-    requirePermission(db, session, 'lab.create', 'lab');
+    requirePermission(db, session, input.id ? 'lab.update' : 'lab.create', 'lab');
     if (!input.code.trim() || !input.name.trim()) {
       throw new ValidationError('Test code and name are required.');
     }
+    const normCode = input.code.trim().toUpperCase();
+    const dup = db.labTestCatalog.find(
+      (t) =>
+        t.tenantId === session.tenantId &&
+        t.deletedAt === null &&
+        t.code.trim().toUpperCase() === normCode &&
+        t.id !== input.id
+    );
+    if (dup) {
+      throw new ValidationError(`A lab test with code "${normCode}" already exists.`);
+    }
+
+    const orderedParams = input.parameters.map((p, idx) => ({
+      ...p,
+      code: p.code.trim().toUpperCase() || `P${idx + 1}`,
+      name: p.name.trim() || `Parameter ${idx + 1}`,
+      displayOrder: idx + 1,
+      isActive: p.isActive ?? true,
+    }));
+
     const ts = nowISO();
     if (input.id) {
       const existing = db.labTestCatalog.find((t) => t.id === input.id && t.deletedAt === null);
@@ -128,11 +161,19 @@ export const lisApi = {
       assertTenantScope(db, session, existing.tenantId, 'lab', existing.id);
       Object.assign(existing, {
         ...input,
-        code: input.code.trim().toUpperCase(),
+        code: normCode,
         name: input.name.trim(),
+        parameters: orderedParams,
+        isActive: input.isActive ?? existing.isActive,
         updatedAt: ts,
         updatedBy: session.userId,
         version: existing.version + 1,
+      });
+      recordAudit(db, session, {
+        action: 'update',
+        resource: 'lab',
+        recordId: existing.id,
+        summary: `Updated lab catalogue test ${normCode} (${orderedParams.length} params)`,
       });
       persistDb(db);
       return existing;
@@ -141,18 +182,30 @@ export const lisApi = {
     const item: LabTestCatalogItem = {
       id: generateId('lt'),
       tenantId: session.tenantId,
-      code: input.code.trim().toUpperCase(),
+      code: normCode,
       name: input.name.trim(),
+      shortName: input.shortName?.trim() || undefined,
       category: input.category,
+      department: input.department?.trim() || undefined,
       isProfile: input.isProfile,
+      panelTestIds: input.panelTestIds,
       specimenType: input.specimenType,
       containerColor: input.containerColor.trim() || 'Standard Tube',
+      sampleVolume: input.sampleVolume?.trim() || undefined,
+      collectionInstructions: input.collectionInstructions?.trim() || undefined,
+      patientPreparation: input.patientPreparation?.trim() || undefined,
+      processingMethod: input.processingMethod?.trim() || undefined,
+      analyzer: input.analyzer?.trim() || undefined,
+      methodology: input.methodology?.trim() || undefined,
+      reportFormat: input.reportFormat?.trim() || undefined,
+      loincCode: input.loincCode?.trim() || undefined,
+      clinicalNotes: input.clinicalNotes?.trim() || undefined,
       tatMinutes: input.tatMinutes,
       isOutsourced: input.isOutsourced,
       outsourcedLabName: input.outsourcedLabName?.trim() || undefined,
       cashPricePaise: input.cashPricePaise,
-      parameters: input.parameters,
-      isActive: true,
+      parameters: orderedParams,
+      isActive: input.isActive ?? true,
       createdAt: ts,
       createdBy: session.userId,
       updatedAt: ts,
@@ -161,8 +214,131 @@ export const lisApi = {
       deletedAt: null,
     };
     db.labTestCatalog.unshift(item);
+    recordAudit(db, session, {
+      action: 'create',
+      resource: 'lab',
+      recordId: item.id,
+      summary: `Created lab catalogue test ${normCode} (${orderedParams.length} params)`,
+    });
     persistDb(db);
     return item;
+  },
+
+  duplicateCatalogTest(session: SessionContext, testId: string): LabTestCatalogItem {
+    const db = getDb();
+    requirePermission(db, session, 'lab.create', 'lab');
+    const src = db.labTestCatalog.find((t) => t.id === testId && t.deletedAt === null);
+    if (!src) throw new NotFoundError('Lab test not found.');
+    assertTenantScope(db, session, src.tenantId, 'lab', src.id);
+    const ts = nowISO();
+    const copy: LabTestCatalogItem = {
+      ...src,
+      id: generateId('lt'),
+      code: `${src.code}-COPY-${Math.floor(Math.random() * 90 + 10)}`,
+      name: `${src.name} (Copy)`,
+      parameters: src.parameters.map((p, idx) => ({
+        ...p,
+        id: `prm-${Date.now()}-${idx}`,
+        ranges: p.ranges.map((r) => ({ ...r })),
+      })),
+      createdAt: ts,
+      createdBy: session.userId,
+      updatedAt: ts,
+      updatedBy: session.userId,
+      version: 1,
+      deletedAt: null,
+    };
+    db.labTestCatalog.unshift(copy);
+    persistDb(db);
+    return copy;
+  },
+
+  toggleCatalogTestActive(session: SessionContext, testId: string): LabTestCatalogItem {
+    const db = getDb();
+    requirePermission(db, session, 'lab.update', 'lab');
+    const item = db.labTestCatalog.find((t) => t.id === testId && t.deletedAt === null);
+    if (!item) throw new NotFoundError('Lab test not found.');
+    assertTenantScope(db, session, item.tenantId, 'lab', item.id);
+    item.isActive = !item.isActive;
+    item.updatedAt = nowISO();
+    item.updatedBy = session.userId;
+    item.version += 1;
+    persistDb(db);
+    return item;
+  },
+
+  deleteUnusedCatalogTest(session: SessionContext, testId: string): void {
+    const db = getDb();
+    requirePermission(db, session, 'lab.update', 'lab');
+    const item = db.labTestCatalog.find((t) => t.id === testId && t.deletedAt === null);
+    if (!item) throw new NotFoundError('Lab test not found.');
+    assertTenantScope(db, session, item.tenantId, 'lab', item.id);
+    const used = db.labWorkOrders.some((w) => w.testId === testId && w.deletedAt === null);
+    if (used) {
+      throw new ValidationError(
+        `Cannot delete "${item.name}" because it has existing work orders. Deactivate it instead.`
+      );
+    }
+    item.deletedAt = nowISO();
+    item.updatedAt = item.deletedAt;
+    item.updatedBy = session.userId;
+    persistDb(db);
+  },
+
+  importCatalogTests(
+    session: SessionContext,
+    rawItems: Partial<LabTestCatalogItem>[]
+  ): { imported: number; skipped: number } {
+    const db = getDb();
+    requirePermission(db, session, 'lab.create', 'lab');
+    let imported = 0;
+    let skipped = 0;
+    const ts = nowISO();
+    for (const raw of rawItems) {
+      const code = String(raw.code ?? '').trim().toUpperCase();
+      const name = String(raw.name ?? '').trim();
+      if (!code || !name) {
+        skipped += 1;
+        continue;
+      }
+      const exists = db.labTestCatalog.some(
+        (t) => t.tenantId === session.tenantId && t.deletedAt === null && t.code.toUpperCase() === code
+      );
+      if (exists) {
+        skipped += 1;
+        continue;
+      }
+      db.labTestCatalog.unshift({
+        id: generateId('lt'),
+        tenantId: session.tenantId,
+        code,
+        name,
+        shortName: raw.shortName,
+        category: (raw.category as LabTestCatalogItem['category']) || 'biochemistry',
+        department: raw.department,
+        isProfile: Boolean(raw.isProfile),
+        panelTestIds: Array.isArray(raw.panelTestIds) ? raw.panelTestIds : undefined,
+        specimenType: (raw.specimenType as LabTestCatalogItem['specimenType']) || 'Serum (SST)',
+        containerColor: raw.containerColor || 'Yellow (SST)',
+        tatMinutes: Number(raw.tatMinutes) || 120,
+        isOutsourced: Boolean(raw.isOutsourced),
+        outsourcedLabName: raw.outsourcedLabName,
+        cashPricePaise: Number(raw.cashPricePaise) || 0,
+        parameters: Array.isArray(raw.parameters) && raw.parameters.length > 0
+          ? raw.parameters.map((p, i) => ({ ...p, id: `prm-${Date.now()}-${imported}-${i}` }))
+          : [],
+        isActive: raw.isActive ?? true,
+        createdAt: ts,
+        createdBy: session.userId,
+        updatedAt: ts,
+        updatedBy: session.userId,
+        version: 1,
+        deletedAt: null,
+      });
+      imported += 1;
+    }
+    if (imported > 0) persistDb(db);
+    return { imported, skipped };
   },
 
   listWorkOrders(session: SessionContext, statusFilter?: LabSpecimenStatus): LabWorkOrder[] {

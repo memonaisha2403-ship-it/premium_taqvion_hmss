@@ -1,10 +1,11 @@
 import { useMemo, useState, type FormEvent } from 'react';
-import { ArrowRightLeft, Building, CheckCircle2, Plus, XCircle } from 'lucide-react';
+import { ArrowRightLeft, Building, CheckCircle2, Download, Plus, Search, XCircle } from 'lucide-react';
 import { api } from '../../api';
 import { useAuthStore } from '../../store/useAuthStore';
 import { toast } from '../../store/useToastStore';
 import { Button, Input, Modal, Select, StatusChip } from '../../components/ui';
 import { formatINR } from '../../utils/format';
+import { downloadCsvFile } from '../../utils/csv';
 import { StoreProcurementPanel } from './StoreProcurementPanel';
 import { StoreAuditPanel } from './StoreAuditPanel';
 
@@ -14,6 +15,7 @@ export function StorePage() {
   const { session, can } = useAuthStore();
   const [tab, setTab] = useState<StoreTab>('indents');
   const [tick, setTick] = useState(0);
+  const [stockSearch, setStockSearch] = useState('');
 
   // New Indent Modal
   const [indentModal, setIndentModal] = useState(false);
@@ -133,7 +135,10 @@ export function StorePage() {
             {data.centralBatches.length}
           </div>
           <div className="text-[11px] text-slate-500">
-            {data.centralBatches.reduce((s, b) => s + b.qtyAvailable, 0)} total units
+            {data.centralBatches.reduce((s, b) => s + b.qtyAvailable, 0)} units ·{' '}
+            {formatINR(
+              data.centralBatches.reduce((s, b) => s + b.qtyAvailable * b.purchaseRatePaise, 0)
+            )}
           </div>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-4">
@@ -257,36 +262,99 @@ export function StorePage() {
             </div>
           </div>
 
-          <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                <tr>
-                  <th className="py-2.5 px-3">Item Code &amp; Name</th>
-                  <th className="py-2.5 px-3">Batch</th>
-                  <th className="py-2.5 px-3">Expiry</th>
-                  <th className="py-2.5 px-3 text-right">Purchase Rate</th>
-                  <th className="py-2.5 px-3 text-right">Avail Qty</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {data.centralBatches.map((b) => (
-                  <tr key={b.id}>
-                    <td className="py-2.5 px-3">
-                      <div className="font-semibold text-[#020B2D]">{b.itemName}</div>
-                      <div className="font-mono text-[11px] text-slate-500">{b.itemCode}</div>
-                    </td>
-                    <td className="py-2.5 px-3 font-mono font-semibold">{b.batchNumber}</td>
-                    <td className="py-2.5 px-3 font-mono">{b.expiryDate}</td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">
-                      {formatINR(b.purchaseRatePaise)}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums text-[#020B2D]">
-                      {b.qtyAvailable}
-                    </td>
+          <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
+              <div>
+                <h3 className="text-sm font-bold text-[#020B2D]">Central Store Batch Ledger</h3>
+                <p className="text-[11px] text-slate-500">Batch-wise expiry &amp; purchase valuation</p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={stockSearch}
+                    onChange={(e) => setStockSearch(e.target.value)}
+                    placeholder="Search item / code / batch..."
+                    className="hms-focus rounded-lg border border-slate-300 pl-8 pr-3 py-1.5 text-xs min-h-[34px] w-56"
+                  />
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  leftIcon={<Download className="h-3.5 w-3.5" />}
+                  onClick={() => {
+                    const q = stockSearch.trim().toLowerCase();
+                    const rows = data.centralBatches.filter(
+                      (b) =>
+                        !q ||
+                        b.itemName.toLowerCase().includes(q) ||
+                        b.itemCode.toLowerCase().includes(q) ||
+                        b.batchNumber.toLowerCase().includes(q)
+                    );
+                    downloadCsvFile('central_store_stock.csv', rows, [
+                      { header: 'Item Code', accessor: (b) => b.itemCode },
+                      { header: 'Item Name', accessor: (b) => b.itemName },
+                      { header: 'Batch', accessor: (b) => b.batchNumber },
+                      { header: 'Expiry', accessor: (b) => b.expiryDate },
+                      { header: 'Purchase Rate (INR)', accessor: (b) => (b.purchaseRatePaise / 100).toFixed(2) },
+                      { header: 'Available Qty', accessor: (b) => b.qtyAvailable },
+                      {
+                        header: 'Stock Value (INR)',
+                        accessor: (b) => ((b.qtyAvailable * b.purchaseRatePaise) / 100).toFixed(2),
+                      },
+                    ]);
+                  }}
+                >
+                  Stock CSV
+                </Button>
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                  <tr>
+                    <th className="py-2.5 px-3">Item Code &amp; Name</th>
+                    <th className="py-2.5 px-3">Batch</th>
+                    <th className="py-2.5 px-3">Expiry</th>
+                    <th className="py-2.5 px-3 text-right">Purchase Rate</th>
+                    <th className="py-2.5 px-3 text-right">Avail Qty</th>
+                    <th className="py-2.5 px-3 text-right">Stock Value</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {data.centralBatches
+                    .filter((b) => {
+                      const q = stockSearch.trim().toLowerCase();
+                      return (
+                        !q ||
+                        b.itemName.toLowerCase().includes(q) ||
+                        b.itemCode.toLowerCase().includes(q) ||
+                        b.batchNumber.toLowerCase().includes(q)
+                      );
+                    })
+                    .map((b) => (
+                      <tr key={b.id}>
+                        <td className="py-2.5 px-3">
+                          <div className="font-semibold text-[#020B2D]">{b.itemName}</div>
+                          <div className="font-mono text-[11px] text-slate-500">{b.itemCode}</div>
+                        </td>
+                        <td className="py-2.5 px-3 font-mono font-semibold">{b.batchNumber}</td>
+                        <td className="py-2.5 px-3 font-mono">{b.expiryDate}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                          {formatINR(b.purchaseRatePaise)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums text-[#020B2D]">
+                          {b.qtyAvailable}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
+                          {formatINR(b.qtyAvailable * b.purchaseRatePaise)}
+                        </td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}

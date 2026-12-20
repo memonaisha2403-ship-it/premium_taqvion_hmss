@@ -105,44 +105,56 @@ export function RxPrintModal({ open, onClose, rx, patient, encounter }: Props) {
           </div>
         </div>
 
-        {/* Medication Table */}
-        <table className="w-full border-collapse text-xs">
-          <thead>
-            <tr className="bg-slate-100 text-left text-[#020B2D]">
-              <th className="border border-slate-200 px-3 py-2">#</th>
-              <th className="border border-slate-200 px-3 py-2">{lbl.medicine}</th>
-              <th className="border border-slate-200 px-3 py-2">{lbl.dosage}</th>
-              <th className="border border-slate-200 px-3 py-2">{lbl.duration}</th>
-              <th className="border border-slate-200 px-3 py-2">{lbl.instructions}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rx.items.map((item, idx) => (
-              <tr key={item.id}>
-                <td className="border border-slate-200 px-3 py-2 tabular-nums">{idx + 1}</td>
-                <td className="border border-slate-200 px-3 py-2">
-                  <div className="font-bold text-[#020B2D]">{item.genericName}</div>
-                  <div className="text-[11px] text-slate-600">{item.brandName}</div>
-                </td>
-                <td className="border border-slate-200 px-3 py-2">
-                  <div className="font-semibold">{item.dose}</div>
-                  <div className="text-[11px] text-slate-600">
-                    {lbl.freqMap[item.frequency] ?? item.frequency}
-                  </div>
-                </td>
-                <td className="border border-slate-200 px-3 py-2 tabular-nums">
-                  {item.durationDays} {lbl.daysWord}
-                </td>
-                <td className="border border-slate-200 px-3 py-2">
-                  <div>
-                    {item.route} · {lbl.timingMap[item.timingInstruction] ?? item.timingInstruction}
-                  </div>
-                  {item.notes && <div className="text-[11px] text-slate-500">{item.notes}</div>}
-                </td>
+        {/* Medication Table (Full Clinical Layout) */}
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-xs">
+            <thead>
+              <tr className="bg-slate-100 text-left text-[#020B2D]">
+                <th className="border border-slate-300 px-2 py-2 w-8">#</th>
+                <th className="border border-slate-300 px-2.5 py-2">{lbl.medicine}</th>
+                <th className="border border-slate-300 px-2 py-2">Strength</th>
+                <th className="border border-slate-300 px-2 py-2">Dose</th>
+                <th className="border border-slate-300 px-2 py-2">Route</th>
+                <th className="border border-slate-300 px-2 py-2">{lbl.dosage}</th>
+                <th className="border border-slate-300 px-2 py-2">{lbl.duration}</th>
+                <th className="border border-slate-300 px-2.5 py-2">{lbl.instructions}</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {rx.items.map((item, idx) => {
+                const strengthMatch = item.brandName.match(/\b(\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|IU|%))\b/i) ?? item.genericName.match(/\b(\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|IU|%))\b/i);
+                const strengthLabel = strengthMatch ? strengthMatch[1] : item.dose;
+                return (
+                  <tr key={item.id}>
+                    <td className="border border-slate-300 px-2 py-2 tabular-nums">{idx + 1}</td>
+                    <td className="border border-slate-300 px-2.5 py-2">
+                      <div className="font-bold text-[#020B2D]">{item.genericName}</div>
+                      <div className="text-[11px] text-slate-600">{item.brandName}</div>
+                    </td>
+                    <td className="border border-slate-300 px-2 py-2 tabular-nums text-slate-700">
+                      {strengthLabel}
+                    </td>
+                    <td className="border border-slate-300 px-2 py-2 font-semibold">{item.dose}</td>
+                    <td className="border border-slate-300 px-2 py-2">{item.route}</td>
+                    <td className="border border-slate-300 px-2 py-2">
+                      <div className="font-semibold">{item.frequency}</div>
+                      <div className="text-[10px] text-slate-600">
+                        {lbl.freqMap[item.frequency] ?? item.frequency}
+                      </div>
+                    </td>
+                    <td className="border border-slate-300 px-2 py-2 tabular-nums whitespace-nowrap">
+                      {item.durationDays} {lbl.daysWord}
+                    </td>
+                    <td className="border border-slate-300 px-2.5 py-2">
+                      <div>{lbl.timingMap[item.timingInstruction] ?? item.timingInstruction}</div>
+                      {item.notes && <div className="text-[11px] text-slate-500">{item.notes}</div>}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
 
         {rx.generalAdvice && (
           <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">

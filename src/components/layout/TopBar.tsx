@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Bell,
+  BookOpen,
   Building,
   Building2,
   ChevronDown,
@@ -450,6 +451,39 @@ export function TopBar({ onOpenMobileMenu, idleFormatted, idleWarning }: TopBarP
                   </div>
                 </div>
               )}
+
+              <div className="px-2 py-1.5 border-t border-b border-slate-100 space-y-1">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-500 px-1">
+                  <BookOpen className="h-3 w-3" />
+                  <span>Operating Guides (PDF)</span>
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  <a
+                    href="/docs/manuals/TAQVION_HMS_Operating_Guide_English.pdf"
+                    download
+                    onClick={() => setUserOpen(false)}
+                    className="rounded-md border border-slate-200 bg-slate-50 px-1.5 py-1 text-center text-[10px] font-semibold text-[#020B2D] hover:bg-slate-100"
+                  >
+                    English
+                  </a>
+                  <a
+                    href="/docs/manuals/TAQVION_HMS_Operating_Guide_Hindi.pdf"
+                    download
+                    onClick={() => setUserOpen(false)}
+                    className="rounded-md border border-slate-200 bg-slate-50 px-1.5 py-1 text-center text-[10px] font-semibold text-[#020B2D] hover:bg-slate-100"
+                  >
+                    हिन्दी
+                  </a>
+                  <a
+                    href="/docs/manuals/TAQVION_HMS_Operating_Guide_Gujarati.pdf"
+                    download
+                    onClick={() => setUserOpen(false)}
+                    className="rounded-md border border-slate-200 bg-slate-50 px-1.5 py-1 text-center text-[10px] font-semibold text-[#020B2D] hover:bg-slate-100"
+                  >
+                    ગુજરાતી
+                  </a>
+                </div>
+              </div>
 
               <PWAInstallButton />
 

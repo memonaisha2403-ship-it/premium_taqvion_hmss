@@ -50,6 +50,230 @@ export const pharmacyApi = {
     return drug;
   },
 
+  updateFormularyDrug(
+    session: SessionContext,
+    drugId: string,
+    patch: Partial<Omit<FormularyDrug, 'id' | 'tenantId' | 'createdAt' | 'createdBy' | 'version' | 'deletedAt'>>
+  ): FormularyDrug {
+    const db = getDb();
+    requirePermission(db, session, 'pharmacy.update', 'pharmacy');
+    const drug = db.formularyDrugs.find((d) => d.id === drugId && d.deletedAt === null);
+    if (!drug) throw new NotFoundError('Formulary drug not found.');
+    assertTenantScope(db, session, drug.tenantId, 'pharmacy', drug.id);
+    Object.assign(drug, patch);
+    if (patch.mrpPaise !== undefined || patch.unitsPerPack !== undefined) {
+      drug.unitMrpPaise = Math.max(1, Math.round(drug.mrpPaise / Math.max(1, drug.unitsPerPack)));
+    }
+    drug.updatedAt = nowISO();
+    drug.updatedBy = session.userId;
+    drug.version += 1;
+    recordAudit(db, session, {
+      action: 'update',
+      resource: 'pharmacy',
+      recordId: drug.id,
+      summary: `Updated formulary drug ${drug.code} (${drug.brandName})`,
+    });
+    persistDb(db);
+    return drug;
+  },
+
+  getLetterhead(session: SessionContext) {
+    const db = getDb();
+    requirePermission(db, session, 'pharmacy.view', 'pharmacy');
+    return db.hospitals.find(
+      (h) => h.tenantId === session.tenantId && h.id === session.hospitalId && h.deletedAt === null
+    )?.letterhead;
+  },
+
+  listPharmacyVendors(session: SessionContext) {
+    const db = getDb();
+    requirePermission(db, session, 'pharmacy.view', 'pharmacy');
+    return filterTenantRecords(session, db.vendors).sort((a, b) => a.name.localeCompare(b.name));
+  },
+
+  savePharmacyVendor(
+    session: SessionContext,
+    input: {
+      id?: string;
+      code: string;
+      name: string;
+      gstin: string;
+      drugLicenseNo: string;
+      contactPerson: string;
+      phone: string;
+      email: string;
+      city: string;
+      paymentTermsDays: number;
+    }
+  ) {
+    const db = getDb();
+    requirePermission(db, session, input.id ? 'pharmacy.update' : 'pharmacy.create', 'pharmacy');
+    if (!input.name.trim() || !input.gstin.trim()) {
+      throw new ValidationError('Vendor name and GSTIN are required.');
+    }
+    const ts = nowISO();
+    if (input.id) {
+      const existing = db.vendors.find((v) => v.id === input.id && v.deletedAt === null);
+      if (!existing) throw new NotFoundError('Vendor not found.');
+      assertTenantScope(db, session, existing.tenantId, 'store', existing.id);
+      Object.assign(existing, {
+        ...input,
+        code: input.code.trim().toUpperCase(),
+        name: input.name.trim(),
+        updatedAt: ts,
+        updatedBy: session.userId,
+        version: existing.version + 1,
+      });
+      persistDb(db);
+      return existing;
+    }
+    const vendor = {
+      ...input,
+      id: generateId('vnd'),
+      tenantId: session.tenantId,
+      code: input.code.trim().toUpperCase() || `VND-${Date.now().toString().slice(-4)}`,
+      name: input.name.trim(),
+      isActive: true,
+      createdAt: ts,
+      createdBy: session.userId,
+      updatedAt: ts,
+      updatedBy: session.userId,
+      version: 1,
+      deletedAt: null,
+    };
+    db.vendors.unshift(vendor);
+    recordAudit(db, session, {
+      action: 'create',
+      resource: 'store',
+      recordId: vendor.id,
+      summary: `Added pharmacy vendor ${vendor.name} (${vendor.gstin})`,
+    });
+    persistDb(db);
+    return vendor;
+  },
+
+  receivePharmacyStock(
+    session: SessionContext,
+    input: {
+      drugId: string;
+      batchNumber: string;
+      expiryDate: string;
+      qtyAdded: number;
+      purchaseRatePaise: number;
+      mrpPaise: number;
+      gstPercent?: number;
+      vendorName?: string;
+      invoiceNumber?: string;
+    }
+  ): StockBatch {
+    const db = getDb();
+    requirePermission(db, session, 'pharmacy.create', 'pharmacy');
+    if (input.qtyAdded <= 0) {
+      throw new ValidationError('Received quantity must be greater than zero.');
+    }
+    if (!input.batchNumber.trim()) {
+      throw new ValidationError('Batch number is required.');
+    }
+    const today = new Date().toISOString().slice(0, 10);
+    if (!input.expiryDate || input.expiryDate <= today) {
+      throw new ValidationError('Expiry date must be in the future.');
+    }
+
+    const drug = db.formularyDrugs.find((d) => d.id === input.drugId && d.deletedAt === null);
+    if (!drug) throw new NotFoundError('Formulary drug not found.');
+    assertTenantScope(db, session, drug.tenantId, 'pharmacy', drug.id);
+
+    const ts = nowISO();
+    const normBatch = input.batchNumber.trim().toUpperCase();
+    let batch = db.stockBatches.find(
+      (b) =>
+        b.tenantId === session.tenantId &&
+        b.location === 'pharmacy' &&
+        b.drugId === drug.id &&
+        b.batchNumber.trim().toUpperCase() === normBatch &&
+        b.deletedAt === null
+    );
+
+    if (batch) {
+      batch.qtyAvailable += input.qtyAdded;
+      batch.expiryDate = input.expiryDate;
+      batch.purchaseRatePaise = input.purchaseRatePaise;
+      batch.mrpPaise = input.mrpPaise;
+      batch.updatedAt = ts;
+      batch.updatedBy = session.userId;
+      batch.version += 1;
+    } else {
+      batch = {
+        id: generateId('bat'),
+        tenantId: session.tenantId,
+        hospitalId: session.hospitalId,
+        branchId: session.branchId,
+        location: 'pharmacy',
+        itemType: 'drug',
+        drugId: drug.id,
+        itemCode: drug.code,
+        itemName: drug.brandName,
+        batchNumber: normBatch,
+        expiryDate: input.expiryDate,
+        purchaseRatePaise: input.purchaseRatePaise,
+        mrpPaise: input.mrpPaise,
+        gstPercent: input.gstPercent ?? drug.gstPercent,
+        qtyAvailable: input.qtyAdded,
+        grnId: input.invoiceNumber?.trim() || undefined,
+        createdAt: ts,
+        createdBy: session.userId,
+        updatedAt: ts,
+        updatedBy: session.userId,
+        version: 1,
+        deletedAt: null,
+      };
+      db.stockBatches.unshift(batch);
+    }
+
+    if (drug.scheduleClass === 'H1' || drug.scheduleClass === 'X_Narcotic') {
+      const priorEntries = db.narcoticRegister.filter(
+        (n) => n.tenantId === session.tenantId && n.drugId === drug.id && n.batchNumber === normBatch
+      );
+      const opening = priorEntries.length > 0 ? priorEntries[0].closingBalance : 0;
+      db.narcoticRegister.unshift({
+        id: generateId('narc'),
+        tenantId: session.tenantId,
+        hospitalId: session.hospitalId,
+        branchId: session.branchId,
+        drugId: drug.id,
+        drugName: drug.brandName,
+        scheduleClass: drug.scheduleClass,
+        batchNumber: normBatch,
+        entryType: 'receipt',
+        refNumber: input.invoiceNumber?.trim() || `GRN-${normBatch}`,
+        patientOrVendorName: input.vendorName?.trim() || 'Direct Stock Receipt',
+        openingBalance: opening,
+        qtyIn: input.qtyAdded,
+        qtyOut: 0,
+        closingBalance: opening + input.qtyAdded,
+        makerId: session.userId,
+        makerName: session.userName,
+        madeAt: ts,
+        checkerStatus: 'pending_verification',
+        createdAt: ts,
+        createdBy: session.userId,
+        updatedAt: ts,
+        updatedBy: session.userId,
+        version: 1,
+        deletedAt: null,
+      });
+    }
+
+    recordAudit(db, session, {
+      action: 'create',
+      resource: 'pharmacy',
+      recordId: batch.id,
+      summary: `Received +${input.qtyAdded} units of ${drug.brandName} [Batch ${normBatch}, Inv: ${input.invoiceNumber || 'Direct'}]`,
+    });
+    persistDb(db);
+    return batch;
+  },
+
   listBatches(session: SessionContext, location?: StockLocation): StockBatch[] {
     const db = getDb();
     requirePermission(db, session, 'pharmacy.view', 'pharmacy');

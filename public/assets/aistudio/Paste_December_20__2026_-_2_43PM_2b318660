@@ -1,0 +1,1496 @@
+# TAQVION PREMIUM HMS — COMPLETE SYSTEM REPAIR, UPGRADE & PRODUCTION READINESS MASTER PROMPT
+
+## 1. YOUR ROLE
+
+Act as a Senior Healthcare Software Architect, Full-Stack Developer, Database Engineer, LIS Specialist, Pharmacy Management Expert, Hospital Operations Consultant, QA Engineer, UI/UX Designer and Technical Documentation Writer.
+
+You are responsible for auditing, repairing, upgrading and completing the existing TAQVION Premium HMS.
+
+**Existing Project:**
+- GitHub: https://github.com/memonaisha2403-ship-it/premium_taqvion_hmss
+- Production URL: https://premium-taqvion-hmss.vercel.app/
+- Brand: TAQVION HMS
+- Agency: TAQVION AI & Technology Agency
+
+This is an existing multi-hospital HMS. Do not build a separate demo application.
+
+## 2. MOST IMPORTANT DEVELOPMENT RULES
+
+Before modifying anything:
+
+1. Inspect the entire repository and understand the architecture.
+2. Identify frontend framework, backend, database, authentication, APIs, storage, deployment and existing modules.
+3. Inspect all database tables, relationships, migrations, triggers, functions, RLS policies and user roles.
+4. Identify all broken buttons, forms, routes, APIs, database operations and incomplete workflows.
+5. Reproduce existing problems and document their root causes.
+6. Create a backup or recovery point before making destructive changes.
+7. Preserve existing Founder/Admin access and permissions.
+8. Preserve existing hospitals, doctors, patients, appointments, prescriptions, billing data and records.
+9. Do not delete existing modules or replace working features.
+10. Do not create duplicate database tables when an existing table can be safely extended.
+11. Use proper database migrations with rollback or recovery planning.
+12. Do not use fake data as a substitute for real functionality.
+13. Do not claim a feature is fixed until it has been tested.
+14. Do not leave buttons with placeholder alerts or non-functional actions.
+15. Maintain backward compatibility wherever possible.
+
+**The existing Founder functionality must remain unchanged.**
+
+All new functionality must respect multi-hospital data isolation and role-based access.
+
+---
+
+# MODULE 1 — RECEPTION PANEL: OT ROOM MANAGEMENT
+
+## Current Problem
+Reception cannot properly add Operation Theatre (OT) rooms.
+
+## Required Implementation
+
+Create a complete OT Room Management system.
+
+### A. OT Room Master
+
+Allow authorized users to:
+- Add OT rooms.
+- Edit OT rooms.
+- Activate/deactivate rooms.
+- Delete only unused rooms with confirmation.
+- View all available rooms.
+- Search and filter rooms.
+
+OT room fields:
+- OT Room ID (automatic).
+- Room Name.
+- OT Number.
+- Hospital/Branch.
+- Department.
+- Floor.
+- Capacity.
+- OT Type: General, Modular, Emergency, Cardiac, Orthopedic, Neuro, Obstetric, Other.
+- Equipment available.
+- Assigned staff.
+- Room status: Available, Occupied, Maintenance, Inactive.
+- Notes.
+
+### B. OT Scheduling
+
+Allow reception and authorized OT staff to:
+- Schedule operations.
+- Select patient by UHID.
+- Select surgeon.
+- Select anesthetist.
+- Select OT room.
+- Select operation/procedure.
+- Select operation date.
+- Set start and end time.
+- Add pre-operative instructions.
+- Add anesthesia details where authorized.
+- Set priority: Routine, Urgent, Emergency.
+- Track operation status.
+
+Prevent:
+- Double booking of an OT room.
+- Surgeon scheduling conflicts.
+- Invalid time ranges.
+- Booking inactive rooms.
+
+### C. OT Dashboard
+
+Display:
+- Total OT rooms.
+- Available rooms.
+- Occupied rooms.
+- Maintenance rooms.
+- Today's scheduled operations.
+- Upcoming operations.
+- Completed operations.
+- Cancelled operations.
+
+Add daily and weekly calendar views.
+
+### D. OT Workflow
+
+Reception → OT Booking → Surgeon Approval → Pre-operative Checklist → OT Procedure → Post-operative Recovery → Completion.
+
+Provide printable OT schedule and operation booking slip.
+
+---
+
+# MODULE 2 — DOCTOR PANEL: PRESCRIPTION PRINTING REPAIR
+
+## Current Problem
+
+When a doctor clicks Print Prescription, the browser prints the entire laptop screen, including:
+- Sidebar.
+- Navigation.
+- Dashboard.
+- Buttons.
+- Background.
+- Other unnecessary UI.
+
+This is unacceptable.
+
+## Required Fix
+
+Create a dedicated professional prescription printing system.
+
+### A. Prescription Layout
+
+Print only the actual prescription document.
+
+Never print:
+- Sidebar.
+- Navbar.
+- Dashboard.
+- Modal background.
+- Unrelated patient information.
+- Buttons.
+- Browser application layout.
+
+Use a dedicated print container and CSS @media print.
+
+Use:
+- A4 prescription layout.
+- A5 prescription layout.
+- Optional thermal format if required.
+- Proper margins.
+- Clean typography.
+- Hospital logo.
+- Doctor name and qualifications.
+- Registration number.
+- Hospital details.
+- Patient details.
+- UHID.
+- Prescription number.
+- Date and time.
+- Diagnosis.
+- Medicine table.
+- Advice.
+- Follow-up date.
+- Doctor signature area.
+
+### B. Medicine Table
+
+Include:
+
+| Medicine | Strength | Dose | Route | Frequency | Duration | Instructions |
+|---|---|---|---|---|---|---|
+
+Support:
+- Tablet.
+- Capsule.
+- Syrup.
+- Injection.
+- Drops.
+- Cream.
+- Inhaler.
+- Other formulations.
+
+### C. Prescription Features
+
+- Save prescription.
+- Edit draft prescription.
+- Finalize prescription.
+- Print prescription.
+- Download PDF.
+- Share through authorized channels.
+- Reprint existing prescription.
+- View prescription history.
+
+Finalized prescriptions must not be silently overwritten. Corrections should create an auditable amendment.
+
+### D. Technical Printing Requirements
+
+Implement:
+- Dedicated print component.
+- @media print.
+- @page size and margin.
+- Hide all non-prescription elements.
+- Print only the selected prescription.
+- Correct page breaks.
+- No clipping or overlapping.
+- Responsive preview.
+- Browser print compatibility.
+
+Test Chrome and Edge on Windows.
+
+The print preview must show ONLY the prescription.
+
+---
+
+# MODULE 3 — COMPLETE LABORATORY INFORMATION SYSTEM (LIS)
+
+## Current Problems
+
+1. Cannot add new laboratory tests.
+2. Cannot add test parameters.
+3. Cannot edit existing tests properly.
+4. Test result entry is incomplete.
+5. Lab technician workflow is incomplete.
+
+Rebuild the laboratory module into a complete configurable Laboratory Information System without destroying existing records.
+
+## A. Laboratory Test Catalogue
+
+Create a fully editable test master.
+
+Authorized Lab Admin users must be able to:
+
+- Create new tests.
+- Edit existing tests.
+- Duplicate tests.
+- Activate/deactivate tests.
+- Delete unused tests safely.
+- Create test categories.
+- Create test panels.
+- Add unlimited configurable parameters.
+- Import/export test catalogues.
+- Configure test pricing.
+- Configure sample requirements.
+- Configure turnaround time.
+
+Every test should support:
+
+1. Test ID.
+2. Test name.
+3. Short name.
+4. Category.
+5. Department.
+6. Specimen/sample type.
+7. Collection container.
+8. Sample volume.
+9. Collection instructions.
+10. Patient preparation.
+11. Processing method.
+12. Testing equipment/analyzer.
+13. Test price.
+14. TAT.
+15. Report format.
+16. Clinical notes.
+17. Active/inactive status.
+18. Optional LOINC code.
+19. Test methodology.
+20. Reference range configuration.
+
+## B. Laboratory Categories
+
+Provide a configurable starter catalogue covering:
+
+### 1. Hematology
+- CBC.
+- Hemoglobin.
+- RBC Count.
+- WBC Count.
+- Platelet Count.
+- Hematocrit.
+- MCV.
+- MCH.
+- MCHC.
+- RDW.
+- Neutrophils.
+- Lymphocytes.
+- Monocytes.
+- Eosinophils.
+- Basophils.
+- ESR.
+- Peripheral Smear.
+- Reticulocyte Count.
+- PT.
+- INR.
+- APTT.
+
+### 2. Clinical Biochemistry
+- Blood Glucose.
+- Fasting Blood Sugar.
+- Postprandial Blood Sugar.
+- HbA1c.
+- Urea.
+- BUN.
+- Creatinine.
+- Uric Acid.
+- Sodium.
+- Potassium.
+- Chloride.
+- Calcium.
+- Phosphorus.
+- Magnesium.
+- Total Protein.
+- Albumin.
+- Globulin.
+- Bilirubin Total.
+- Bilirubin Direct.
+- SGOT/AST.
+- SGPT/ALT.
+- ALP.
+- GGT.
+- LDH.
+- Amylase.
+- Lipase.
+
+### 3. Lipid Profile
+- Total Cholesterol.
+- HDL.
+- LDL.
+- VLDL.
+- Triglycerides.
+- Total Cholesterol/HDL Ratio.
+
+### 4. Thyroid Profile
+- TSH.
+- T3.
+- T4.
+- Free T3.
+- Free T4.
+
+### 5. Cardiac Markers
+- Troponin I.
+- Troponin T.
+- CK-MB.
+- BNP.
+- NT-proBNP.
+
+### 6. Serology and Immunology
+- CRP.
+- ASO.
+- Rheumatoid Factor.
+- ANA.
+- HBsAg.
+- Anti-HCV.
+- HIV Screening.
+- Dengue NS1.
+- Dengue IgM.
+- Dengue IgG.
+- Widal.
+- Malaria Antigen.
+- VDRL.
+- H. pylori tests.
+
+### 7. Urine Analysis
+- Urine Routine.
+- Urine Microscopy.
+- Urine Protein.
+- Urine Glucose.
+- Urine Ketones.
+- Urine pH.
+- Specific Gravity.
+- RBC.
+- WBC.
+- Epithelial Cells.
+- Casts.
+- Crystals.
+
+### 8. Stool Examination
+- Stool Routine.
+- Occult Blood.
+- Microscopy.
+- Parasites.
+- Ova and Cysts.
+
+### 9. Microbiology
+- Blood Culture.
+- Urine Culture.
+- Sputum Culture.
+- Pus Culture.
+- Wound Culture.
+- Sensitivity Testing.
+- Antibiotic Susceptibility.
+
+### 10. Electrolytes and Blood Gas
+- Sodium.
+- Potassium.
+- Chloride.
+- Bicarbonate.
+- pH.
+- pCO2.
+- pO2.
+- HCO3.
+- Base Excess.
+- Lactate.
+
+### 11. Hormones
+- FSH.
+- LH.
+- Prolactin.
+- Estradiol.
+- Progesterone.
+- Testosterone.
+- Cortisol.
+- Vitamin D.
+- Vitamin B12.
+
+### 12. Vitamins and Nutritional Tests
+- Vitamin D.
+- Vitamin B12.
+- Folate.
+- Ferritin.
+- Iron.
+- TIBC.
+
+### 13. Other Departments
+- Histopathology.
+- Cytology.
+- Coagulation.
+- Molecular Diagnostics.
+- PCR Tests.
+- Special Investigations.
+
+This must be a starter catalogue, not a claim that every possible clinical test is included. Allow laboratories to add their own tests and panels.
+
+## C. COMPLETE TEST PARAMETER BUILDER
+
+THIS IS A CRITICAL REQUIREMENT.
+
+Every test must have its own parameter configuration.
+
+Example: CBC.
+
+| Parameter | Unit |
+|---|---|
+| Hemoglobin | g/dL |
+| RBC | million/µL |
+| WBC | cells/µL |
+| Platelets | cells/µL |
+| Hematocrit | % |
+| MCV | fL |
+| MCH | pg |
+| MCHC | g/dL |
+| Neutrophils | % |
+| Lymphocytes | % |
+| Monocytes | % |
+| Eosinophils | % |
+| Basophils | % |
+
+The user must be able to add, edit, remove and reorder parameters.
+
+### Each Parameter Must Support
+
+- Parameter name.
+- Display name.
+- Code.
+- Data type: Numeric, Text, Dropdown, Boolean, Qualitative, Calculated.
+- Unit.
+- Decimal precision.
+- Reference range.
+- Minimum value.
+- Maximum value.
+- Critical low.
+- Critical high.
+- Male reference range.
+- Female reference range.
+- Pediatric reference range.
+- Age-specific ranges.
+- Pregnancy-specific ranges where applicable.
+- Method-specific ranges.
+- Sample-specific configuration.
+- Display order.
+- Result validation.
+- Interpretation notes.
+- Active/inactive status.
+
+### D. Reference Range Management
+
+Do not hardcode one universal normal range.
+
+Allow the laboratory administrator to configure ranges based on:
+- Age.
+- Sex.
+- Pregnancy status when applicable.
+- Sample type.
+- Analytical method.
+- Analyzer.
+- Laboratory-approved reference intervals.
+
+Every range must have:
+- Source.
+- Effective date.
+- Review date.
+- Approved by.
+- Version history.
+
+Do not generate clinically authoritative reference ranges from AI guesses.
+
+Use verified laboratory manufacturer documentation, validated laboratory procedures, applicable standards and qualified laboratory approval.
+
+### E. Calculated Parameters
+
+Support calculated parameters with validated formulas.
+
+Examples:
+- BMI.
+- Derived indices.
+- Calculated ratios.
+- eGFR only with an explicitly configured, validated formula and required patient variables.
+
+Show formula and calculation audit history.
+
+Do not calculate or release results if required input data is missing.
+
+### F. TEST PANEL BUILDER
+
+Allow users to create panels such as:
+
+- CBC.
+- LFT.
+- KFT/RFT.
+- Lipid Profile.
+- Thyroid Profile.
+- Electrolyte Panel.
+- Iron Profile.
+- Urine Routine.
+- Cardiac Profile.
+- Diabetes Profile.
+- Coagulation Profile.
+
+Each panel must support multiple individual tests and parameters.
+
+Ordering a panel should automatically add all associated tests to the lab order without creating duplicate billing entries.
+
+### G. LAB TEST ORDER WORKFLOW
+
+Doctor → Lab Order → Reception Billing → Sample Collection → Sample Received → Processing → Result Entry → Technical Validation → Authorized Pathologist Approval → Final Report → Print/PDF.
+
+Support:
+- Routine.
+- Urgent.
+- STAT.
+- Inpatient.
+- Outpatient.
+- Emergency.
+- Home collection if enabled.
+
+### H. SAMPLE MANAGEMENT
+
+Include:
+- Automatic Sample ID.
+- Barcode.
+- Patient UHID.
+- Test order number.
+- Sample type.
+- Collection time.
+- Collector.
+- Sample received time.
+- Sample condition.
+- Rejection reason.
+- Recollection.
+- Sample tracking.
+
+### I. RESULT ENTRY
+
+The lab technician should be able to:
+
+- See assigned tests.
+- Search by patient or sample ID.
+- Open pending tests.
+- Enter individual parameter values.
+- Save drafts.
+- Mark tests completed.
+- Flag abnormal values.
+- Record sample problems.
+- Submit for verification.
+
+Lab technicians must not have unrestricted authority to approve and release final clinical reports unless explicitly authorized under the hospital's role policy.
+
+### J. LAB REPORT
+
+Create a professional report containing:
+
+- Hospital logo.
+- Laboratory details.
+- Patient name.
+- UHID.
+- Age and sex.
+- Doctor name.
+- Sample ID.
+- Test date.
+- Collection date/time.
+- Reporting date/time.
+- Test name.
+- Parameter.
+- Result.
+- Unit.
+- Reference range.
+- Abnormal flag.
+- Critical flag.
+- Methodology where appropriate.
+- Comments.
+- Authorized signatory.
+- Report status.
+- Report version.
+
+Provide:
+- A4 printing.
+- PDF download.
+- Selected report printing only.
+- Multi-page support.
+- Correct page breaks.
+- Previous report history.
+- Corrected report with amendment history.
+
+### K. LAB QUALITY CONTROL
+
+Include:
+- Internal Quality Control records.
+- External Quality Assessment records.
+- Equipment calibration.
+- Reagent lot management.
+- Expiry monitoring.
+- Maintenance logs.
+- Temperature records where applicable.
+- Corrective action logs.
+- Critical result notifications.
+- Turnaround time monitoring.
+
+---
+
+# MODULE 4 — PHARMACY MANAGEMENT SYSTEM
+
+## Current Problems
+
+- Cannot add stock.
+- Cannot see medicine inventory.
+- Cannot properly view vendors.
+- Cannot record medicine purchases.
+- Cannot generate medicine-wise pharmacy bills.
+- Stock management is incomplete.
+
+Build a complete Pharmacy Management System.
+
+## A. MEDICINE MASTER
+
+Allow authorized users to add and edit medicines.
+
+Fields:
+- Medicine ID.
+- Generic name.
+- Brand name.
+- Composition.
+- Strength.
+- Dosage form.
+- Manufacturer.
+- Schedule/category where applicable.
+- HSN code.
+- GST rate.
+- Barcode.
+- Unit.
+- Pack size.
+- Purchase price.
+- MRP.
+- Sale price.
+- Minimum stock.
+- Reorder quantity.
+- Storage conditions.
+- Prescription requirement.
+- Active/inactive status.
+
+Support:
+- Tablets.
+- Capsules.
+- Syrups.
+- Injections.
+- Drops.
+- Creams.
+- Ointments.
+- Inhalers.
+- Medical supplies.
+
+## B. STOCK MANAGEMENT
+
+Create a real inventory ledger.
+
+Show:
+- Total medicines.
+- Total stock quantity.
+- Low-stock medicines.
+- Out-of-stock medicines.
+- Expiring medicines.
+- Expired medicines.
+- Stock value.
+- Batch-wise stock.
+
+Every stock item must support:
+- Batch number.
+- Expiry date.
+- Manufacturing date.
+- Purchase quantity.
+- Free quantity.
+- Purchase rate.
+- MRP.
+- Available quantity.
+- Supplier.
+- Rack/location.
+
+Stock must update automatically after:
+- Purchase receipt.
+- Pharmacy sale.
+- Patient dispensing.
+- Sales return.
+- Purchase return.
+- Stock adjustment.
+- Expiry write-off.
+- Transfer between permitted locations.
+
+Use transaction-safe stock operations.
+
+Never allow negative stock unless an explicitly authorized configuration permits it.
+
+Never silently overwrite stock quantities.
+
+Maintain a complete stock movement ledger.
+
+## C. VENDOR / SUPPLIER MANAGEMENT
+
+Create a dedicated Vendor Master.
+
+Fields:
+- Vendor ID.
+- Company name.
+- Contact person.
+- Mobile number.
+- Email.
+- Address.
+- GSTIN.
+- Drug licence details where applicable.
+- Payment terms.
+- Opening balance.
+- Outstanding balance.
+- Bank/payment reference.
+- Status.
+
+Features:
+- Add vendor.
+- Edit vendor.
+- View vendor.
+- Purchase history.
+- Pending payments.
+- Payment history.
+- Vendor-wise stock purchases.
+- Supplier invoice records.
+
+## D. PURCHASE MANAGEMENT
+
+Create a Purchase Order and Goods Received Note workflow.
+
+Workflow:
+
+Vendor Selection → Purchase Order → Medicine Selection → Quantity → Purchase Rate → GST → Supplier Invoice → Goods Receipt → Batch Entry → Stock Update.
+
+Support:
+- Purchase order.
+- Purchase invoice.
+- GRN.
+- Partial receipt.
+- Full receipt.
+- Purchase return.
+- Vendor payment.
+- Purchase history.
+- Printable purchase invoice.
+
+## E. PHARMACY SALES AND BILLING
+
+Generate bills according to actual medicines selected.
+
+Allow:
+- Search medicines.
+- Scan barcode.
+- Select batch.
+- Show available stock.
+- Show expiry.
+- Show MRP.
+- Enter quantity.
+- Apply permitted discounts.
+- Calculate applicable GST.
+- Calculate final payable amount.
+- Cash.
+- UPI.
+- Card.
+- Other configured payment methods.
+
+Bill fields:
+- Bill number.
+- Patient details where applicable.
+- Doctor/prescription reference.
+- Medicine list.
+- Batch number.
+- Quantity.
+- Unit price.
+- Discount.
+- Taxable value.
+- GST.
+- Total.
+- Payment mode.
+- Amount received.
+- Balance.
+- Pharmacist details.
+
+Generate:
+- A4 invoice.
+- A5 invoice.
+- 80mm thermal receipt.
+- PDF.
+- Reprint.
+- Return/refund documents.
+
+Automatically deduct stock only after a successfully committed sale.
+
+Use correct tax calculations and configurable tax rules.
+
+## F. PHARMACY REPORTS
+
+- Daily sales.
+- Monthly sales.
+- Medicine-wise sales.
+- Purchase report.
+- Stock report.
+- Low stock.
+- Expiry report.
+- Batch report.
+- Vendor report.
+- Profit/margin report.
+- Sales return.
+- Purchase return.
+- Stock adjustment.
+- Outstanding vendor payments.
+
+Provide Excel/PDF export where appropriate.
+
+---
+
+# MODULE 5 — COMPLETE LAB TECHNICIAN PANEL
+
+Create a separate role-based Lab Technician dashboard.
+
+## Dashboard
+
+Show:
+- Today's lab orders.
+- Pending sample collection.
+- Samples received.
+- Processing.
+- Pending result entry.
+- Results submitted for verification.
+- Urgent tests.
+- Rejected samples.
+- Completed tests.
+
+## Technician Features
+
+1. Secure login.
+2. Assigned department.
+3. Assigned test list.
+4. Patient search.
+5. Barcode scanning.
+6. Sample collection.
+7. Sample receipt.
+8. Sample rejection with reason.
+9. Test processing.
+10. Parameter-wise result entry.
+11. Draft save.
+12. Result validation.
+13. Submit to authorized reviewer.
+14. Previous result viewing according to permission.
+15. Work history.
+16. Notifications.
+
+## Permissions
+
+Lab Technician:
+- Can enter results.
+- Can save drafts.
+- Can submit results for review.
+- Cannot change patient identity.
+- Cannot edit approved reports without authorized amendment.
+- Cannot independently approve final results unless explicitly granted the appropriate authorization.
+
+Lab Admin:
+- Manage test catalogue.
+- Manage parameters.
+- Assign staff.
+- Manage equipment.
+- Configure workflows.
+
+Pathologist/Authorized Reviewer:
+- Review results.
+- Add comments.
+- Approve/reject.
+- Sign and release reports.
+
+---
+
+# MODULE 6 — COMPLETE HOSPITAL BILLING SYSTEM
+
+## Current Problem
+
+When printing a bill, the browser prints the complete application screen instead of only the bill.
+
+## Required Repair
+
+Build a dedicated bill printing engine.
+
+### A. Billing Types
+
+Support:
+- OPD Bill.
+- IPD Bill.
+- Consultation Bill.
+- Pharmacy Bill.
+- Laboratory Bill.
+- Radiology Bill.
+- Procedure Bill.
+- OT Bill.
+- Package Bill.
+- Advance Receipt.
+- Final Settlement.
+- Refund/Credit Note.
+
+### B. Billing Features
+
+- Automatic bill number.
+- Patient UHID.
+- Service selection.
+- Quantity.
+- Unit price.
+- Discounts with permissions.
+- Tax calculation.
+- Advance adjustment.
+- Insurance/TPA information where configured.
+- Payment mode.
+- Outstanding balance.
+- Partial payment.
+- Refund.
+- Payment receipt.
+- Cancellation with audit trail.
+
+### C. BILL PRINTING FIX
+
+The bill printing must print only the selected bill.
+
+Never print:
+- Laptop dashboard.
+- Sidebar.
+- Navbar.
+- Modal background.
+- Patient list.
+- Other unrelated content.
+
+Create:
+- Dedicated invoice component.
+- Print-only CSS.
+- A4 format.
+- A5 format.
+- 80mm thermal format.
+- Custom paper configuration.
+- PDF download.
+- Print preview.
+- Correct page breaks.
+
+Test actual print preview and confirm that no application UI is included.
+
+### D. BILLING REPORTS
+
+- Daily collection.
+- Monthly collection.
+- Department-wise revenue.
+- Payment-mode report.
+- Pending bills.
+- Refund report.
+- Discount report.
+- Patient ledger.
+- Cashier closing.
+- Invoice history.
+
+Ensure correct transaction records and no duplicate payments.
+
+---
+
+# MODULE 7 — INVENTORY MANAGEMENT
+
+Create a unified inventory system for hospital consumables and non-pharmacy supplies.
+
+Categories:
+- Medical consumables.
+- Surgical supplies.
+- Laboratory reagents.
+- PPE.
+- Equipment.
+- Stationery.
+- Cleaning materials.
+- General hospital supplies.
+
+Features:
+- Item master.
+- Supplier.
+- Purchase order.
+- Goods receipt.
+- Batch and expiry where relevant.
+- Stock issue.
+- Department-wise consumption.
+- Stock transfer.
+- Stock adjustment.
+- Minimum stock alert.
+- Reorder.
+- Physical stock verification.
+- Stock valuation.
+- Movement history.
+- Wastage and expiry records.
+
+Maintain separate stock logic for pharmacy medicines and general hospital inventory while allowing authorized consolidated reporting.
+
+---
+
+# MODULE 8 — USER ROLES AND ACCESS CONTROL
+
+Preserve existing roles and safely extend them.
+
+Roles may include:
+
+- Founder.
+- Super Admin.
+- Hospital Admin.
+- Receptionist.
+- Doctor.
+- Nurse.
+- Lab Admin.
+- Lab Technician.
+- Pathologist.
+- Pharmacist.
+- Pharmacy Manager.
+- Billing Executive.
+- Inventory Manager.
+- OT Manager.
+- Accountant.
+
+Implement:
+- Role-based access.
+- Department-based access.
+- Hospital-based access.
+- Permission matrix.
+- Audit logs.
+- Session management.
+- Secure data access.
+
+A user must never access another hospital's records without explicit authorization.
+
+Do not expose patient data through public URLs or insecure API responses.
+
+---
+
+# MODULE 9 — PROFESSIONAL UI/UX
+
+Maintain TAQVION's premium professional identity.
+
+Design:
+- Clean hospital dashboard.
+- Consistent typography.
+- Professional tables.
+- Search and filtering.
+- Pagination.
+- Responsive layouts.
+- Accessible forms.
+- Clear validation.
+- Loading states.
+- Empty states.
+- Error messages.
+- Confirmation dialogs.
+
+Do not use childish designs, unnecessary animations or excessive gradients.
+
+All modules must have consistent design language.
+
+---
+
+# MODULE 10 — DATABASE AND BACKEND REPAIR
+
+Inspect all existing database schemas before implementation.
+
+Ensure:
+- Correct foreign keys.
+- Proper indexes.
+- Unique constraints.
+- Transaction safety.
+- Data validation.
+- Proper RLS policies if Supabase is used.
+- Secure server-side authorization.
+- Audit trail.
+- Soft deletion where required.
+- Migration version control.
+- Error logging.
+
+Every new workflow must save to the real database.
+
+Frontend-only functionality is not acceptable.
+
+Never expose service-role keys, passwords or secrets in frontend code.
+
+---
+
+# MODULE 11 — THREE COMPLETE OPERATING GUIDE PDFs
+
+This is mandatory.
+
+Create THREE SEPARATE, detailed and professional PDF manuals.
+
+1. TAQVION_HMS_Operating_Guide_Gujarati.pdf
+2. TAQVION_HMS_Operating_Guide_Hindi.pdf
+3. TAQVION_HMS_Operating_Guide_English.pdf
+
+Each manual must explain the actual implemented software.
+
+Do not create generic manuals or merely translate headings.
+
+## A. Contents of Each Manual
+
+### Chapter 1: Introduction
+- What is TAQVION HMS?
+- System overview.
+- Login.
+- Logout.
+- Password management.
+- Hospital selection.
+- User roles.
+
+### Chapter 2: Reception Panel
+- Register new patient.
+- Search patient.
+- Edit patient details.
+- Book appointment.
+- Doctor selection.
+- Admission.
+- Discharge.
+- OT room creation.
+- OT booking.
+- OT schedule.
+- Print patient documents.
+
+### Chapter 3: Doctor Panel
+- Doctor dashboard.
+- Patient consultation.
+- Patient history.
+- Diagnosis.
+- Prescription creation.
+- Medicine selection.
+- Dosage entry.
+- Save prescription.
+- Finalize prescription.
+- Print prescription.
+- Download PDF.
+- Follow-up.
+
+### Chapter 4: Laboratory
+- Add test.
+- Edit test.
+- Create categories.
+- Create test panels.
+- Add parameters.
+- Set units.
+- Configure reference ranges.
+- Configure sample types.
+- Create lab order.
+- Collect samples.
+- Barcode.
+- Assign technician.
+- Enter results.
+- Review results.
+- Approve reports.
+- Print reports.
+- Manage rejected samples.
+
+### Chapter 5: Lab Technician
+- Technician login.
+- Assigned work.
+- Sample collection.
+- Sample receiving.
+- Result entry.
+- Result submission.
+- Work history.
+
+### Chapter 6: Pharmacy
+- Add medicine.
+- Manage medicine categories.
+- Add supplier/vendor.
+- Create purchase order.
+- Receive medicines.
+- Add batch.
+- Add expiry.
+- View stock.
+- Low-stock management.
+- Sell medicines.
+- Generate pharmacy bills.
+- Returns.
+- Vendor payments.
+
+### Chapter 7: Inventory
+- Add item.
+- Add supplier.
+- Purchase.
+- Stock receipt.
+- Stock issue.
+- Stock transfer.
+- Department consumption.
+- Stock audit.
+- Reports.
+
+### Chapter 8: Billing
+- Create bill.
+- Add services.
+- Calculate tax.
+- Discounts.
+- Payment.
+- Partial payment.
+- Refund.
+- Print bill.
+- Download PDF.
+- Daily collection.
+
+### Chapter 9: Hospital Administration
+- User management.
+- Department management.
+- Role permissions.
+- Hospital settings.
+- Reports.
+- Audit logs.
+
+### Chapter 10: Troubleshooting
+- Cannot login.
+- Patient not showing.
+- Doctor not showing.
+- OT room not saving.
+- Test not appearing.
+- Parameter not saving.
+- Stock not updating.
+- Vendor not appearing.
+- Bill not printing correctly.
+- Prescription print issue.
+- PDF issue.
+- Network error.
+
+### Chapter 11: Security and Best Practices
+- Patient confidentiality.
+- Strong passwords.
+- Permissions.
+- Data backup.
+- Safe logout.
+- Audit records.
+- Handling critical clinical information.
+
+## B. Language Requirements
+
+Gujarati PDF:
+- Natural, clear Gujarati.
+- Use correct Gujarati medical terminology.
+- Explain difficult English medical terms in Gujarati.
+
+Hindi PDF:
+- Natural professional Hindi.
+- Explain technical medical terms simply.
+
+English PDF:
+- Professional healthcare IT English.
+
+Each PDF must contain:
+- Cover page.
+- TAQVION branding.
+- Table of contents.
+- Chapter-wise instructions.
+- Step-by-step screenshots of actual implemented screens.
+- Tables and examples.
+- Troubleshooting.
+- Version number.
+- Document date.
+- Page numbers.
+- Support contact section.
+
+Use fonts that properly support Gujarati and Hindi Unicode.
+
+Do not generate blank PDFs or broken fonts.
+
+If a feature is not implemented, do not falsely describe it as working. Clearly label it as unavailable until completed.
+
+Save all three PDFs in a dedicated documentation folder and provide downloadable files.
+
+---
+
+# MODULE 12 — COMPLETE TESTING AND QUALITY ASSURANCE
+
+After implementation, perform full regression testing.
+
+## A. Reception Tests
+- Add OT room.
+- Edit OT room.
+- Assign room.
+- Book surgery.
+- Detect double booking.
+- Print schedule.
+
+## B. Doctor Tests
+- Create prescription.
+- Add multiple medicines.
+- Save prescription.
+- Finalize prescription.
+- Print prescription.
+- Download PDF.
+- Confirm only prescription is printed.
+
+## C. Laboratory Tests
+- Add test.
+- Edit test.
+- Add parameter.
+- Edit parameter.
+- Create test panel.
+- Place lab order.
+- Collect sample.
+- Assign technician.
+- Enter results.
+- Verify results.
+- Approve report.
+- Print report.
+- Confirm reference range logic.
+
+## D. Pharmacy Tests
+- Add medicine.
+- Add vendor.
+- Create purchase order.
+- Receive stock.
+- Add batches.
+- View stock.
+- Sell medicine.
+- Generate bill.
+- Deduct stock.
+- Process return.
+- Check stock ledger.
+
+## E. Billing Tests
+- Generate bill.
+- Partial payment.
+- Full payment.
+- Refund.
+- Print A4.
+- Print A5.
+- Print thermal.
+- Download PDF.
+- Confirm only selected bill is printed.
+
+## F. Security Tests
+- Role permissions.
+- Multi-hospital isolation.
+- Unauthorized API requests.
+- Audit logs.
+- Data integrity.
+- Backup and recovery.
+
+## G. Technical Tests
+
+Run:
+- Type checking.
+- Linting.
+- Production build.
+- Database migration validation.
+- API tests.
+- Integration tests.
+- Browser tests.
+- Regression tests.
+
+Do not stop after a successful build.
+
+A successful build does not prove that the workflows work.
+
+---
+
+# MODULE 13 — FINAL DELIVERY REQUIREMENTS
+
+At the end, provide:
+
+1. Complete updated source code.
+2. Database migration files.
+3. List of bugs identified.
+4. List of bugs fixed.
+5. List of new features implemented.
+6. List of modified files.
+7. Database changes.
+8. Security changes.
+9. Testing results.
+10. Remaining known limitations.
+11. Deployment instructions.
+12. Three separate PDF operating manuals.
+13. Founder/Admin verification checklist.
+
+## ACCEPTANCE CRITERIA
+
+The project is not complete until:
+
+- Reception can add and manage OT rooms.
+- Doctors can print only prescriptions.
+- Lab Admin can create tests and unlimited configurable parameters.
+- Lab technicians can perform their assigned workflows.
+- Authorized reviewers can approve laboratory reports.
+- Pharmacy can add medicines and manage batches.
+- Pharmacy can manage suppliers and purchases.
+- Stock quantities update correctly after transactions.
+- Pharmacy can generate medicine-wise bills.
+- Hospital billing works correctly.
+- Bills print individually without printing the entire application.
+- Inventory works with proper movement history.
+- Three separate language manuals are generated.
+- Existing Founder functionality remains intact.
+- All important features are tested against the real database.
+- Production build passes.
+- No critical regression remains.
+
+**FINAL INSTRUCTION:**
+
+Work systematically, module by module.
+
+First audit the current project, then repair the root causes, then implement missing features, then test the complete workflows, then create the three manuals.
+
+Do not merely provide suggestions, mockups, sample screenshots or code snippets.
+
+Implement real, secure, database-connected functionality in the existing TAQVION Premium HMS.
+
+Do not declare completion until the acceptance criteria have been verified.
+Skip to main content
+TAQVION HMS
+Gemini
+Gemini Helium
+Canceled
+
+Canceled · 4 of 5 done
+Inspect telemedicine API and UI
+Done
+Update telemedicine schedule API
+Done
+Add Teleconsult Doctor modal and controls
+Done
+Verify slot generation and booking flow
+Done
+Add tests, build, and package ZIP
+Canceled
+continue
+Gemini Helium
+Ran for 2m 14s
+
+Worked for 2m 15s
+I finished the remaining cleanup and end-to-end verification: immediate account sync now avoids redundant backup writes during normal saves and only falls back to a merge sync when a conflict or offline queue is pending. All 74 automated tests pass, the build and typecheck succeed, and a full live test confirmed custom-password onboarding, snapshot masking, subsequent syncs, migration merges, password resets, and Staff Workspace sign-in all work properly.
+You can now sign in with any hospital owner or staff account created from the founder admin panel using the email and password you set.
+Paste December 20, 2026 - 2:41PM
+Gemini
+Canceled
+Permission denied. Please check your account permissions and project settings.
+There was an unexpected error. Finish what you were doing.
+Gemini Helium
+Ran for 34s
+
+Worked for 34s
+Everything from the login and sync fix is in place and running normally—the database is clean, all edits are saved, and the server is responding properly to both state sync and sign-in requests. All 74 automated tests and the build/typecheck already passed, so you can sign in with any hospital owner or staff account created from the founder admin panel using its email and password.
+Paste December 20, 2026 - 2:42PM
+Gemini
+Canceled
+Permission denied. Please check your account permissions and project settings.
+There was an unexpected error. Finish what you were doing.
+Gemini Helium
+Ran for 5s
+
+Worked for 5s
+The login and account-sync fix is already finished and verified, with no pending code changes left. The app is running cleanly on the server, so if you're still seeing an error in the browser, let me know what screen or message appears and I'll fix it right away.
+
+No file chosenNo file chosen
+

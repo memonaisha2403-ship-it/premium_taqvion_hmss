@@ -123,12 +123,34 @@ export type OtBookingStatus =
   | 'cancelled'
   | 'postponed';
 
+export type OtRoomType =
+  | 'General'
+  | 'Modular'
+  | 'Emergency'
+  | 'Cardiac'
+  | 'Orthopedic'
+  | 'Neuro'
+  | 'Obstetric'
+  | 'Other';
+
+export type OtRoomStatus = 'available' | 'occupied' | 'maintenance' | 'inactive';
+
 export interface OtRoom {
   id: string;
+  tenantId?: string;
   branchId: string;
   name: string;
   code: string;
   specialty: string;
+  department?: string;
+  floor?: string;
+  capacity?: number;
+  otType?: OtRoomType;
+  equipmentAvailable?: string[];
+  assignedStaff?: string;
+  status?: OtRoomStatus;
+  isActive?: boolean;
+  notes?: string;
   isEmergencyDedicated: boolean;
 }
 
@@ -159,6 +181,8 @@ export interface OtBooking extends BaseEntity {
   startTime: string;     // HH:mm
   endTime: string;       // HH:mm
   isEmergency: boolean;
+  priority?: 'routine' | 'urgent' | 'emergency';
+  preOpInstructions?: string;
   surgeonId: string;
   surgeonName: string;
   anaesthetistId: string;

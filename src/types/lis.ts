@@ -4,9 +4,19 @@ import type { PriceListType } from './catalog';
 export type LabCategory =
   | 'haematology'
   | 'biochemistry'
-  | 'microbiology'
+  | 'lipid_profile'
+  | 'thyroid_profile'
+  | 'cardiac_markers'
   | 'serology'
+  | 'urine_analysis'
+  | 'stool_examination'
+  | 'microbiology'
+  | 'electrolytes_abg'
+  | 'hormones'
+  | 'vitamins_nutrition'
+  | 'coagulation'
   | 'pathology'
+  | 'molecular_pcr'
   | 'profile';
 
 export type LabSpecimenType =
@@ -47,24 +57,55 @@ export interface LabReferenceRange {
   criticalLow?: number;
   criticalHigh?: number;
   textReference?: string;
+  label?: string;
+  source?: string;
+  effectiveDate?: string;
+  approvedBy?: string;
 }
+
+export type LabParameterDataType =
+  | 'numeric'
+  | 'text'
+  | 'dropdown'
+  | 'boolean'
+  | 'qualitative'
+  | 'calculated';
 
 export interface LabParameterDef {
   id: string;
   code: string;
   name: string;
+  displayName?: string;
   unit: string;
-  dataType: 'numeric' | 'text';
+  dataType: LabParameterDataType;
+  decimalPrecision?: number;
+  dropdownOptions?: string[];
+  formula?: string;
+  interpretationNote?: string;
+  displayOrder?: number;
+  isActive?: boolean;
   ranges: LabReferenceRange[];
 }
 
 export interface LabTestCatalogItem extends BaseEntity {
   code: string;
   name: string;
+  shortName?: string;
   category: LabCategory;
+  department?: string;
   isProfile: boolean;
+  panelTestIds?: string[];
   specimenType: LabSpecimenType;
   containerColor: string;
+  sampleVolume?: string;
+  collectionInstructions?: string;
+  patientPreparation?: string;
+  processingMethod?: string;
+  analyzer?: string;
+  methodology?: string;
+  reportFormat?: string;
+  loincCode?: string;
+  clinicalNotes?: string;
   tatMinutes: number;
   isOutsourced: boolean;
   outsourcedLabName?: string;
