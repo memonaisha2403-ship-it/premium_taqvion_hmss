@@ -328,3 +328,214 @@ test('Step 9B.4: Chat, report share, post-call SOAP & immutable Rx in Portal, UN
   const teleAudits = db.auditEvents.filter((a) => a.resource === 'telemedicine');
   assert.ok(teleAudits.length >= 4);
 });
+
+test('Step 9B.5: New Doctor -> Add Teleconsult Schedule -> Reception book -> Consult -> Edit/Pause/Activate/Delete & isolation', () => {
+  setupFreshDb();
+  const admin = api.auth.login('admin@arogyacare.in', 'demo123');
+  const rec = api.auth.login('reception@arogyacare.in', 'demo123');
+  const superAdmin = api.auth.login('superadmin@taqvion.ai', 'demo123');
+  const suryaOwner = api.auth.login('owner@suryahealth.in', 'demo123');
+  const portalSession = loginPortalPatient('9825099001');
+
+  const initialWs = api.telemedicine.getWorkspaceData(admin);
+  const initialCount = initialWs.allSchedules.length;
+
+  // Create a brand new Doctor account via Users & Role Matrix API
+  const newDoctor = api.admin.createUser(admin, {
+    fullName: 'Dr. Meera Joshi',
+    email: 'meera.joshi@arogyacare.in',
+    mobile: '9825088776',
+    designation: 'Consultant Dermatologist',
+    departmentName: 'General Medicine',
+    hospitalId: 'hosp-arogya-1',
+    branchId: 'br-ahm',
+    allowedBranchIds: ['br-ahm'],
+    roleIds: ['role-ten-arogya-doctor'],
+    initialPassword: 'DocPass2026!',
+  });
+
+  // 1. Newly created Doctor AND existing Resident Doctor appear in eligible doctors; Nurse does not
+  const eligible = api.telemedicine.getEligibleDoctors(admin);
+  const newDocOption = eligible.find((d) => d.doctorId === newDoctor.id);
+  assert.ok(newDocOption, 'New doctor must appear in getEligibleDoctors');
+  assert.equal(newDocOption.roleLabel, 'Doctor');
+  assert.equal(newDocOption.hasSchedule, false);
+  assert.equal(newDocOption.branchId, 'br-ahm');
+  assert.equal(newDocOption.hospitalId, 'hosp-arogya-1');
+  assert.ok(eligible.some((d) => d.roleCodes.includes('resident')), 'Resident doctor must appear in getEligibleDoctors');
+  assert.ok(!eligible.some((d) => d.email === 'nurse@arogyacare.in'), 'Nurse must not appear in getEligibleDoctors');
+
+  // Non-doctor cannot be scheduled; Reception cannot create schedules
+  assert.throws(
+    () =>
+      api.telemedicine.upsertSchedule(admin, {
+        doctorId: 'usr-arogya-nurse',
+        workingDays: ['Mon'],
+        sessions: [{ label: 'Invalid', startTime: '10:00', endTime: '11:00' }],
+        slotLengthMinutes: 15,
+        maxSlotsPerSession: 4,
+        feePaise: 50000,
+        isActive: true,
+      }),
+    ValidationError
+  );
+  assert.throws(
+    () =>
+      api.telemedicine.upsertSchedule(rec, {
+        doctorId: newDoctor.id,
+        workingDays: ['Mon'],
+        sessions: [{ label: 'Unauthorized', startTime: '10:00', endTime: '11:00' }],
+        slotLengthMinutes: 15,
+        maxSlotsPerSession: 4,
+        feePaise: 50000,
+        isActive: true,
+      }),
+    ForbiddenError
+  );
+
+  // 2. Add Teleconsult Schedule for the newly created Doctor with custom fee ₹850
+  const monday = nextWeekdayDate(1);
+  const createdSch = api.telemedicine.upsertSchedule(admin, {
+    doctorId: newDoctor.id,
+    branchId: 'br-ahm',
+    workingDays: ['Mon', 'Wed', 'Fri'],
+    sessions: [{ label: 'Derm Video Clinic', startTime: '10:00', endTime: '12:00' }],
+    slotLengthMinutes: 20,
+    maxSlotsPerSession: 4,
+    feePaise: 85000, // ₹850 custom fee
+    isActive: true,
+  });
+  assert.equal(createdSch.doctorName, 'Dr. Meera Joshi');
+  assert.equal(createdSch.feePaise, 85000);
+  assert.equal(createdSch.branchId, 'br-ahm');
+
+  // Duplicate schedule in same branch is blocked
+  assert.throws(
+    () =>
+      api.telemedicine.upsertSchedule(admin, {
+        doctorId: newDoctor.id,
+        branchId: 'br-ahm',
+        workingDays: ['Tue'],
+        sessions: [{ label: 'Dup Clinic', startTime: '11:00', endTime: '12:00' }],
+        slotLengthMinutes: 15,
+        maxSlotsPerSession: 4,
+        feePaise: 60000,
+        isActive: true,
+      }),
+    ValidationError
+  );
+
+  // 3. Verify schedule count increased & Reception sees the new doctor
+  const afterAddWs = api.telemedicine.getWorkspaceData(rec);
+  assert.equal(afterAddWs.allSchedules.length, initialCount + 1);
+  assert.ok(afterAddWs.schedules.some((s) => s.doctorId === newDoctor.id));
+
+  // Tenant isolation: Surya Health cannot see ArogyaCare's new doctor or schedule
+  assert.ok(!api.telemedicine.getEligibleDoctors(suryaOwner).some((d) => d.doctorId === newDoctor.id));
+  assert.throws(() => api.telemedicine.setScheduleActive(suryaOwner, createdSch.id, false), TenantIsolationError);
+  assert.throws(() => api.telemedicine.deleteSchedule(suryaOwner, createdSch.id), TenantIsolationError);
+
+  // Super Admin scoped to ArogyaCare (even with telemedicine.view) only sees ArogyaCare schedules (no Surya leak)
+  const superScopedArogya = {
+    ...superAdmin,
+    tenantId: 'ten-arogya',
+    hospitalId: 'hosp-arogya-1',
+    branchId: 'br-ahm',
+    permissions: [...superAdmin.permissions, 'telemedicine.view' as const],
+  };
+  const superWs = api.telemedicine.getWorkspaceData(superScopedArogya);
+  assert.ok(superWs.allSchedules.every((s) => s.tenantId === 'ten-arogya'));
+
+  // 4. Reception selects date -> slots generated (max 4, 20m each) -> book patient -> custom fee preserved
+  const availSlots = api.telemedicine.getAvailableSlots(rec, newDoctor.id, monday);
+  assert.equal(availSlots.length, 4);
+  assert.equal(availSlots[0].time, '10:00');
+  assert.equal(availSlots[1].time, '10:20');
+
+  const booked = api.telemedicine.bookTeleconsultation(rec, {
+    patientId: 'pat-arogya-1',
+    doctorId: newDoctor.id,
+    scheduledDate: monday,
+    slotTime: availSlots[0].time,
+    chiefComplaint: 'Video skin rash consultation',
+  });
+  assert.equal(booked.doctorId, newDoctor.id);
+  assert.equal(booked.feePaise, 85000, 'Custom schedule fee must not be overridden by default tariff');
+
+  // Double-booking the same slot is prevented
+  assert.throws(
+    () =>
+      api.telemedicine.bookTeleconsultation(rec, {
+        patientId: 'pat-arogya-2',
+        doctorId: newDoctor.id,
+        scheduledDate: monday,
+        slotTime: availSlots[0].time,
+        chiefComplaint: 'Double book attempt',
+      }),
+    ValidationError
+  );
+
+  // Delete is blocked while upcoming booking is active
+  assert.throws(() => api.telemedicine.deleteSchedule(admin, createdSch.id), ValidationError);
+
+  // 5. Payment & consent -> Patient joins waiting room -> New doctor confirms identity & enters consultation
+  api.telemedicine.collectPreVisitPayment(rec, booked.id, { mode: 'upi', reference: 'UPI-NEWDOC-1' });
+  api.telemedicine.capturePreConsultConsent(portalSession, booked.id, { language: 'en', accepted: true });
+  const waiting = api.telemedicine.joinWaitingRoom(portalSession, booked.id);
+  assert.equal(waiting.status, 'patient_waiting');
+
+  const newDocSession = api.auth.login('meera.joshi@arogyacare.in', 'DocPass2026!');
+  const started = api.telemedicine.confirmPatientIdentityAndStart(newDocSession, booked.id, {
+    confirmedName: 'Aarav Vyas',
+    confirmedAgeYears: 61,
+    confirmedUhid: 'AHM/2026-27/00001',
+  });
+  assert.equal(started.status, 'in_consultation');
+  api.telemedicine.sendChatMessage(newDocSession, booked.id, 'Hello Aarav, please show the rash area.');
+  api.telemedicine.sendChatMessage(portalSession, booked.id, 'Sharing details now doctor.');
+  const completed = api.telemedicine.completeOrCloseSession(newDocSession, booked.id, {
+    outcome: 'completed',
+    overrideDurationMinutes: 12,
+  });
+  assert.equal(completed.status, 'completed');
+
+  // 6. Edit, Pause, Activate, and Delete lifecycle with audit trail
+  const edited = api.telemedicine.upsertSchedule(admin, {
+    scheduleId: createdSch.id,
+    doctorId: newDoctor.id,
+    workingDays: ['Mon', 'Tue', 'Wed', 'Thu'],
+    sessions: [{ label: 'Morning Video', startTime: '09:30', endTime: '11:30' }],
+    slotLengthMinutes: 30,
+    maxSlotsPerSession: 4,
+    feePaise: 90000,
+    isActive: true,
+  });
+  assert.equal(edited.feePaise, 90000);
+  assert.equal(edited.slotLengthMinutes, 30);
+
+  const paused = api.telemedicine.setScheduleActive(admin, createdSch.id, false, 'Temporary leave');
+  assert.equal(paused.isActive, false);
+  const pausedWs = api.telemedicine.getWorkspaceData(admin);
+  assert.ok(!pausedWs.schedules.some((s) => s.id === createdSch.id), 'Paused schedule hidden from booking dropdown');
+  assert.ok(pausedWs.allSchedules.some((s) => s.id === createdSch.id), 'Paused schedule still visible in management list');
+  assert.equal(api.telemedicine.getAvailableSlots(rec, newDoctor.id, monday).length, 0);
+
+  const reactivated = api.telemedicine.setScheduleActive(admin, createdSch.id, true, 'Returned from leave');
+  assert.equal(reactivated.isActive, true);
+  assert.ok(api.telemedicine.getWorkspaceData(rec).schedules.some((s) => s.id === createdSch.id));
+
+  api.telemedicine.deleteSchedule(admin, createdSch.id, 'Moved to in-person OPD');
+  const postDeleteWs = api.telemedicine.getWorkspaceData(admin);
+  assert.equal(postDeleteWs.allSchedules.length, initialCount);
+
+  const db = getDb();
+  const schAudits = db.auditEvents.filter((a) => a.resource === 'telemedicine' && a.recordId === createdSch.id);
+  assert.ok(schAudits.some((a) => a.action === 'create'));
+  assert.ok(schAudits.some((a) => a.action === 'update' && a.summary.includes('Paused')));
+  assert.ok(schAudits.some((a) => a.action === 'update' && a.summary.includes('Activated')));
+  assert.ok(schAudits.some((a) => a.action === 'update' && a.summary.includes('Deleted')));
+
+  // 7. Policy rules remain intact and UNVERIFIED
+  assert.ok(postDeleteWs.policy.rules.every((r) => r.isUnverified === true));
+  assert.ok(postDeleteWs.policy.legalDisclaimer.includes('UNVERIFIED'));
+});

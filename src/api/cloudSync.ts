@@ -263,13 +263,14 @@ function schedulePush(db: HmsDatabase): void {
 }
 
 /** Immediately flush any queued local mutations to the server (e.g. after onboarding a tenant or resetting a password). */
-export async function flushSyncNow(): Promise<void> {
-  if (typeof window === 'undefined') return;
+export async function flushSyncNow(): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
   if (pushTimer) {
     clearTimeout(pushTimer);
     pushTimer = null;
   }
   await flushMutationQueue();
+  return !pushing && loadOfflineQueue().length === 0;
 }
 
 /** Force-push current local database via idempotent merge (recovers unsynced local-only accounts without losing server data). */

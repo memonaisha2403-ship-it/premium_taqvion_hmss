@@ -99,8 +99,10 @@ export function CreateTenantWizard() {
         ...data,
         modules,
       });
-      await flushSyncNow();
-      await syncLocalChangesToServerNow();
+      const flushed = await flushSyncNow();
+      if (!flushed) {
+        await syncLocalChangesToServerNow();
+      }
       pushToast({
         variant: 'success',
         title: `Tenant "${created.name}" onboarded`,

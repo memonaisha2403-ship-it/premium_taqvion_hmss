@@ -125,7 +125,9 @@ export function UsersRolesPage() {
       setUserModal(false);
       resetAddModal();
       setTick((x) => x + 1);
-      void flushSyncNow().then(() => syncLocalChangesToServerNow());
+      void flushSyncNow().then((ok) => {
+        if (!ok) void syncLocalChangesToServerNow();
+      });
       pushToast({
         variant: 'success',
         title: initialPassword.trim()
@@ -162,7 +164,9 @@ export function UsersRolesPage() {
       setUserModal(false);
       resetAddModal();
       setTick((x) => x + 1);
-      void flushSyncNow().then(() => syncLocalChangesToServerNow());
+      void flushSyncNow().then((ok) => {
+        if (!ok) void syncLocalChangesToServerNow();
+      });
       pushToast({
         variant: 'success',
         title: `Linked ${res.user.fullName} to this hospital`,
@@ -219,7 +223,9 @@ export function UsersRolesPage() {
       api.admin.resetUserPassword(session, managedRow.user.id, resetPasswordValue, requireResetChange);
       setResetPasswordValue('');
       setTick((x) => x + 1);
-      void flushSyncNow().then(() => syncLocalChangesToServerNow());
+      void flushSyncNow().then((ok) => {
+        if (!ok) void syncLocalChangesToServerNow();
+      });
       pushToast({ variant: 'success', title: `Password reset for ${managedRow.user.fullName}` });
     } catch (err) {
       pushToast({ variant: 'error', title: 'Password reset failed', message: err instanceof Error ? err.message : '' });

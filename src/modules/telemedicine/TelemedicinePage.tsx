@@ -2,22 +2,37 @@ import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Bell,
+  Building2,
   CalendarPlus,
   Clock,
   CreditCard,
+  PauseCircle,
+  PlayCircle,
+  Plus,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
+  UserPlus,
   Users,
   Video,
 } from 'lucide-react';
 import { api } from '../../api';
+import { flushSyncNow, syncLocalChangesToServerNow } from '../../api/cloudSync';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import type { PaymentMode } from '../../types/billing';
+import type { DayOfWeek, ScheduleSession } from '../../types/opd';
 import type { DrugScheduleClass } from '../../types/pharmacy';
+import type { TeleconsultSchedule } from '../../types/telemedicine';
 import { formatINR, formatISTDateTime } from '../../utils/format';
 import { Button, ErrorState, Input, Modal, Select, StatusChip } from '../../components/ui';
 import { TelemedicineRoomModal } from './TelemedicineRoomModal';
+
+const ALL_DAYS: DayOfWeek[] = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const DEFAULT_VIDEO_DAYS: DayOfWeek[] = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const DEFAULT_VIDEO_SESSIONS: ScheduleSession[] = [
+  { label: 'Morning Tele-OPD', startTime: '10:00', endTime: '12:00' },
+];
 
 type TeleTab = 'queue' | 'book' | 'schedules' | 'policy';
 
@@ -42,25 +57,49 @@ export function TelemedicinePage() {
   const [payMode, setPayMode] = useState<PaymentMode>('upi');
   const [payRef, setPayRef] = useState('UPI-DESK-REF');
 
-  // Schedule edit modal
+  // Add / Edit Teleconsult Doctor Schedule modal
+  const [schModalOpen, setSchModalOpen] = useState(false);
   const [editSchId, setEditSchId] = useState<string | null>(null);
-  const [editFeeInr, setEditFeeInr] = useState('500');
-  const [editSlotMins, setEditSlotMins] = useState('15');
-  const [editMaxSlots, setEditMaxSlots] = useState('6');
+  const [schDoctorId, setSchDoctorId] = useState('');
+  const [schBranchId, setSchBranchId] = useState('');
+  const [schDays, setSchDays] = useState<DayOfWeek[]>(DEFAULT_VIDEO_DAYS);
+  const [schSessions, setSchSessions] = useState<ScheduleSession[]>(DEFAULT_VIDEO_SESSIONS);
+  const [schFeeInr, setSchFeeInr] = useState('500');
+  const [schSlotMins, setSchSlotMins] = useState('15');
+  const [schMaxSlots, setSchMaxSlots] = useState('8');
+  const [schIsActive, setSchIsActive] = useState(true);
+
+  // Delete confirmation modal
+  const [deleteTarget, setDeleteTarget] = useState<TeleconsultSchedule | null>(null);
+  const [deleteReason, setDeleteReason] = useState('');
 
   const workspace = useMemo(() => {
     void tick;
     if (!session) return { error: 'Sign in required' };
     try {
       const ws = api.telemedicine.getWorkspaceData(session);
+      const canFetchDoctors = can('telemedicine.approve') || session.activeRoleCode === 'doctor';
+      const allEligible = canFetchDoctors ? api.telemedicine.getEligibleDoctors(session) : [];
+      const eligibleDoctors =
+        can('telemedicine.approve') || session.activeRoleCode !== 'doctor'
+          ? allEligible
+          : allEligible.filter((d) => d.doctorId === session.userId);
       const patients = can('patients.view') ? api.patients.search(session, '') : [];
-      return { ws, patients, error: null };
+      return { ws, eligibleDoctors, patients, error: null };
     } catch (err) {
-      return { ws: null, patients: [], error: err instanceof Error ? err.message : 'Unable to load telemedicine' };
+      return {
+        ws: null,
+        eligibleDoctors: [],
+        patients: [],
+        error: err instanceof Error ? err.message : 'Unable to load telemedicine',
+      };
     }
   }, [session, can, tick]);
 
-  const activeDocId = doctorId || workspace.ws?.schedules[0]?.doctorId || '';
+  const activeDocId =
+    doctorId && workspace.ws?.schedules.some((s) => s.doctorId === doctorId)
+      ? doctorId
+      : workspace.ws?.schedules[0]?.doctorId || '';
   const activePatientId = patientId || workspace.patients?.[0]?.id || '';
 
   const slots = useMemo(() => {
@@ -80,8 +119,16 @@ export function TelemedicinePage() {
     return <ErrorState title="Telemedicine Workspace Unavailable" message={workspace.error ?? 'Unknown error'} />;
   }
 
-  const { ws, patients } = workspace;
-  const { schedules, sessions, policy, notifications, reports } = ws;
+  const { ws, eligibleDoctors, patients } = workspace;
+  const { schedules, allSchedules, scheduleLocations, sessions, policy, notifications, reports } = ws;
+
+  const canManageSchedule = (targetDoctorId?: string) => {
+    if (can('telemedicine.approve')) return true;
+    if (session.activeRoleCode === 'doctor') {
+      return !targetDoctorId || targetDoctorId === session.userId;
+    }
+    return false;
+  };
 
   const myOrBranchSessions =
     session.activeRoleCode === 'doctor' || session.activeRoleCode === 'resident'
@@ -93,7 +140,16 @@ export function TelemedicinePage() {
   );
 
   const selectedSchedule = schedules.find((s) => s.doctorId === activeDocId);
-  const selectedSlotTime = slotTime || slots.find((s) => s.available)?.time || '';
+  const selectedSlotTime =
+    slotTime && slots.some((s) => s.time === slotTime && s.available)
+      ? slotTime
+      : slots.find((s) => s.available)?.time || '';
+
+  const activeCount = allSchedules.filter((s) => s.isActive).length;
+  const pausedCount = allSchedules.length - activeCount;
+  const unscheduledDoctors = eligibleDoctors.filter((d) => !d.hasSchedule);
+  const editingSchedule = editSchId ? allSchedules.find((s) => s.id === editSchId) ?? null : null;
+  const selectedEligibleDoctor = eligibleDoctors.find((d) => d.doctorId === schDoctorId) ?? null;
 
   const handleBook = () => {
     if (!activePatientId || !activeDocId || !selectedSlotTime) {
@@ -161,26 +217,141 @@ export function TelemedicinePage() {
     }
   };
 
+  const syncSchedulesToServer = () => {
+    void flushSyncNow().then(() => syncLocalChangesToServerNow());
+  };
+
+  const openAddScheduleModal = () => {
+    const candidate =
+      (session.activeRoleCode === 'doctor' && !can('telemedicine.approve')
+        ? eligibleDoctors.find((d) => d.doctorId === session.userId)
+        : undefined) ??
+      unscheduledDoctors[0] ??
+      eligibleDoctors[0] ??
+      null;
+    setEditSchId(null);
+    setSchDoctorId(candidate?.doctorId ?? '');
+    setSchBranchId(candidate?.branchId ?? session.branchId);
+    setSchDays([...DEFAULT_VIDEO_DAYS]);
+    setSchSessions(DEFAULT_VIDEO_SESSIONS.map((s) => ({ ...s })));
+    setSchFeeInr('500');
+    setSchSlotMins('15');
+    setSchMaxSlots('8');
+    setSchIsActive(true);
+    setSchModalOpen(true);
+  };
+
+  const openEditScheduleModal = (sch: TeleconsultSchedule) => {
+    setEditSchId(sch.id);
+    setSchDoctorId(sch.doctorId);
+    setSchBranchId(sch.branchId);
+    setSchDays([...sch.workingDays]);
+    setSchSessions(sch.sessions.map((s) => ({ ...s })));
+    setSchFeeInr(String(sch.feePaise / 100));
+    setSchSlotMins(String(sch.slotLengthMinutes));
+    setSchMaxSlots(String(sch.maxSlotsPerSession));
+    setSchIsActive(sch.isActive);
+    setSchModalOpen(true);
+  };
+
+  const handleSelectScheduleDoctor = (nextDoctorId: string) => {
+    setSchDoctorId(nextDoctorId);
+    const doc = eligibleDoctors.find((d) => d.doctorId === nextDoctorId);
+    if (!doc) return;
+    const unscheduledBranch = doc.allowedBranchIds.find((bid) => !doc.scheduledBranchIds.includes(bid));
+    setSchBranchId(unscheduledBranch ?? doc.branchId);
+  };
+
+  const toggleScheduleDay = (day: DayOfWeek) => {
+    setSchDays((prev) =>
+      prev.includes(day) ? prev.filter((d) => d !== day) : ALL_DAYS.filter((d) => d === day || prev.includes(d))
+    );
+  };
+
+  const updateScheduleSessionRow = (idx: number, patch: Partial<ScheduleSession>) => {
+    setSchSessions((prev) => prev.map((row, i) => (i === idx ? { ...row, ...patch } : row)));
+  };
+
+  const addScheduleSessionRow = () => {
+    setSchSessions((prev) => [
+      ...prev,
+      { label: `Evening Tele-OPD`, startTime: '17:00', endTime: '19:00' },
+    ]);
+  };
+
+  const removeScheduleSessionRow = (idx: number) => {
+    setSchSessions((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== idx) : prev));
+  };
+
   const handleSaveSchedule = () => {
-    if (!editSchId) return;
-    const sch = schedules.find((s) => s.id === editSchId);
-    if (!sch) return;
+    if (!editSchId && !schDoctorId) {
+      pushToast({ variant: 'error', title: 'Select an active Doctor or Resident Doctor first.' });
+      return;
+    }
     try {
-      api.telemedicine.upsertSchedule(session, {
-        scheduleId: sch.id,
-        doctorId: sch.doctorId,
-        workingDays: sch.workingDays,
-        sessions: sch.sessions,
-        slotLengthMinutes: Number(editSlotMins),
-        maxSlotsPerSession: Number(editMaxSlots),
-        feePaise: Math.round(Number(editFeeInr) * 100),
-        isActive: sch.isActive,
+      const saved = api.telemedicine.upsertSchedule(session, {
+        scheduleId: editSchId ?? undefined,
+        doctorId: editSchId ? editingSchedule?.doctorId ?? schDoctorId : schDoctorId,
+        branchId: schBranchId || undefined,
+        workingDays: schDays,
+        sessions: schSessions,
+        slotLengthMinutes: Number(schSlotMins),
+        maxSlotsPerSession: Number(schMaxSlots),
+        feePaise: Math.round(Number(schFeeInr) * 100),
+        isActive: schIsActive,
       });
+      syncSchedulesToServer();
+      setSchModalOpen(false);
       setEditSchId(null);
-      pushToast({ variant: 'success', title: 'Teleconsultation schedule updated' });
+      if (saved.isActive) {
+        setDoctorId(saved.doctorId);
+      }
+      pushToast({
+        variant: 'success',
+        title: editSchId
+          ? `Updated video schedule for ${saved.doctorName}`
+          : `Added ${saved.doctorName} to Telemedicine`,
+        message: saved.isActive
+          ? `${formatINR(saved.feePaise)} · Now available in Reception & Portal booking`
+          : 'Saved as Paused. Activate when ready for bookings.',
+      });
       refresh();
     } catch (err) {
       pushToast({ variant: 'error', title: 'Schedule error', message: err instanceof Error ? err.message : '' });
+    }
+  };
+
+  const handleToggleScheduleActive = (sch: TeleconsultSchedule) => {
+    try {
+      const updated = api.telemedicine.setScheduleActive(session, sch.id, !sch.isActive);
+      syncSchedulesToServer();
+      pushToast({
+        variant: updated.isActive ? 'success' : 'info',
+        title: `${updated.doctorName}: ${updated.isActive ? 'Activated' : 'Paused'}`,
+        message: updated.isActive
+          ? 'Doctor is now bookable in Reception & Patient Portal.'
+          : 'Doctor hidden from new bookings until reactivated.',
+      });
+      refresh();
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Status update failed', message: err instanceof Error ? err.message : '' });
+    }
+  };
+
+  const handleConfirmDeleteSchedule = () => {
+    if (!deleteTarget) return;
+    try {
+      api.telemedicine.deleteSchedule(session, deleteTarget.id, deleteReason);
+      syncSchedulesToServer();
+      pushToast({
+        variant: 'info',
+        title: `Deleted video schedule for ${deleteTarget.doctorName}`,
+      });
+      setDeleteTarget(null);
+      setDeleteReason('');
+      refresh();
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Delete blocked', message: err instanceof Error ? err.message : '' });
     }
   };
 
@@ -284,7 +455,7 @@ export function TelemedicinePage() {
             tab === 'schedules' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
           }`}
         >
-          Doctor Video Schedules ({schedules.length})
+          Doctor Video Schedules ({allSchedules.length})
         </button>
         <button
           type="button"
@@ -464,10 +635,17 @@ export function TelemedicinePage() {
                 setDoctorId(e.target.value);
                 setSlotTime('');
               }}
-              options={schedules.map((s) => ({
-                value: s.doctorId,
-                label: `${s.doctorName} (${s.departmentName}) · ${formatINR(s.feePaise)}`,
-              }))}
+              options={
+                schedules.length > 0
+                  ? schedules.map((s) => {
+                      const loc = scheduleLocations[s.id];
+                      return {
+                        value: s.doctorId,
+                        label: `${s.doctorName} (${s.departmentName}${loc ? ` · ${loc.branchName}` : ''}) · ${formatINR(s.feePaise)}`,
+                      };
+                    })
+                  : [{ value: '', label: 'No active teleconsult doctors configured' }]
+              }
             />
             <Input
               label="Consultation Date"
@@ -506,62 +684,152 @@ export function TelemedicinePage() {
             />
             First-time consultation with this department (checked against UNVERIFIED tenant eligibility rule)
           </label>
-          {selectedSchedule && (
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700 flex items-center justify-between">
-              <span>
-                Teleconsultation Fee (Dedicated Tariff): <strong>{formatINR(selectedSchedule.feePaise)}</strong> · Slot Length:{' '}
-                {selectedSchedule.slotLengthMinutes} mins
-              </span>
-              <Button variant="primary" onClick={handleBook} disabled={!selectedSlotTime}>
-                Confirm Teleconsult Booking &amp; Post Fee
-              </Button>
+          {schedules.length === 0 ? (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+              No active teleconsultation doctor schedules are configured for this branch yet. Ask Hospital Admin to add a doctor under <strong>Doctor Video Schedules</strong>.
             </div>
+          ) : (
+            selectedSchedule && (
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Teleconsultation Fee (Dedicated Tariff): <strong>{formatINR(selectedSchedule.feePaise)}</strong> · Slot Length:{' '}
+                  {selectedSchedule.slotLengthMinutes} mins
+                </span>
+                <Button variant="primary" onClick={handleBook} disabled={!selectedSlotTime}>
+                  Confirm Teleconsult Booking &amp; Post Fee
+                </Button>
+              </div>
+            )
           )}
         </div>
       )}
 
       {/* TAB 3: DEDICATED TELECONSULT DOCTOR SCHEDULES */}
       {tab === 'schedules' && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {schedules.map((sch) => (
-            <div key={sch.id} className="rounded-xl border border-slate-200 bg-white p-4 space-y-2.5">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <div className="text-sm font-bold text-[#020B2D]">{sch.doctorName}</div>
-                  <div className="text-xs text-slate-500">{sch.departmentName}</div>
-                </div>
-                <StatusChip tone="green" label={`Fee ${formatINR(sch.feePaise)}`} />
-              </div>
-              <div className="text-xs text-slate-700 flex items-center gap-1.5">
-                <Clock className="h-3.5 w-3.5 text-slate-400" />
-                {sch.workingDays.join(', ')} · {sch.slotLengthMinutes}m slots (max {sch.maxSlotsPerSession}/session)
-              </div>
-              <div className="space-y-1">
-                {sch.sessions.map((sess, i) => (
-                  <div key={i} className="rounded bg-slate-50 px-2.5 py-1.5 text-xs flex justify-between">
-                    <span className="font-semibold">{sess.label}</span>
-                    <span className="font-mono">
-                      {sess.startTime} – {sess.endTime}
-                    </span>
-                  </div>
-                ))}
-              </div>
-              {can('telemedicine.approve') && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    setEditSchId(sch.id);
-                    setEditFeeInr(String(sch.feePaise / 100));
-                    setEditSlotMins(String(sch.slotLengthMinutes));
-                    setEditMaxSlots(String(sch.maxSlotsPerSession));
-                  }}
-                >
-                  Edit Video Schedule &amp; Fee
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
+            <div className="space-y-0.5">
+              <h2 className="text-sm font-bold text-[#020B2D]">Doctor Video Schedules</h2>
+              <p className="text-xs text-slate-600">
+                Active: <strong>{activeCount}</strong> · Paused: <strong>{pausedCount}</strong> · Eligible Doctors without video schedule: <strong>{unscheduledDoctors.length}</strong>
+              </p>
+            </div>
+            {canManageSchedule() && (
+              <Button
+                variant="primary"
+                leftIcon={<UserPlus className="h-4 w-4" />}
+                onClick={openAddScheduleModal}
+              >
+                + Add Teleconsult Doctor
+              </Button>
+            )}
+          </div>
+
+          {allSchedules.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center space-y-3">
+              <div className="text-sm font-bold text-[#020B2D]">No teleconsultation doctors configured yet</div>
+              <p className="text-xs text-slate-500 max-w-md mx-auto">
+                Link an existing active Doctor or Resident Doctor account to enable video consultation slots, fees, Reception booking, and Patient Portal access.
+              </p>
+              {canManageSchedule() && (
+                <Button variant="primary" leftIcon={<UserPlus className="h-4 w-4" />} onClick={openAddScheduleModal}>
+                  + Add Teleconsult Doctor
                 </Button>
               )}
             </div>
-          ))}
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {allSchedules.map((sch) => {
+                const loc = scheduleLocations[sch.id];
+                const canEditThis = canManageSchedule(sch.doctorId);
+                return (
+                  <div
+                    key={sch.id}
+                    className={`rounded-xl border bg-white p-4 space-y-2.5 ${
+                      sch.isActive ? 'border-slate-200' : 'border-amber-200 bg-amber-50/20'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-bold text-[#020B2D]">{sch.doctorName}</span>
+                          {loc?.roleLabel && <StatusChip tone="blue" label={loc.roleLabel} />}
+                        </div>
+                        <div className="text-xs text-slate-600">{sch.departmentName}</div>
+                        {loc && (
+                          <div className="text-[11px] text-slate-500 flex items-center gap-1">
+                            <Building2 className="h-3 w-3 text-slate-400" />
+                            {loc.hospitalName} · {loc.branchName}
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex flex-col items-end gap-1">
+                        <StatusChip tone="green" label={`Fee ${formatINR(sch.feePaise)}`} />
+                        {!loc?.isDoctorActive ? (
+                          <StatusChip tone="red" label="Doctor Inactive" />
+                        ) : (
+                          <StatusChip
+                            tone={sch.isActive ? 'green' : 'amber'}
+                            label={sch.isActive ? 'Active' : 'Paused'}
+                          />
+                        )}
+                      </div>
+                    </div>
+                    <div className="text-xs text-slate-700 flex items-center gap-1.5">
+                      <Clock className="h-3.5 w-3.5 text-slate-400" />
+                      {sch.workingDays.join(', ')} · {sch.slotLengthMinutes}m slots (max {sch.maxSlotsPerSession}/session)
+                    </div>
+                    <div className="space-y-1">
+                      {sch.sessions.map((sess, i) => (
+                        <div key={i} className="rounded bg-slate-50 px-2.5 py-1.5 text-xs flex justify-between">
+                          <span className="font-semibold">{sess.label}</span>
+                          <span className="font-mono">
+                            {sess.startTime} – {sess.endTime}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                    {canEditThis && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => openEditScheduleModal(sch)}
+                        >
+                          Edit Schedule
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          leftIcon={
+                            sch.isActive ? (
+                              <PauseCircle className="h-3.5 w-3.5" />
+                            ) : (
+                              <PlayCircle className="h-3.5 w-3.5" />
+                            )
+                          }
+                          onClick={() => handleToggleScheduleActive(sch)}
+                        >
+                          {sch.isActive ? 'Pause' : 'Activate'}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          leftIcon={<Trash2 className="h-3.5 w-3.5 text-red-600" />}
+                          onClick={() => {
+                            setDeleteTarget(sch);
+                            setDeleteReason('');
+                          }}
+                        >
+                          <span className="text-red-700">Delete</span>
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
@@ -719,23 +987,253 @@ export function TelemedicinePage() {
         </div>
       </Modal>
 
-      {/* Edit Teleconsult Schedule Modal */}
+      {/* Add / Edit Teleconsult Doctor Schedule Modal */}
       <Modal
-        open={Boolean(editSchId)}
-        onClose={() => setEditSchId(null)}
-        title="Edit Teleconsultation Schedule & Fee"
-        maxWidthClass="max-w-md"
+        open={schModalOpen}
+        onClose={() => {
+          setSchModalOpen(false);
+          setEditSchId(null);
+        }}
+        title={editSchId ? 'Edit Teleconsultation Schedule' : 'Add Teleconsult Doctor'}
+        maxWidthClass="max-w-2xl"
       >
-        <div className="space-y-3">
-          <Input label="Consultation Fee (₹ INR)" type="number" value={editFeeInr} onChange={(e) => setEditFeeInr(e.target.value)} />
-          <Input label="Slot Length (Minutes)" type="number" value={editSlotMins} onChange={(e) => setEditSlotMins(e.target.value)} />
-          <Input label="Max Slots Per Session" type="number" value={editMaxSlots} onChange={(e) => setEditMaxSlots(e.target.value)} />
+        <div className="space-y-4">
+          {!editSchId ? (
+            eligibleDoctors.length === 0 ? (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                No active Doctor or Resident Doctor accounts found for this hospital/branch. Create or activate one in <strong>Users &amp; Role Matrix</strong> first.
+              </div>
+            ) : (
+              <Select
+                label="Select Existing Doctor / Resident Doctor"
+                value={schDoctorId}
+                onChange={(e) => handleSelectScheduleDoctor(e.target.value)}
+                options={eligibleDoctors.map((d) => ({
+                  value: d.doctorId,
+                  label: `${d.fullName} — ${d.roleLabel} (${d.departmentName})${
+                    d.hasSchedule ? ` [${d.scheduleActive ? 'Already Active' : 'Paused Schedule'}]` : ''
+                  }`,
+                }))}
+              />
+            )
+          ) : null}
+
+          {(editingSchedule || selectedEligibleDoctor) && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
+              <div>
+                <div className="text-[11px] text-slate-500">Doctor Name</div>
+                <div className="font-bold text-[#020B2D]">
+                  {editingSchedule ? editingSchedule.doctorName : selectedEligibleDoctor?.fullName}
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  {editingSchedule
+                    ? scheduleLocations[editingSchedule.id]?.roleLabel ?? 'Doctor'
+                    : selectedEligibleDoctor?.roleLabel}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-500">Department</div>
+                <div className="font-semibold text-[#020B2D]">
+                  {editingSchedule ? editingSchedule.departmentName : selectedEligibleDoctor?.departmentName}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-500">Hospital</div>
+                <div className="font-semibold text-[#020B2D]">
+                  {editingSchedule
+                    ? scheduleLocations[editingSchedule.id]?.hospitalName ?? editingSchedule.hospitalId
+                    : selectedEligibleDoctor?.allowedBranches.find((b) => b.id === schBranchId)?.hospitalName ??
+                      selectedEligibleDoctor?.hospitalName}
+                </div>
+              </div>
+              <div>
+                {selectedEligibleDoctor && selectedEligibleDoctor.allowedBranches.length > 1 && !editSchId ? (
+                  <Select
+                    label="Branch"
+                    value={schBranchId}
+                    onChange={(e) => setSchBranchId(e.target.value)}
+                    options={selectedEligibleDoctor.allowedBranches.map((b) => ({
+                      value: b.id,
+                      label: `${b.name}${
+                        selectedEligibleDoctor.scheduledBranchIds.includes(b.id) ? ' (Already Scheduled)' : ''
+                      }`,
+                    }))}
+                  />
+                ) : (
+                  <>
+                    <div className="text-[11px] text-slate-500">Branch</div>
+                    <div className="font-semibold text-[#020B2D]">
+                      {editingSchedule
+                        ? scheduleLocations[editingSchedule.id]?.branchName ?? editingSchedule.branchId
+                        : selectedEligibleDoctor?.branchName}
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          <div className="space-y-1.5">
+            <div className="text-xs font-semibold text-[#020B2D]">Video Consultation Days</div>
+            <div className="flex flex-wrap gap-2">
+              {ALL_DAYS.map((day) => {
+                const checked = schDays.includes(day);
+                return (
+                  <label
+                    key={day}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold cursor-pointer ${
+                      checked
+                        ? 'border-[#020B2D] bg-[#020B2D] text-white'
+                        : 'border-slate-300 bg-white text-slate-700'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleScheduleDay(day)}
+                      className="sr-only"
+                    />
+                    {day}
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <div className="text-xs font-semibold text-[#020B2D]">Video Consultation Timings</div>
+              <Button
+                variant="outline"
+                size="sm"
+                leftIcon={<Plus className="h-3.5 w-3.5" />}
+                onClick={addScheduleSessionRow}
+              >
+                Add Session
+              </Button>
+            </div>
+            <div className="space-y-2">
+              {schSessions.map((sess, idx) => (
+                <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end rounded-lg border border-slate-200 p-2.5">
+                  <div className="sm:col-span-5">
+                    <Input
+                      label="Session Label"
+                      value={sess.label}
+                      onChange={(e) => updateScheduleSessionRow(idx, { label: e.target.value })}
+                      placeholder="Morning Tele-OPD"
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <Input
+                      label="Start Time"
+                      type="time"
+                      value={sess.startTime}
+                      onChange={(e) => updateScheduleSessionRow(idx, { startTime: e.target.value })}
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <Input
+                      label="End Time"
+                      type="time"
+                      value={sess.endTime}
+                      onChange={(e) => updateScheduleSessionRow(idx, { endTime: e.target.value })}
+                    />
+                  </div>
+                  <div className="sm:col-span-1 flex justify-end">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={schSessions.length <= 1}
+                      onClick={() => removeScheduleSessionRow(idx)}
+                    >
+                      <Trash2 className="h-4 w-4 text-slate-500" />
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <Input
+              label="Video Consultation Fee (₹ INR)"
+              type="number"
+              min="0"
+              value={schFeeInr}
+              onChange={(e) => setSchFeeInr(e.target.value)}
+            />
+            <Input
+              label="Slot Duration (Minutes)"
+              type="number"
+              min="5"
+              max="240"
+              value={schSlotMins}
+              onChange={(e) => setSchSlotMins(e.target.value)}
+            />
+            <Input
+              label="Max Bookings / Session"
+              type="number"
+              min="1"
+              max="200"
+              value={schMaxSlots}
+              onChange={(e) => setSchMaxSlots(e.target.value)}
+            />
+          </div>
+
+          <label className="flex items-center gap-2 text-xs font-semibold text-[#020B2D] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={schIsActive}
+              onChange={(e) => setSchIsActive(e.target.checked)}
+              className="h-4 w-4 accent-[#020B2D]"
+            />
+            Active (immediately bookable in Reception &amp; Patient Portal)
+          </label>
+
           <div className="flex justify-end gap-2 pt-2">
-            <Button variant="outline" onClick={() => setEditSchId(null)}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setSchModalOpen(false);
+                setEditSchId(null);
+              }}
+            >
               Cancel
             </Button>
-            <Button variant="primary" onClick={handleSaveSchedule}>
-              Save Schedule
+            <Button
+              variant="primary"
+              onClick={handleSaveSchedule}
+              disabled={!editSchId && eligibleDoctors.length === 0}
+            >
+              {editSchId ? 'Save Changes' : 'Save Teleconsult Schedule'}
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Delete Teleconsult Schedule Confirmation Modal */}
+      <Modal
+        open={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        title="Delete Teleconsultation Schedule"
+        maxWidthClass="max-w-md"
+      >
+        <div className="space-y-3 text-xs text-slate-700">
+          <p>
+            Remove video consultation schedule for <strong>{deleteTarget?.doctorName}</strong> ({deleteTarget?.departmentName})? This action is soft-deleted and recorded in the audit log. Active or upcoming bookings must be closed first.
+          </p>
+          <Input
+            label="Reason (optional)"
+            value={deleteReason}
+            onChange={(e) => setDeleteReason(e.target.value)}
+            placeholder="e.g. Doctor moved to in-person OPD only"
+          />
+          <div className="flex justify-end gap-2 pt-2">
+            <Button variant="outline" onClick={() => setDeleteTarget(null)}>
+              Cancel
+            </Button>
+            <Button variant="primary" onClick={handleConfirmDeleteSchedule}>
+              Confirm Delete
             </Button>
           </div>
         </div>
