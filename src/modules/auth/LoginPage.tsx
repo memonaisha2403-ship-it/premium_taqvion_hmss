@@ -19,6 +19,7 @@ type LoginForm = z.infer<typeof loginSchema>;
 interface FounderStatus {
   needsSetup: boolean;
   founderEmail: string;
+  storageMode?: 'postgresql' | 'ephemeral-tmp' | 'local-disk';
 }
 
 interface PublicDemoAccount {
@@ -291,7 +292,14 @@ export function LoginPage() {
           {backendOffline && (
             <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-900">
               <strong className="block font-semibold">Backend server not connected</strong>
-              This URL is only serving the frontend screens. To sign in and sync data across devices, deploy the backend server (for example on Render, Railway, or Cloud Run) and connect <span className="font-mono">/api/v1</span>.
+              This URL is only serving the frontend screens. Redeploy with the latest GitHub commit so Vercel runs the built-in <span className="font-mono">/api</span> server.
+            </div>
+          )}
+
+          {!backendOffline && founderStatus?.storageMode === 'ephemeral-tmp' && (
+            <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-900">
+              <strong className="block font-semibold">Temporary storage active</strong>
+              Connect a PostgreSQL database (Vercel Storage → Neon Postgres) to keep accounts, passwords, and hospital data permanently synced across all devices.
             </div>
           )}
 

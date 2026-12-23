@@ -41,9 +41,9 @@ async function parseApiJson<T>(res: Response): Promise<{ isJson: boolean; data: 
 
 function backendMissingMessage(status: number): string {
   if (status === 404 || status === 405 || status === 200) {
-    return 'Backend server is not running on this URL. Static hosts like Vercel only serve the frontend — deploy the full backend server (e.g. Render, Railway, Cloud Run, or connect /api/v1) to enable sign-in and cross-device sync.';
+    return 'Backend API is not responding on this URL. Push the latest changes to GitHub and redeploy on Vercel so the built-in /api server is active.';
   }
-  return `Backend server unavailable (HTTP ${status}). Please check your server deployment and try again.`;
+  return `Backend server unavailable (HTTP ${status}). Please check your deployment logs and try again.`;
 }
 
 export const useAuthStore = create<AuthState>((set, get) => ({

@@ -1,0 +1,135 @@
+import { Pool } from 'pg';
+
+export interface PgStateBundle {
+  db: unknown;
+  creds: Record<string, unknown>;
+  meta: Record<string, unknown>;
+}
+
+const connectionString = (
+  process.env.DATABASE_URL ||
+  process.env.POSTGRES_URL ||
+  process.env.POSTGRES_PRISMA_URL ||
+  ''
+).trim();
+
+let pool: Pool | null = null;
+let schemaReady = false;
+
+export function isPgEnabled(): boolean {
+  return Boolean(connectionString);
+}
+
+function getPool(): Pool {
+  if (!pool) {
+    const isLocal =
+      connectionString.includes('localhost') || connectionString.includes('127.0.0.1');
+    pool = new Pool({
+      connectionString,
+      max: 3,
+      idleTimeoutMillis: 10_000,
+      connectionTimeoutMillis: 10_000,
+      ssl: isLocal ? false : { rejectUnauthorized: false },
+    });
+  }
+  return pool;
+}
+
+async function ensureSchema(): Promise<void> {
+  if (schemaReady) return;
+  const p = getPool();
+  await p.query(`
+    CREATE TABLE IF NOT EXISTS taqvion_hms_kv (
+      key TEXT PRIMARY KEY,
+      value JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  schemaReady = true;
+}
+
+export async function getPgMetaRevision(): Promise<{ revision: number; credsUpdatedAt: string | null } | null> {
+  if (!isPgEnabled()) return null;
+  await ensureSchema();
+  const res = await getPool().query<{ key: string; revision: number | null; updated_at: string }>(
+    `SELECT key, (value->>'revision')::int AS revision, updated_at::text AS updated_at
+     FROM taqvion_hms_kv
+     WHERE key IN ('meta', 'creds')`
+  );
+  if (res.rows.length === 0) return null;
+  let revision = 0;
+  let credsUpdatedAt: string | null = null;
+  for (const row of res.rows) {
+    if (row.key === 'meta' && typeof row.revision === 'number') {
+      revision = row.revision;
+    }
+    if (row.key === 'creds') {
+      credsUpdatedAt = row.updated_at;
+    }
+  }
+  return { revision, credsUpdatedAt };
+}
+
+export async function loadPgBundle(): Promise<PgStateBundle | null> {
+  if (!isPgEnabled()) return null;
+  await ensureSchema();
+  const res = await getPool().query<{ key: string; value: unknown }>(
+    `SELECT key, value FROM taqvion_hms_kv WHERE key IN ('db', 'creds', 'meta')`
+  );
+  if (res.rows.length === 0) return null;
+  let db: unknown = null;
+  let creds: Record<string, unknown> = {};
+  let meta: Record<string, unknown> = {};
+  for (const row of res.rows) {
+    if (row.key === 'db') db = row.value;
+    if (row.key === 'creds' && row.value && typeof row.value === 'object') {
+      creds = row.value as Record<string, unknown>;
+    }
+    if (row.key === 'meta' && row.value && typeof row.value === 'object') {
+      meta = row.value as Record<string, unknown>;
+    }
+  }
+  if (!db) return null;
+  return { db, creds, meta };
+}
+
+export async function loadOrCreatePgSecret(key: string, generatedValue: string): Promise<string> {
+  if (!isPgEnabled()) return generatedValue;
+  await ensureSchema();
+  const p = getPool();
+  await p.query(
+    `INSERT INTO taqvion_hms_kv (key, value, updated_at)
+     VALUES ($1, $2::jsonb, NOW())
+     ON CONFLICT (key) DO NOTHING`,
+    [key, JSON.stringify({ secret: generatedValue })]
+  );
+  const res = await p.query<{ value: { secret?: string } }>(
+    `SELECT value FROM taqvion_hms_kv WHERE key = $1`,
+    [key]
+  );
+  return res.rows[0]?.value?.secret || generatedValue;
+}
+
+export async function savePgEntries(entries: { key: 'db' | 'creds' | 'meta'; value: unknown }[]): Promise<void> {
+  if (!isPgEnabled() || entries.length === 0) return;
+  await ensureSchema();
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    for (const entry of entries) {
+      await client.query(
+        `INSERT INTO taqvion_hms_kv (key, value, updated_at)
+         VALUES ($1, $2::jsonb, NOW())
+         ON CONFLICT (key)
+         DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+        [entry.key, JSON.stringify(entry.value)]
+      );
+    }
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
