@@ -310,7 +310,7 @@ export function LoginPage() {
                 <span>{backendDiagnostic}</span>
               ) : (
                 <span>
-                  This URL is only serving the frontend screens ({backendDiagnostic || 'no API response'}). Confirm <span className="font-mono">api/index.js</span> is in your GitHub repo and redeploy on Vercel.
+                  This URL is only serving the frontend screens ({backendDiagnostic || 'no API response'}). Confirm <span className="font-mono">api/index.ts</span> is in your GitHub repo and redeploy on Vercel.
                 </span>
               )}
             </div>

@@ -41,7 +41,7 @@ async function parseApiJson<T>(res: Response): Promise<{ isJson: boolean; data: 
 
 function backendMissingMessage(status: number): string {
   if (status === 404 || status === 405 || status === 200) {
-    return `Backend API not found (HTTP ${status}). Confirm api/index.js is pushed to GitHub and redeploy on Vercel.`;
+    return `Backend API not found (HTTP ${status}). Confirm api/index.ts is pushed to GitHub and redeploy on Vercel.`;
   }
   return `Backend server error (HTTP ${status}). Open /api/v1/health on your Vercel URL or check Vercel → Logs for details.`;
 }

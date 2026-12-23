@@ -3,9 +3,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Request, type Response } from 'express';
-import { getPgMetaRevision, isPgEnabled, loadOrCreatePgSecret, loadPgBundle, savePgEntries } from './server/pgStore.ts';
-import { buildSeedDatabase } from './src/api/seed.ts';
-import type { HmsDatabase } from './src/api/store.ts';
+import { getPgMetaRevision, isPgEnabled, loadOrCreatePgSecret, loadPgBundle, savePgEntries } from './server/pgStore';
+import { buildSeedDatabase } from './src/api/seed';
+import type { HmsDatabase } from './src/api/store';
 
 const DJANGO_BACKEND_URL = (process.env.DJANGO_BACKEND_URL || '').trim().replace(/\/+$/, '');
 const IS_VERCEL = Boolean(process.env.VERCEL);

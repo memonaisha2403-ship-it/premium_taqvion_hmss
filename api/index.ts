@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { createApiApp } from '../server-api.ts';
+import { createApiApp } from '../server-api';
 
 let appPromise: ReturnType<typeof createApiApp> | null = null;
 
@@ -36,7 +36,6 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     }
     app = await appPromise;
   } catch (err) {
-    // Reset cached promise so the next request retries cleanly instead of staying stuck at 500
     appPromise = null;
     const msg = err instanceof Error ? err.message : 'Server initialization failed.';
     console.error('[taqvion] vercel init error:', err);
