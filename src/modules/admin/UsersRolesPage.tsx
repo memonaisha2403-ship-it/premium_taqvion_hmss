@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { KeyRound, Link2, Plus, Settings2, Shield } from 'lucide-react';
 import { api, PERMISSION_ACTIONS, PERMISSION_RESOURCES } from '../../api';
-import { flushSyncNow, syncLocalChangesToServerNow } from '../../api/cloudSync';
+import { flushSyncNow, pullServerSnapshot, syncLocalChangesToServerNow } from '../../api/cloudSync';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import { ApiError } from '../../types/common';
@@ -108,9 +108,18 @@ export function UsersRolesPage() {
     }
   };
 
-  const handleCreateUser = () => {
+  const handleCreateUser = async () => {
     try {
-      api.admin.createUser(session, {
+      const cleanPassword = initialPassword.trim();
+      if (!cleanPassword || cleanPassword.length < 8) {
+        pushToast({
+          variant: 'error',
+          title: 'Initial password required',
+          message: 'Enter a temporary password of at least 8 characters.',
+        });
+        return;
+      }
+      const created = api.admin.createUser(session, {
         fullName,
         email,
         mobile,
@@ -120,19 +129,39 @@ export function UsersRolesPage() {
         branchId: activeBranchId,
         allowedBranchIds: branches.length > 0 ? branches.map((b) => b.id) : [activeBranchId],
         roleIds: selectedRoleIds,
-        initialPassword: initialPassword.trim() || undefined,
+        initialPassword: cleanPassword,
       });
+      const flushed = await flushSyncNow();
+      if (!flushed) {
+        await syncLocalChangesToServerNow();
+      }
+      if (session.sessionToken && navigator.onLine) {
+        const res = await fetch('/api/v1/auth/admin-reset-password', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${session.sessionToken}`,
+          },
+          body: JSON.stringify({
+            userId: created.id,
+            email: created.email.trim().toLowerCase(),
+            newPassword: cleanPassword,
+            requireChangeOnNextLogin: true,
+          }),
+        });
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { message?: string };
+          throw new Error(errBody.message || 'Account created locally, but saving password on server failed.');
+        }
+        await pullServerSnapshot(false);
+      }
       setUserModal(false);
       resetAddModal();
       setTick((x) => x + 1);
-      void flushSyncNow().then((ok) => {
-        if (!ok) void syncLocalChangesToServerNow();
-      });
       pushToast({
         variant: 'success',
-        title: initialPassword.trim()
-          ? 'Staff account created with custom initial password'
-          : 'Staff account created (demo password: demo123)',
+        title: 'Staff account created & synced to server',
+        message: 'Staff member will be prompted to set a permanent password on first login.',
       });
     } catch (err) {
       if (err instanceof ApiError && err.code === 'USER_EXISTS_OTHER_HOSPITAL') {
@@ -217,15 +246,40 @@ export function UsersRolesPage() {
     }
   };
 
-  const handleResetPassword = () => {
+  const handleResetPassword = async () => {
     if (!managedRow) return;
+    if (resetPasswordValue.length < 8) {
+      pushToast({
+        variant: 'error',
+        title: 'Password too short',
+        message: 'New password must be at least 8 characters.',
+      });
+      return;
+    }
     try {
-      api.admin.resetUserPassword(session, managedRow.user.id, resetPasswordValue, requireResetChange);
+      if (session.sessionToken && navigator.onLine) {
+        const res = await fetch('/api/v1/auth/admin-reset-password', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${session.sessionToken}`,
+          },
+          body: JSON.stringify({
+            userId: managedRow.user.id,
+            newPassword: resetPasswordValue,
+            requireChangeOnNextLogin: requireResetChange,
+          }),
+        });
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { message?: string };
+          throw new Error(errBody.message || 'Server password reset failed.');
+        }
+        await pullServerSnapshot(false);
+      } else {
+        api.admin.resetUserPassword(session, managedRow.user.id, resetPasswordValue, requireResetChange);
+      }
       setResetPasswordValue('');
       setTick((x) => x + 1);
-      void flushSyncNow().then((ok) => {
-        if (!ok) void syncLocalChangesToServerNow();
-      });
       pushToast({ variant: 'success', title: `Password reset for ${managedRow.user.fullName}` });
     } catch (err) {
       pushToast({ variant: 'error', title: 'Password reset failed', message: err instanceof Error ? err.message : '' });
@@ -586,11 +640,13 @@ export function UsersRolesPage() {
               <Input label="10-Digit Mobile" required value={mobile} onChange={(e) => setMobile(e.target.value)} placeholder="9825012345" />
               <Input label="Designation" required value={designation} onChange={(e) => setDesignation(e.target.value)} placeholder="Consultant Physician" />
               <Input
-                label="Initial Password (optional, default demo123)"
+                label="Initial Password (min 8 characters)"
                 type="password"
+                autoComplete="new-password"
+                required
                 value={initialPassword}
                 onChange={(e) => setInitialPassword(e.target.value)}
-                placeholder="Min 6 characters"
+                placeholder="Set temporary password (min 8 chars)"
               />
             </>
           )}

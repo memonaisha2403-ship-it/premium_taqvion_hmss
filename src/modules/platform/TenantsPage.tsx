@@ -7,6 +7,7 @@ import { useToastStore } from '../../store/useToastStore';
 import type { HmsModuleKey, SubscriptionStatus, Tenant } from '../../types/tenant';
 import { SUBSCRIPTION_TRANSITIONS } from '../../utils/stateMachine';
 import { formatISTDate } from '../../utils/format';
+import { CloudMigrationCard } from '../../components/admin/CloudMigrationCard';
 import {
   Button,
   DataTable,
@@ -212,6 +213,8 @@ export function TenantsPage() {
         exportFilename="taqvion-tenants.csv"
         onExportLogged={(count) => api.audit.recordExport(session, 'platform_tenants', count)}
       />
+
+      <CloudMigrationCard />
 
       {/* Module Toggles Drawer */}
       <Drawer

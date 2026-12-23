@@ -14,7 +14,10 @@ import { ForbiddenError, StateTransitionError, TenantIsolationError, ValidationE
 function setupFreshDb() {
   setStorageAdapter(createMemoryStorageAdapter());
   clearDbCache();
-  return resetDbToSeed();
+  const db = resetDbToSeed();
+  const founder = db.users.find((u) => u.id === 'usr-founder-super');
+  if (founder) founder.passwordDemo = 'TestFounder#2026!';
+  return db;
 }
 
 function nextWeekdayDate(targetDayNum: number): string {
@@ -333,7 +336,7 @@ test('Step 9B.5: New Doctor -> Add Teleconsult Schedule -> Reception book -> Con
   setupFreshDb();
   const admin = api.auth.login('admin@arogyacare.in', 'demo123');
   const rec = api.auth.login('reception@arogyacare.in', 'demo123');
-  const superAdmin = api.auth.login('superadmin@taqvion.ai', 'demo123');
+  const superAdmin = api.auth.login('taqvion91@gmail.com', 'TestFounder#2026!');
   const suryaOwner = api.auth.login('owner@suryahealth.in', 'demo123');
   const portalSession = loginPortalPatient('9825099001');
 

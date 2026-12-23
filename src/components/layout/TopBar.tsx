@@ -9,6 +9,7 @@ import {
   Cloud,
   CloudOff,
   Globe,
+  KeyRound,
   LogOut,
   Menu,
   RefreshCw,
@@ -27,6 +28,7 @@ import { LANGUAGE_LABELS, t } from '../../i18n/translations';
 import type { LanguageCode } from '../../types/auth';
 import { GlobalPatientSearch } from './GlobalPatientSearch';
 import { PWAInstallButton } from './PWAInstallButton';
+import { Button, Input, Modal } from '../ui';
 
 interface TopBarProps {
   onOpenMobileMenu: () => void;
@@ -36,10 +38,16 @@ interface TopBarProps {
 
 export function TopBar({ onOpenMobileMenu, idleFormatted, idleWarning }: TopBarProps) {
   const navigate = useNavigate();
-  const { session, language, setLanguage, switchBranch, switchHospital, switchRole, logout, can } = useAuthStore();
+  const { session, language, setLanguage, switchBranch, switchHospital, switchRole, logout, changePasswordAsync, can } = useAuthStore();
   const pushToast = useToastStore((s) => s.push);
   const [notifOpen, setNotifOpen] = useState(false);
   const [userOpen, setUserOpen] = useState(false);
+  const [pwModalOpen, setPwModalOpen] = useState(false);
+  const [curPw, setCurPw] = useState('');
+  const [newPw, setNewPw] = useState('');
+  const [confirmPw, setConfirmPw] = useState('');
+  const [pwError, setPwError] = useState('');
+  const [pwSaving, setPwSaving] = useState(false);
   const [syncStatus, setSyncStatus] = useState<CloudSyncStatus>(() => getCloudSyncStatus());
 
   useEffect(() => subscribeCloudSync(setSyncStatus), []);
@@ -504,6 +512,22 @@ export function TopBar({ onOpenMobileMenu, idleFormatted, idleWarning }: TopBarP
                 type="button"
                 onClick={() => {
                   setUserOpen(false);
+                  setCurPw('');
+                  setNewPw('');
+                  setConfirmPw('');
+                  setPwError('');
+                  setPwModalOpen(true);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold text-[#020B2D] hover:bg-slate-100 cursor-pointer"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                <span>Change Password</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setUserOpen(false);
                   logout('Manual sign out');
                 }}
                 className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-50 cursor-pointer"
@@ -515,6 +539,76 @@ export function TopBar({ onOpenMobileMenu, idleFormatted, idleWarning }: TopBarP
           )}
         </div>
       </div>
+
+      <Modal
+        open={pwModalOpen}
+        onClose={() => setPwModalOpen(false)}
+        title="Change Account Password"
+        subtitle={session.userEmail}
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setPwModalOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              isLoading={pwSaving}
+              onClick={async () => {
+                setPwError('');
+                if (newPw.length < 8) {
+                  setPwError('New password must be at least 8 characters.');
+                  return;
+                }
+                if (newPw !== confirmPw) {
+                  setPwError('Passwords do not match.');
+                  return;
+                }
+                setPwSaving(true);
+                try {
+                  await changePasswordAsync(curPw, newPw);
+                  setPwModalOpen(false);
+                  pushToast({ variant: 'success', title: 'Password updated successfully' });
+                } catch (err) {
+                  setPwError(err instanceof Error ? err.message : 'Unable to update password.');
+                } finally {
+                  setPwSaving(false);
+                }
+              }}
+            >
+              Update Password
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          {pwError && (
+            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-800">
+              {pwError}
+            </div>
+          )}
+          <Input
+            label="Current Password"
+            type="password"
+            autoComplete="current-password"
+            value={curPw}
+            onChange={(e) => setCurPw(e.target.value)}
+          />
+          <Input
+            label="New Password (min 8 chars)"
+            type="password"
+            autoComplete="new-password"
+            value={newPw}
+            onChange={(e) => setNewPw(e.target.value)}
+          />
+          <Input
+            label="Confirm New Password"
+            type="password"
+            autoComplete="new-password"
+            value={confirmPw}
+            onChange={(e) => setConfirmPw(e.target.value)}
+          />
+        </div>
+      </Modal>
     </header>
   );
 }

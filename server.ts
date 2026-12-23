@@ -17,11 +17,17 @@ const DB_FILE = path.resolve(DATA_DIR, 'taqvion_server_db.json');
 const CREDS_FILE = path.resolve(DATA_DIR, 'taqvion_server_creds.json');
 const META_FILE = path.resolve(DATA_DIR, 'taqvion_server_meta.json');
 
+const FOUNDER_EMAIL = (process.env.FOUNDER_EMAIL || 'taqvion91@gmail.com').trim().toLowerCase();
+const FOUNDER_USER_ID = 'usr-founder-super';
+const FOUNDER_MEMBERSHIP_ID = 'mem-founder-super';
+
 interface ServerCredEntry {
   userId: string;
   email: string;
   salt: string;
   hash: string;
+  source?: 'env' | 'setup' | 'changed' | 'sync';
+  updatedAt?: string;
 }
 
 interface ServerMeta {
@@ -118,26 +124,48 @@ let serverDb: HmsDatabase;
 let serverCreds: Record<string, ServerCredEntry> = {};
 let serverMeta: ServerMeta = { revision: 1, updatedAt: new Date().toISOString(), processedMutations: [] };
 
+function isFounderAccount(u: { id?: string; email?: string; isSuperAdmin?: boolean } | undefined): boolean {
+  if (!u) return false;
+  return (
+    u.id === FOUNDER_USER_ID &&
+    typeof u.email === 'string' &&
+    u.email.trim().toLowerCase() === FOUNDER_EMAIL &&
+    Boolean(u.isSuperAdmin)
+  );
+}
+
 function syncCredsFromUsers(users: HmsDatabase['users']): void {
   let changed = false;
   for (const u of users) {
     const normEmail = u.email.trim().toLowerCase();
+    // Never auto-provision or overwrite the private founder account from client sync payloads
+    if (u.id === FOUNDER_USER_ID || normEmail === FOUNDER_EMAIL || u.isSuperAdmin) {
+      continue;
+    }
+    // Never keep active credentials for legacy demo super admin
+    if (u.id === 'usr-super' || normEmail === 'superadmin@taqvion.ai') {
+      if (serverCreds[u.id]) {
+        delete serverCreds[u.id];
+        changed = true;
+      }
+      continue;
+    }
     const rawPw = typeof u.passwordDemo === 'string' ? u.passwordDemo : '';
     const hasRealIncomingPw = rawPw.length > 0 && rawPw !== '__SERVER_MANAGED__';
     if (!serverCreds[u.id] && hasRealIncomingPw) {
       const { salt, hash } = hashPasswordScrypt(rawPw);
-      serverCreds[u.id] = { userId: u.id, email: normEmail, salt, hash };
+      serverCreds[u.id] = { userId: u.id, email: normEmail, salt, hash, source: 'sync', updatedAt: new Date().toISOString() };
       changed = true;
-    } else if (!serverCreds[u.id] && !hasRealIncomingPw) {
-      // Fallback only for legacy records that never supplied a password
+    } else if (!serverCreds[u.id] && !hasRealIncomingPw && u.isActive && u.isDemoAccount && !u.isSuperAdmin) {
+      // Only legacy hospital demo accounts fall back to default demo credentials
       const { salt, hash } = hashPasswordScrypt('demo123');
-      serverCreds[u.id] = { userId: u.id, email: normEmail, salt, hash };
+      serverCreds[u.id] = { userId: u.id, email: normEmail, salt, hash, source: 'sync', updatedAt: new Date().toISOString() };
       changed = true;
-    } else if (serverCreds[u.id] && hasRealIncomingPw) {
-      // Update server-side scrypt hash when a real password is created or reset
+    } else if (serverCreds[u.id] && hasRealIncomingPw && serverCreds[u.id].source !== 'changed') {
+      // Never overwrite an authoritative password set via change-password or admin-reset-password
       if (!verifyPasswordScrypt(rawPw, serverCreds[u.id].salt, serverCreds[u.id].hash)) {
         const { salt, hash } = hashPasswordScrypt(rawPw);
-        serverCreds[u.id] = { userId: u.id, email: normEmail, salt, hash };
+        serverCreds[u.id] = { userId: u.id, email: normEmail, salt, hash, source: 'sync', updatedAt: new Date().toISOString() };
         changed = true;
       } else if (serverCreds[u.id].email !== normEmail) {
         serverCreds[u.id].email = normEmail;
@@ -153,13 +181,182 @@ function syncCredsFromUsers(users: HmsDatabase['users']): void {
   }
 }
 
+function reconcileFounderAccount(): boolean {
+  const ts = new Date().toISOString();
+  let dbChanged = false;
+  let credsChanged = false;
+
+  // Ensure platform super_admin role exists
+  if (!serverDb.roles.some((r) => r.id === 'role-platform-super' && r.deletedAt === null)) {
+    const template = buildSeedDatabase().roles.find((r) => r.id === 'role-platform-super');
+    if (template) {
+      serverDb.roles.push(template);
+      dbChanged = true;
+    }
+  }
+
+  // Demote and deactivate legacy demo super admin and any unauthorized super_admin accounts
+  for (const u of serverDb.users) {
+    const normEmail = u.email.trim().toLowerCase();
+    const isLegacyDemoSuper = u.id === 'usr-super' || normEmail === 'superadmin@taqvion.ai';
+    const isUnauthorizedSuper = u.isSuperAdmin && !(u.id === FOUNDER_USER_ID && normEmail === FOUNDER_EMAIL);
+    if (isLegacyDemoSuper || isUnauthorizedSuper) {
+      if (u.isSuperAdmin || u.isActive || u.isDemoAccount || u.passwordDemo !== '__SERVER_MANAGED__') {
+        u.isSuperAdmin = false;
+        u.isActive = false;
+        u.isDemoAccount = false;
+        u.passwordDemo = '__SERVER_MANAGED__';
+        u.version = (u.version || 1) + 1;
+        u.updatedAt = ts;
+        dbChanged = true;
+      }
+      if (serverCreds[u.id]) {
+        delete serverCreds[u.id];
+        credsChanged = true;
+      }
+      for (const m of serverDb.memberships) {
+        if (m.userId === u.id && (m.isActive || m.status !== 'revoked')) {
+          m.isActive = false;
+          m.status = 'revoked';
+          m.revokedAt = ts;
+          m.revokedReason = 'Legacy demo super admin access revoked';
+          m.version = (m.version || 1) + 1;
+          m.updatedAt = ts;
+          dbChanged = true;
+        }
+      }
+    }
+  }
+
+  // Ensure the single permanent founder account exists
+  let founder = serverDb.users.find((u) => u.id === FOUNDER_USER_ID);
+  if (!founder) {
+    // Also check if an existing record already uses FOUNDER_EMAIL
+    const byEmail = serverDb.users.find((u) => u.email.trim().toLowerCase() === FOUNDER_EMAIL && u.deletedAt === null);
+    if (byEmail) {
+      founder = byEmail;
+      founder.id = FOUNDER_USER_ID;
+      founder.tenantId = 'platform';
+      founder.isSuperAdmin = true;
+      founder.isActive = true;
+      founder.isDemoAccount = false;
+      founder.passwordDemo = '__SERVER_MANAGED__';
+      founder.version = (founder.version || 1) + 1;
+      founder.updatedAt = ts;
+      dbChanged = true;
+    } else {
+      founder = {
+        id: FOUNDER_USER_ID,
+        tenantId: 'platform',
+        fullName: 'TAQVION Founder',
+        email: FOUNDER_EMAIL,
+        username: 'taqvion.founder',
+        mobile: '9900000000',
+        passwordDemo: '__SERVER_MANAGED__',
+        designation: 'Founder & Platform Super Admin',
+        isSuperAdmin: true,
+        isActive: true,
+        isDemoAccount: false,
+        passwordResetRequired: false,
+        createdAt: ts,
+        createdBy: 'system',
+        updatedAt: ts,
+        updatedBy: 'system',
+        version: 1,
+        deletedAt: null,
+      };
+      serverDb.users.unshift(founder);
+      dbChanged = true;
+    }
+  } else {
+    if (
+      founder.email.trim().toLowerCase() !== FOUNDER_EMAIL ||
+      !founder.isSuperAdmin ||
+      !founder.isActive ||
+      founder.isDemoAccount ||
+      founder.passwordDemo !== '__SERVER_MANAGED__'
+    ) {
+      founder.email = FOUNDER_EMAIL;
+      founder.tenantId = 'platform';
+      founder.isSuperAdmin = true;
+      founder.isActive = true;
+      founder.isDemoAccount = false;
+      founder.passwordDemo = '__SERVER_MANAGED__';
+      founder.version = (founder.version || 1) + 1;
+      founder.updatedAt = ts;
+      dbChanged = true;
+    }
+  }
+
+  // Ensure founder active platform membership exists
+  let founderMem = serverDb.memberships.find((m) => m.id === FOUNDER_MEMBERSHIP_ID);
+  if (!founderMem) {
+    founderMem = {
+      id: FOUNDER_MEMBERSHIP_ID,
+      tenantId: 'platform',
+      userId: FOUNDER_USER_ID,
+      hospitalId: 'platform',
+      branchId: 'platform',
+      allowedBranchIds: ['platform'],
+      roleIds: ['role-platform-super'],
+      isActive: true,
+      status: 'active',
+      createdAt: ts,
+      createdBy: 'system',
+      updatedAt: ts,
+      updatedBy: 'system',
+      version: 1,
+      deletedAt: null,
+    };
+    serverDb.memberships.unshift(founderMem);
+    dbChanged = true;
+  } else if (!founderMem.isActive || founderMem.status === 'revoked' || founderMem.userId !== FOUNDER_USER_ID || !founderMem.roleIds.includes('role-platform-super')) {
+    founderMem.userId = FOUNDER_USER_ID;
+    founderMem.isActive = true;
+    founderMem.status = 'active';
+    founderMem.roleIds = ['role-platform-super'];
+    founderMem.version = (founderMem.version || 1) + 1;
+    founderMem.updatedAt = ts;
+    dbChanged = true;
+  }
+
+  // Hash FOUNDER_INITIAL_PASSWORD from server-only env secret if provided and not yet overridden by a manual password change
+  const envFounderPassword = process.env.FOUNDER_INITIAL_PASSWORD || '';
+  if (envFounderPassword.length >= 8) {
+    const existingCred = serverCreds[FOUNDER_USER_ID];
+    if (!existingCred || (existingCred.source === 'env' && !verifyPasswordScrypt(envFounderPassword, existingCred.salt, existingCred.hash))) {
+      const { salt, hash } = hashPasswordScrypt(envFounderPassword);
+      serverCreds[FOUNDER_USER_ID] = {
+        userId: FOUNDER_USER_ID,
+        email: FOUNDER_EMAIL,
+        salt,
+        hash,
+        source: 'env',
+        updatedAt: ts,
+      };
+      credsChanged = true;
+      founder.passwordResetRequired = true;
+      founder.updatedAt = ts;
+      dbChanged = true;
+    }
+  }
+
+  if (credsChanged) {
+    writeFileAtomic(CREDS_FILE, JSON.stringify(serverCreds, null, 2));
+  }
+  if (dbChanged) {
+    writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
+  }
+  return dbChanged || credsChanged;
+}
+
 function sanitizeDbForClient(db: HmsDatabase): HmsDatabase {
-  // Never leak raw passwords outside the server boundary
+  // Never leak any password or secret outside the server boundary
   return {
     ...db,
     users: (db.users || []).map((u) => ({
       ...u,
-      passwordDemo: u.isDemoAccount ? u.passwordDemo : '__SERVER_MANAGED__',
+      passwordDemo: '__SERVER_MANAGED__',
     })),
   };
 }
@@ -279,6 +476,7 @@ function loadServerState(): void {
       if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
         serverDb = parsed;
         syncCredsFromUsers(serverDb.users);
+        reconcileFounderAccount();
         if (listBackupFiles().length === 0) {
           createBackupSnapshot('auto', true);
         }
@@ -290,6 +488,7 @@ function loadServerState(): void {
   }
   serverDb = buildSeedDatabase();
   syncCredsFromUsers(serverDb.users);
+  reconcileFounderAccount();
   writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
   writeFileAtomic(META_FILE, JSON.stringify(serverMeta, null, 2));
   createBackupSnapshot('auto', true);
@@ -393,12 +592,15 @@ function extractAuthClaims(req: Request, allowQueryToken = false): AuthClaims | 
   if (!token) return null;
   const parsed = verifyToken(token);
   if (!parsed || typeof parsed.sub !== 'string') return null;
+  // Always re-verify active user and genuine founder super_admin status against server DB
+  const liveUser = (serverDb.users || []).find((u) => u.id === parsed.sub && u.deletedAt === null);
+  if (!liveUser || !liveUser.isActive) return null;
   return {
-    sub: parsed.sub,
-    email: String(parsed.email || ''),
+    sub: liveUser.id,
+    email: liveUser.email,
     tenantId: String(parsed.tenantId || ''),
     hospitalId: String(parsed.hospitalId || ''),
-    isSuperAdmin: Boolean(parsed.isSuperAdmin),
+    isSuperAdmin: isFounderAccount(liveUser),
     jti: typeof parsed.jti === 'string' ? parsed.jti : undefined,
     exp: typeof parsed.exp === 'number' ? parsed.exp : undefined,
   };
@@ -411,6 +613,39 @@ function requireAuth(req: Request, res: Response, allowQueryToken = false): Auth
     return null;
   }
   return claims;
+}
+
+function appendServerAudit(
+  actor: { userId: string; userName: string; actorRole: string; tenantId: string; hospitalId?: string; branchId?: string },
+  action: 'create' | 'update' | 'login' | 'logout' | 'access_denied',
+  resource: string,
+  recordId: string,
+  summary: string
+): void {
+  const ts = new Date().toISOString();
+  serverDb.auditSequence = (serverDb.auditSequence || 0) + 1;
+  serverDb.auditEvents = serverDb.auditEvents || [];
+  serverDb.auditEvents.unshift({
+    id: `aud-${crypto.randomBytes(6).toString('hex')}`,
+    tenantId: actor.tenantId,
+    hospitalId: actor.hospitalId,
+    branchId: actor.branchId,
+    actorId: actor.userId,
+    actorName: actor.userName,
+    actorRole: actor.actorRole,
+    action,
+    resource,
+    recordId,
+    summary,
+    timestamp: ts,
+    sequence: serverDb.auditSequence,
+    createdAt: ts,
+    createdBy: actor.userId,
+    updatedAt: ts,
+    updatedBy: actor.userId,
+    version: 1,
+    deletedAt: null,
+  });
 }
 
 function filterDbForAllowedTenants(db: HmsDatabase, allowedTenantIds: Set<string> | null): HmsDatabase {
@@ -477,7 +712,21 @@ function recordBelongsToAllowedTenants(
     return typeof row.id === 'string' && allowedTenantIds.has(row.id);
   }
   if (collection === 'users') {
-    // Allow updating/creating users scoped to caller's allowed tenant(s)
+    // Non-super-admins can only modify users inside their allowed tenant(s), never founder/super admins
+    const tidOk = typeof row.tenantId === 'string' && allowedTenantIds.has(row.tenantId);
+    const notFounder =
+      row.id !== FOUNDER_USER_ID &&
+      row.id !== 'usr-super' &&
+      !row.isSuperAdmin &&
+      (typeof row.email !== 'string' || row.email.trim().toLowerCase() !== FOUNDER_EMAIL);
+    return tidOk && notFounder;
+  }
+  if (collection === 'memberships') {
+    if (row.tenantId === 'platform' || row.id === FOUNDER_MEMBERSHIP_ID) return false;
+    return typeof row.tenantId === 'string' && allowedTenantIds.has(row.tenantId);
+  }
+  if (collection === 'roles') {
+    if (row.tenantId === 'platform' || row.code === 'super_admin') return false;
     return typeof row.tenantId === 'string' && allowedTenantIds.has(row.tenantId);
   }
   if (typeof row.tenantId === 'string') {
@@ -701,27 +950,172 @@ async function startServer(): Promise<void> {
       });
     });
 
-    app.post('/api/v1/auth/login', (req, res) => {
+    app.get('/api/v1/auth/founder-status', (_req, res) => {
+      const envSet = Boolean((process.env.FOUNDER_INITIAL_PASSWORD || '').length >= 8);
+      const hasCred = Boolean(serverCreds[FOUNDER_USER_ID]);
+      res.json({
+        needsSetup: !envSet && !hasCred,
+        founderEmail: FOUNDER_EMAIL,
+      });
+    });
+
+    app.post('/api/v1/auth/founder-setup', (req, res) => {
+      const envSet = Boolean((process.env.FOUNDER_INITIAL_PASSWORD || '').length >= 8);
+      if (envSet || serverCreds[FOUNDER_USER_ID]) {
+        res.status(409).json({
+          code: 'ALREADY_CONFIGURED',
+          message: 'Founder account is already configured. Please sign in normally.',
+        });
+        return;
+      }
       const email = String(req.body?.email || '').trim().toLowerCase();
+      const password = String(req.body?.password || '');
+      if (email !== FOUNDER_EMAIL) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Only the authorized TAQVION founder email can complete initial setup.',
+        });
+        return;
+      }
+      if (password.length < 10) {
+        res.status(400).json({
+          code: 'WEAK_PASSWORD',
+          message: 'Founder password must be at least 10 characters.',
+        });
+        return;
+      }
+
+      reconcileFounderAccount();
+      const founder = serverDb.users.find((u) => u.id === FOUNDER_USER_ID);
+      const mem = serverDb.memberships.find((m) => m.id === FOUNDER_MEMBERSHIP_ID && m.deletedAt === null);
+      const role = serverDb.roles.find((r) => r.id === 'role-platform-super' && r.deletedAt === null);
+      if (!founder || !mem || !role) {
+        res.status(500).json({ code: 'FOUNDER_MISSING', message: 'Founder account initialization failed.' });
+        return;
+      }
+
+      const ts = new Date().toISOString();
+      const { salt, hash } = hashPasswordScrypt(password);
+      serverCreds[FOUNDER_USER_ID] = {
+        userId: FOUNDER_USER_ID,
+        email: FOUNDER_EMAIL,
+        salt,
+        hash,
+        source: 'setup',
+        updatedAt: ts,
+      };
+      writeFileAtomic(CREDS_FILE, JSON.stringify(serverCreds, null, 2));
+
+      founder.passwordResetRequired = false;
+      founder.lastPasswordResetAt = ts;
+      founder.updatedAt = ts;
+      founder.version = (founder.version || 1) + 1;
+      appendServerAudit(
+        { userId: founder.id, userName: founder.fullName, actorRole: role.name, tenantId: 'platform', hospitalId: 'platform', branchId: 'platform' },
+        'update',
+        'auth',
+        founder.id,
+        'Completed one-time private founder password setup'
+      );
+      persistServerState(undefined, null, true);
+
+      const { token, exp } = signToken({
+        sub: founder.id,
+        email: founder.email,
+        tenantId: mem.tenantId,
+        hospitalId: mem.hospitalId,
+        isSuperAdmin: true,
+      });
+
+      res.status(201).json({
+        accessToken: token,
+        expiresAt: new Date(exp * 1000).toISOString(),
+        session: {
+          userId: founder.id,
+          userName: founder.fullName,
+          userEmail: founder.email,
+          tenantId: mem.tenantId,
+          hospitalId: mem.hospitalId,
+          branchId: mem.branchId,
+          allowedBranchIds: [...mem.allowedBranchIds],
+          activeRoleId: role.id,
+          activeRoleCode: role.code,
+          activeRoleName: role.name,
+          availableRoleIds: [...mem.roleIds],
+          permissions: [...role.permissions],
+          isSuperAdmin: true,
+          loginAt: ts,
+          sessionToken: token,
+          availableHospitals: [
+            {
+              membershipId: mem.id,
+              tenantId: mem.tenantId,
+              tenantName: 'TAQVION Platform',
+              hospitalId: mem.hospitalId,
+              hospitalName: 'Platform Console',
+              branchId: mem.branchId,
+              roleIds: [...mem.roleIds],
+            },
+          ],
+          passwordResetRequired: false,
+        },
+      });
+    });
+
+    app.post('/api/v1/auth/login', (req, res) => {
+      const identifier = String(req.body?.email || req.body?.identifier || req.body?.username || '').trim().toLowerCase();
       const password = String(req.body?.password || '');
       const preferredTenantId = String(req.body?.tenantId || '').trim() || undefined;
 
-      if (!email || !password) {
-        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Email and password are required.' });
+      if (!identifier || !password) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Email/username and password are required.' });
         return;
       }
 
-      const user = serverDb.users.find(
-        (u) => u.email.trim().toLowerCase() === email && u.deletedAt === null
-      );
-      if (!user) {
+      // Explicitly block legacy demo super admin
+      if (identifier === 'superadmin@taqvion.ai') {
         res.status(401).json({ code: 'INVALID_CREDENTIALS', message: 'Invalid email or password.' });
         return;
       }
-      const cred = serverCreds[user.id];
-      const matchesScrypt = cred ? verifyPasswordScrypt(password, cred.salt, cred.hash) : false;
-      if (!matchesScrypt) {
-        res.status(401).json({ code: 'INVALID_CREDENTIALS', message: 'Invalid email or password.' });
+
+      const candidates = serverDb.users
+        .filter(
+          (u) =>
+            u.deletedAt === null &&
+            (u.email.trim().toLowerCase() === identifier ||
+              (u.username ? u.username.trim().toLowerCase() === identifier : false))
+        )
+        .sort((a, b) => {
+          // Always prioritize the permanent founder record for FOUNDER_EMAIL
+          if (a.id === FOUNDER_USER_ID) return -1;
+          if (b.id === FOUNDER_USER_ID) return 1;
+          // Prefer records with an authoritative changed credential
+          const aChanged = serverCreds[a.id]?.source === 'changed' ? 1 : 0;
+          const bChanged = serverCreds[b.id]?.source === 'changed' ? 1 : 0;
+          if (aChanged !== bChanged) return bChanged - aChanged;
+          // Prefer newer updated accounts
+          return (Date.parse(b.updatedAt || '') || 0) - (Date.parse(a.updatedAt || '') || 0);
+        });
+
+      if (candidates.length === 0) {
+        res.status(401).json({ code: 'INVALID_CREDENTIALS', message: 'Invalid email/username or password.' });
+        return;
+      }
+
+      // If identifier is FOUNDER_EMAIL, only accept the real founder account (never a stale duplicate)
+      const scannable =
+        identifier === FOUNDER_EMAIL
+          ? candidates.filter((u) => u.id === FOUNDER_USER_ID)
+          : candidates;
+
+      const matchedUsers = scannable.filter((u) => {
+        const cred = serverCreds[u.id];
+        return cred ? verifyPasswordScrypt(password, cred.salt, cred.hash) : false;
+      });
+
+      const user = matchedUsers.find((u) => u.isActive) ?? matchedUsers[0];
+      if (!user) {
+        res.status(401).json({ code: 'INVALID_CREDENTIALS', message: 'Invalid email/username or password.' });
         return;
       }
       if (!user.isActive) {
@@ -729,13 +1123,15 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      const verifiedSuperAdmin = isFounderAccount(user);
       const allMemberships = serverDb.memberships.filter(
         (m) => m.userId === user.id && m.deletedAt === null
       );
       const usableMems = allMemberships.filter((m) => {
         if (!m.isActive || m.status === 'inactive' || m.status === 'revoked') return false;
         if (!Array.isArray(m.roleIds) || m.roleIds.length === 0) return false;
-        if (user.isSuperAdmin) return true;
+        if (verifiedSuperAdmin) return true;
+        if (m.tenantId === 'platform') return false;
         const tenant = serverDb.tenants.find((t) => t.id === m.tenantId && t.deletedAt === null);
         return Boolean(tenant && tenant.subscriptionStatus !== 'suspended');
       });
@@ -748,7 +1144,7 @@ async function startServer(): Promise<void> {
           });
           return;
         }
-        if (!user.isSuperAdmin && allMemberships.some((m) => m.isActive && m.status !== 'revoked')) {
+        if (!verifiedSuperAdmin && allMemberships.some((m) => m.isActive && m.status !== 'revoked')) {
           res.status(403).json({
             code: 'TENANT_SUSPENDED',
             message: 'Tenant subscription is suspended. Contact TAQVION Platform Admin.',
@@ -773,14 +1169,189 @@ async function startServer(): Promise<void> {
         res.status(403).json({ code: 'ROLE_MISSING', message: 'Assigned role definition is missing.' });
         return;
       }
+      if (activeRole.code === 'super_admin' && !verifiedSuperAdmin) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Platform Super Admin access is restricted.' });
+        return;
+      }
 
       const { token, exp } = signToken({
         sub: user.id,
         email: user.email,
         tenantId: mem.tenantId,
         hospitalId: mem.hospitalId,
-        isSuperAdmin: user.isSuperAdmin,
+        isSuperAdmin: verifiedSuperAdmin,
       });
+
+      appendServerAudit(
+        { userId: user.id, userName: user.fullName, actorRole: activeRole.name, tenantId: mem.tenantId, hospitalId: mem.hospitalId, branchId: mem.branchId },
+        'login',
+        'session',
+        user.id,
+        `Authenticated sign-in for ${user.email}`
+      );
+      writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
+
+      const availableHospitals = usableMems.map((m) => {
+        const tenant = serverDb.tenants.find((t) => t.id === m.tenantId);
+        const hospital = serverDb.hospitals.find((h) => h.id === m.hospitalId);
+        return {
+          membershipId: m.id,
+          tenantId: m.tenantId,
+          tenantName: m.tenantId === 'platform' ? 'TAQVION Platform' : tenant?.name ?? m.tenantId,
+          hospitalId: m.hospitalId,
+          hospitalName: m.hospitalId === 'platform' ? 'Platform Console' : hospital?.name ?? m.hospitalId,
+          branchId: m.branchId,
+          roleIds: [...m.roleIds],
+        };
+      });
+
+      const session = {
+        userId: user.id,
+        userName: user.fullName,
+        userEmail: user.email,
+        tenantId: mem.tenantId,
+        hospitalId: mem.hospitalId,
+        branchId: mem.branchId,
+        allowedBranchIds: [...mem.allowedBranchIds],
+        activeRoleId: activeRole.id,
+        activeRoleCode: activeRole.code,
+        activeRoleName: activeRole.name,
+        availableRoleIds: [...mem.roleIds],
+        permissions: [...activeRole.permissions],
+        isSuperAdmin: verifiedSuperAdmin,
+        loginAt: new Date().toISOString(),
+        sessionToken: token,
+        availableHospitals,
+        passwordResetRequired: Boolean(user.passwordResetRequired),
+      };
+
+      res.json({
+        accessToken: token,
+        expiresAt: new Date(exp * 1000).toISOString(),
+        userId: user.id,
+        tenantId: mem.tenantId,
+        session,
+      });
+    });
+
+    const isAllowedHospitalDemoUser = (u: HmsDatabase['users'][number]): boolean => {
+      if (u.deletedAt !== null || !u.isActive || !u.isDemoAccount) return false;
+      if (u.isSuperAdmin || isFounderAccount(u)) return false;
+      const normEmail = u.email.trim().toLowerCase();
+      if (normEmail === FOUNDER_EMAIL || normEmail === 'superadmin@taqvion.ai') return false;
+      if (u.tenantId === 'platform') return false;
+      return true;
+    };
+
+    const getUsableHospitalMemberships = (userId: string) =>
+      serverDb.memberships.filter((m) => {
+        if (m.userId !== userId || m.deletedAt !== null) return false;
+        if (!m.isActive || m.status === 'inactive' || m.status === 'revoked') return false;
+        if (!Array.isArray(m.roleIds) || m.roleIds.length === 0) return false;
+        if (m.tenantId === 'platform') return false;
+        const tenant = serverDb.tenants.find((t) => t.id === m.tenantId && t.deletedAt === null);
+        return Boolean(tenant && tenant.subscriptionStatus !== 'suspended');
+      });
+
+    app.get('/api/v1/auth/demo-accounts', (_req, res) => {
+      const accounts = serverDb.users
+        .filter((u) => isAllowedHospitalDemoUser(u))
+        .map((u) => {
+          const usableMems = getUsableHospitalMemberships(u.id);
+          const mem = usableMems[0];
+          if (!mem) return null;
+          const roles = mem.roleIds
+            .map((rid) => serverDb.roles.find((r) => r.id === rid && r.deletedAt === null))
+            .filter((r): r is NonNullable<typeof r> => Boolean(r));
+          if (roles.some((r) => r.code === 'super_admin')) return null;
+          const tenant = serverDb.tenants.find((t) => t.id === mem.tenantId);
+          return {
+            userId: u.id,
+            fullName: u.fullName,
+            email: u.email,
+            roleLabel: roles.map((r) => r.name).join(' / ') || u.designation,
+            tenantName: tenant?.name ?? mem.tenantId,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+      res.json({
+        accounts,
+        founderLocked: true,
+        founderEmail: FOUNDER_EMAIL,
+      });
+    });
+
+    app.post('/api/v1/auth/demo-login', (req, res) => {
+      const email = String(req.body?.email || '').trim().toLowerCase();
+      if (!email) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Demo account email is required.' });
+        return;
+      }
+
+      if (email === FOUNDER_EMAIL || email === 'superadmin@taqvion.ai') {
+        res.status(403).json({
+          code: 'FOUNDER_LOCKED',
+          message: 'Platform Super Admin is locked. Sign in with your founder email and password.',
+        });
+        return;
+      }
+
+      const user = serverDb.users.find(
+        (u) => u.deletedAt === null && u.email.trim().toLowerCase() === email
+      );
+      if (!user || !isAllowedHospitalDemoUser(user)) {
+        res.status(403).json({
+          code: 'DEMO_ACCESS_DENIED',
+          message: 'This account is not available for demo sign-in. Please use email and password.',
+        });
+        return;
+      }
+
+      const usableMems = getUsableHospitalMemberships(user.id);
+      if (usableMems.length === 0) {
+        res.status(403).json({
+          code: 'NO_ACTIVE_MEMBERSHIP',
+          message: 'No active hospital membership found for this demo account.',
+        });
+        return;
+      }
+
+      const mem = usableMems[0];
+      const activeRole = serverDb.roles.find(
+        (r) => r.id === mem.roleIds[0] && r.deletedAt === null
+      );
+      if (!activeRole || activeRole.code === 'super_admin') {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Demo sign-in is restricted to hospital roles only.',
+        });
+        return;
+      }
+
+      const { token, exp } = signToken({
+        sub: user.id,
+        email: user.email,
+        tenantId: mem.tenantId,
+        hospitalId: mem.hospitalId,
+        isSuperAdmin: false,
+      });
+
+      appendServerAudit(
+        {
+          userId: user.id,
+          userName: user.fullName,
+          actorRole: activeRole.name,
+          tenantId: mem.tenantId,
+          hospitalId: mem.hospitalId,
+          branchId: mem.branchId,
+        },
+        'login',
+        'session',
+        user.id,
+        `Demo panel sign-in for ${user.email}`
+      );
+      writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
 
       const availableHospitals = usableMems.map((m) => {
         const tenant = serverDb.tenants.find((t) => t.id === m.tenantId);
@@ -809,11 +1380,11 @@ async function startServer(): Promise<void> {
         activeRoleName: activeRole.name,
         availableRoleIds: [...mem.roleIds],
         permissions: [...activeRole.permissions],
-        isSuperAdmin: user.isSuperAdmin,
+        isSuperAdmin: false,
         loginAt: new Date().toISOString(),
         sessionToken: token,
         availableHospitals,
-        passwordResetRequired: user.passwordResetRequired,
+        passwordResetRequired: false,
       };
 
       res.json({
@@ -823,6 +1394,140 @@ async function startServer(): Promise<void> {
         tenantId: mem.tenantId,
         session,
       });
+    });
+
+    app.post('/api/v1/auth/change-password', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const currentPassword = String(req.body?.currentPassword || '');
+      const newPassword = String(req.body?.newPassword || '');
+      if (newPassword.length < 8) {
+        res.status(400).json({ code: 'WEAK_PASSWORD', message: 'New password must be at least 8 characters.' });
+        return;
+      }
+
+      const user = serverDb.users.find((u) => u.id === claims.sub && u.deletedAt === null);
+      const cred = serverCreds[claims.sub];
+      if (!user || !cred) {
+        res.status(404).json({ code: 'NOT_FOUND', message: 'Account not found.' });
+        return;
+      }
+
+      if (!user.passwordResetRequired) {
+        if (!currentPassword || !verifyPasswordScrypt(currentPassword, cred.salt, cred.hash)) {
+          res.status(401).json({ code: 'INVALID_PASSWORD', message: 'Current password is incorrect.' });
+          return;
+        }
+      }
+
+      const ts = new Date().toISOString();
+      const { salt, hash } = hashPasswordScrypt(newPassword);
+      serverCreds[user.id] = {
+        userId: user.id,
+        email: user.email.trim().toLowerCase(),
+        salt,
+        hash,
+        source: 'changed',
+        updatedAt: ts,
+      };
+      writeFileAtomic(CREDS_FILE, JSON.stringify(serverCreds, null, 2));
+
+      user.passwordDemo = '__SERVER_MANAGED__';
+      user.passwordResetRequired = false;
+      user.lastPasswordResetAt = ts;
+      user.updatedAt = ts;
+      user.version = (user.version || 1) + 1;
+      appendServerAudit(
+        { userId: user.id, userName: user.fullName, actorRole: claims.isSuperAdmin ? 'Platform Super Admin' : 'User', tenantId: claims.tenantId, hospitalId: claims.hospitalId },
+        'update',
+        'auth',
+        user.id,
+        'User changed account password'
+      );
+      persistServerState(undefined, claims.isSuperAdmin ? null : new Set([claims.tenantId]), true);
+      res.json({ ok: true, changedAt: ts });
+    });
+
+    app.post('/api/v1/auth/admin-reset-password', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!isAdminClaims(claims)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Administrator privilege required.' });
+        return;
+      }
+      const targetUserId = String(req.body?.userId || '').trim();
+      const targetEmail = String(req.body?.email || '').trim().toLowerCase();
+      const newPassword = String(req.body?.newPassword || '');
+      const requireChangeOnNextLogin = req.body?.requireChangeOnNextLogin !== false;
+      if ((!targetUserId && !targetEmail) || newPassword.length < 8) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Target user and password (min 8 chars) required.' });
+        return;
+      }
+      let target = targetUserId
+        ? serverDb.users.find((u) => u.id === targetUserId && u.deletedAt === null)
+        : undefined;
+      if (!target && targetEmail) {
+        target =
+          serverDb.users.find(
+            (u) =>
+              u.deletedAt === null &&
+              u.id !== FOUNDER_USER_ID &&
+              !u.isSuperAdmin &&
+              u.email.trim().toLowerCase() === targetEmail
+          ) ??
+          serverDb.users.find(
+            (u) => u.deletedAt === null && u.email.trim().toLowerCase() === targetEmail
+          );
+      }
+      if (!target) {
+        res.status(404).json({ code: 'NOT_FOUND', message: 'User not found.' });
+        return;
+      }
+      if (target.id === FOUNDER_USER_ID && !claims.isSuperAdmin) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Cannot reset Platform Super Admin password.' });
+        return;
+      }
+      if (!claims.isSuperAdmin) {
+        if (target.isSuperAdmin || target.id === FOUNDER_USER_ID) {
+          res.status(403).json({ code: 'FORBIDDEN', message: 'Cannot reset Platform Super Admin password.' });
+          return;
+        }
+        const allowed = getAllowedTenantsForClaims(claims) || new Set<string>();
+        const sameTenant = serverDb.memberships.some(
+          (m) => m.userId === target!.id && allowed.has(m.tenantId) && m.deletedAt === null
+        );
+        if (!sameTenant && !allowed.has(target.tenantId)) {
+          res.status(403).json({ code: 'FORBIDDEN', message: 'Cross-tenant password reset blocked.' });
+          return;
+        }
+      }
+
+      const ts = new Date().toISOString();
+      const { salt, hash } = hashPasswordScrypt(newPassword);
+      serverCreds[target.id] = {
+        userId: target.id,
+        email: target.email.trim().toLowerCase(),
+        salt,
+        hash,
+        source: 'changed',
+        updatedAt: ts,
+      };
+      writeFileAtomic(CREDS_FILE, JSON.stringify(serverCreds, null, 2));
+
+      target.passwordDemo = '__SERVER_MANAGED__';
+      target.passwordResetRequired = requireChangeOnNextLogin;
+      target.lastPasswordResetAt = ts;
+      target.updatedAt = ts;
+      target.version = (target.version || 1) + 1;
+      appendServerAudit(
+        { userId: claims.sub, userName: claims.email, actorRole: claims.isSuperAdmin ? 'Platform Super Admin' : 'Hospital Admin', tenantId: claims.tenantId, hospitalId: claims.hospitalId },
+        'update',
+        'users',
+        target.id,
+        `Reset password for ${target.email}`
+      );
+      persistServerState(undefined, claims.isSuperAdmin ? null : new Set([claims.tenantId]), true);
+      res.json({ ok: true, userId: target.id, resetAt: ts });
     });
 
     app.post('/api/v1/auth/logout', (req, res) => {
@@ -930,13 +1635,24 @@ async function startServer(): Promise<void> {
           key === 'users'
             ? (value as HmsDatabase['users']).map((u) => {
                 const prev = u?.id ? existingUsersById.get(u.id) : undefined;
+                // Protect founder and block client-driven privilege escalation to super_admin
+                const safeSuper = u.id === FOUNDER_USER_ID && u.email.trim().toLowerCase() === FOUNDER_EMAIL
+                  ? true
+                  : false;
+                const sanitizedIncoming = {
+                  ...u,
+                  isSuperAdmin: safeSuper,
+                };
+                if (u.id === FOUNDER_USER_ID && prev) {
+                  return prev;
+                }
                 if (u.passwordDemo === '__SERVER_MANAGED__' && prev && prev.passwordDemo !== '__SERVER_MANAGED__') {
-                  return { ...u, passwordDemo: prev.passwordDemo };
+                  return { ...sanitizedIncoming, passwordDemo: prev.passwordDemo };
                 }
                 if (!prev || prev.passwordDemo !== u.passwordDemo || prev.email !== u.email) {
                   credsOrUsersChanged = true;
                 }
-                return u;
+                return sanitizedIncoming;
               })
             : (value as ({ id?: string; version?: number; updatedAt?: string; deletedAt?: string | null; tenantId?: string; branchId?: string })[]);
 
@@ -1001,7 +1717,17 @@ async function startServer(): Promise<void> {
     app.get('/api/v1/backups/status', (req, res) => {
       const claims = requireAuth(req, res);
       if (!claims) return;
-      res.json(getBackupStatusSummary());
+      const summary = getBackupStatusSummary();
+      if (!claims.isSuperAdmin) {
+        // Hide raw platform snapshot filenames from tenant-level users
+        res.json({
+          ...summary,
+          lastBackupFile: null,
+          recentBackups: [],
+        });
+        return;
+      }
+      res.json(summary);
     });
 
     app.post('/api/v1/backups/run', (req, res) => {
@@ -1022,6 +1748,10 @@ async function startServer(): Promise<void> {
     app.post('/api/v1/backups/verify', (req, res) => {
       const claims = requireAuth(req, res);
       if (!claims) return;
+      if (!isAdminClaims(claims)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Only Hospital Admin, Owner, or Super Admin can verify backups.' });
+        return;
+      }
       const summary = getBackupStatusSummary();
       if (!summary.lastBackupFile) {
         res.status(404).json({ ok: false, message: 'No backup file found yet.' });
@@ -1039,7 +1769,7 @@ async function startServer(): Promise<void> {
       const checksumMatch = !summary.lastBackupChecksum || actualChecksum === summary.lastBackupChecksum;
       res.json({
         ok: valid && checksumMatch,
-        file: summary.lastBackupFile,
+        file: claims.isSuperAdmin ? summary.lastBackupFile : 'tenant-scoped-snapshot',
         checksumMatch,
         checksum: actualChecksum,
         bytes: Buffer.byteLength(raw, 'utf8'),
@@ -1125,10 +1855,17 @@ async function startServer(): Promise<void> {
           key === 'users'
             ? (value as HmsDatabase['users']).map((u) => {
                 const prev = u?.id ? existingUsersById.get(u.id) : undefined;
-                if (u.passwordDemo === '__SERVER_MANAGED__' && prev && prev.passwordDemo !== '__SERVER_MANAGED__') {
-                  return { ...u, passwordDemo: prev.passwordDemo };
+                if (u.id === FOUNDER_USER_ID && prev) {
+                  return prev;
                 }
-                return u;
+                const sanitized = {
+                  ...u,
+                  isSuperAdmin: u.id === FOUNDER_USER_ID && u.email.trim().toLowerCase() === FOUNDER_EMAIL,
+                };
+                if (u.passwordDemo === '__SERVER_MANAGED__' && prev && prev.passwordDemo !== '__SERVER_MANAGED__') {
+                  return { ...sanitized, passwordDemo: prev.passwordDemo };
+                }
+                return sanitized;
               })
             : (value as ({ id?: string; version?: number; updatedAt?: string; deletedAt?: string | null })[]);
         const { merged, importedCount } = mergeArrayById(

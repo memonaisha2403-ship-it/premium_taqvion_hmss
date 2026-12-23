@@ -4,8 +4,8 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { ArrowLeft, ArrowRight, CheckCircle2 } from 'lucide-react';
-import { api } from '../../api';
-import { flushSyncNow, syncLocalChangesToServerNow } from '../../api/cloudSync';
+import { api, getDb } from '../../api';
+import { flushSyncNow, pullServerSnapshot, syncLocalChangesToServerNow } from '../../api/cloudSync';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import type { HmsModuleKey } from '../../types/tenant';
@@ -26,10 +26,12 @@ const wizardSchema = z.object({
   state: z.string().min(2, 'State is required'),
   pinCode: z.string().regex(/^\d{6}$/, 'PIN code must be 6 digits'),
   hospitalPhone: z.string().min(8, 'Phone number is required'),
+  hospitalEmail: z.string().email('Valid hospital email required'),
   ownerName: z.string().min(3, 'Owner name is required'),
-  ownerEmail: z.string().email('Valid email required'),
+  ownerEmail: z.string().email('Valid owner email required'),
+  ownerUsername: z.string().trim().min(3, 'Username min 3 chars').max(40).regex(/^[a-zA-Z0-9._-]+$/, 'Use letters, numbers, dots, underscores, or hyphens').optional().or(z.literal('')),
   ownerMobile: z.string().regex(/^\d{10}$/, 'Mobile must be exactly 10 digits'),
-  ownerPassword: z.string().min(4, 'Password min 4 chars'),
+  ownerPassword: z.string().min(8, 'Initial password must be at least 8 characters'),
 });
 
 type WizardForm = z.infer<typeof wizardSchema>;
@@ -64,6 +66,15 @@ export function CreateTenantWizard() {
   const [modules, setModules] = useState<Record<HmsModuleKey, boolean>>(DEFAULT_MODULES);
   const [submitError, setSubmitError] = useState('');
 
+  const [requirePasswordChange, setRequirePasswordChange] = useState(true);
+  const [createdSummary, setCreatedSummary] = useState<{
+    hospitalName: string;
+    ownerEmail: string;
+    ownerUsername?: string;
+    requirePasswordChange: boolean;
+    founderPasswordPreserved?: boolean;
+  } | null>(null);
+
   const {
     register,
     trigger,
@@ -74,16 +85,18 @@ export function CreateTenantWizard() {
     resolver: zodResolver(wizardSchema),
     defaultValues: {
       edition: 'growth',
-      subscriptionStatus: 'trial',
+      subscriptionStatus: 'active',
       state: 'Gujarat',
-      ownerPassword: 'demo123',
+      ownerPassword: '',
+      ownerUsername: '',
+      hospitalEmail: '',
     },
   });
 
   const stepFields: (keyof WizardForm)[][] = [
     ['organizationName', 'legalName', 'edition', 'subscriptionStatus'],
-    ['hospitalName', 'hospitalCode', 'registrationNumber', 'gstin', 'branchName', 'branchCode', 'city', 'state', 'pinCode', 'hospitalPhone'],
-    ['ownerName', 'ownerEmail', 'ownerMobile', 'ownerPassword'],
+    ['hospitalName', 'hospitalCode', 'registrationNumber', 'gstin', 'branchName', 'branchCode', 'city', 'state', 'pinCode', 'hospitalPhone', 'hospitalEmail'],
+    ['ownerName', 'ownerEmail', 'ownerUsername', 'ownerMobile', 'ownerPassword'],
     [],
   ];
 
@@ -95,26 +108,116 @@ export function CreateTenantWizard() {
   const onSubmit = async (data: WizardForm) => {
     setSubmitError('');
     try {
+      const normalizedOwnerEmail = data.ownerEmail.trim().toLowerCase();
       const created = api.tenants.createFromWizard(session, {
         ...data,
+        ownerUsername: data.ownerUsername?.trim() || undefined,
+        requirePasswordChange,
         modules,
       });
+
+      const ownerUser = getDb().users.find(
+        (u) => u.deletedAt === null && u.email.trim().toLowerCase() === normalizedOwnerEmail
+      );
+
       const flushed = await flushSyncNow();
       if (!flushed) {
-        await syncLocalChangesToServerNow();
+        const synced = await syncLocalChangesToServerNow();
+        if (!synced) {
+          throw new Error(
+            'Hospital created locally, but could not confirm central server sync. Check connection and sync from Cloud Status before sharing login credentials.'
+          );
+        }
       }
+
+      const isFounderEmail = normalizedOwnerEmail === 'taqvion91@gmail.com';
+      if (!isFounderEmail && session.sessionToken) {
+        const credRes = await fetch('/api/v1/auth/admin-reset-password', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${session.sessionToken}`,
+          },
+          body: JSON.stringify({
+            userId: ownerUser?.id,
+            email: normalizedOwnerEmail,
+            newPassword: data.ownerPassword,
+            requireChangeOnNextLogin: requirePasswordChange,
+          }),
+        });
+        if (!credRes.ok) {
+          const errBody = (await credRes.json().catch(() => ({}))) as { message?: string };
+          throw new Error(
+            errBody.message ||
+              'Hospital was created, but setting the owner password on the central server failed. Please try resetting the password.'
+          );
+        }
+        await pullServerSnapshot(false);
+      }
+
       pushToast({
         variant: 'success',
-        title: `Tenant "${created.name}" onboarded`,
-        message: `Owner account ${data.ownerEmail} is ready to sign in.`,
+        title: `Hospital "${created.name}" provisioned`,
+        message: isFounderEmail
+          ? `Linked to founder account (${normalizedOwnerEmail}). Your existing founder password remains unchanged.`
+          : `Owner account ${normalizedOwnerEmail} and password saved on central server.`,
       });
-      navigate('/platform/tenants');
+      setCreatedSummary({
+        hospitalName: data.hospitalName,
+        ownerEmail: normalizedOwnerEmail,
+        ownerUsername: data.ownerUsername?.trim() || undefined,
+        requirePasswordChange: isFounderEmail ? false : requirePasswordChange,
+        founderPasswordPreserved: isFounderEmail,
+      });
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : 'Unable to create tenant');
     }
   };
 
   const values = getValues();
+
+  if (createdSummary) {
+    return (
+      <div className="mx-auto max-w-xl rounded-xl border border-emerald-200 bg-white p-6 space-y-4">
+        <div className="flex items-center gap-2 text-emerald-700">
+          <CheckCircle2 className="h-6 w-6" />
+          <h1 className="text-lg font-bold text-[#020B2D]">Hospital &amp; Owner Account Created</h1>
+        </div>
+        <p className="text-xs text-slate-600">
+          <strong>{createdSummary.hospitalName}</strong> and its Hospital Owner account are saved in the central server database. The owner can sign in from any laptop, Android, or iPhone browser right away.
+        </p>
+        <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs space-y-1.5">
+          <div>
+            <strong>Login URL:</strong> <span className="font-mono">{window.location.origin}</span>
+          </div>
+          <div>
+            <strong>Owner Email:</strong> <span className="font-mono">{createdSummary.ownerEmail}</span>
+          </div>
+          {createdSummary.ownerUsername && (
+            <div>
+              <strong>Owner Username:</strong> <span className="font-mono">{createdSummary.ownerUsername}</span>
+            </div>
+          )}
+          <div>
+            <strong>Password Policy:</strong>{' '}
+            {createdSummary.founderPasswordPreserved
+              ? 'Linked to your existing founder account (your founder password was kept unchanged).'
+              : createdSummary.requirePasswordChange
+                ? 'Owner must set a permanent password on first sign-in.'
+                : 'Initial password active immediately.'}
+          </div>
+        </div>
+        <p className="text-[11px] text-slate-500">
+          For security, the initial password is not stored or redisplayed here. Share it directly with the hospital owner via a secure channel.
+        </p>
+        <div className="flex justify-end gap-2 pt-2">
+          <Button variant="primary" onClick={() => navigate('/platform/tenants')}>
+            Back to Hospital Tenants
+          </Button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="mx-auto max-w-3xl space-y-6">
@@ -263,6 +366,14 @@ export function CreateTenantWizard() {
               error={errors.hospitalPhone?.message}
               {...register('hospitalPhone')}
             />
+            <Input
+              label="Hospital Official Email"
+              type="email"
+              required
+              placeholder="info@zydushospital.in"
+              error={errors.hospitalEmail?.message}
+              {...register('hospitalEmail')}
+            />
           </div>
         )}
 
@@ -279,9 +390,16 @@ export function CreateTenantWizard() {
               label="Owner Work Email"
               type="email"
               required
-              placeholder="owner@sahyadricare.in"
+              placeholder="owner@zydushospital.in"
               error={errors.ownerEmail?.message}
               {...register('ownerEmail')}
+            />
+            <Input
+              label="Owner Username (optional)"
+              placeholder="zydus.owner"
+              hint="Allows signing in with email or username."
+              error={errors.ownerUsername?.message}
+              {...register('ownerUsername')}
             />
             <Input
               label="Owner Mobile (10 digits)"
@@ -290,14 +408,25 @@ export function CreateTenantWizard() {
               error={errors.ownerMobile?.message}
               {...register('ownerMobile')}
             />
-            <Input
-              label="Owner Password"
-              type="password"
-              required
-              hint="Default is demo123 — or set any password (min 4 chars)."
-              error={errors.ownerPassword?.message}
-              {...register('ownerPassword')}
-            />
+            <div className="sm:col-span-2 space-y-2">
+              <Input
+                label="Initial Owner Password"
+                type="password"
+                autoComplete="new-password"
+                required
+                hint="Minimum 8 characters. Stored strictly hashed on the central server."
+                error={errors.ownerPassword?.message}
+                {...register('ownerPassword')}
+              />
+              <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={requirePasswordChange}
+                  onChange={(e) => setRequirePasswordChange(e.target.checked)}
+                />
+                <span>Require owner to set a new permanent password on first sign-in</span>
+              </label>
+            </div>
           </div>
         )}
 

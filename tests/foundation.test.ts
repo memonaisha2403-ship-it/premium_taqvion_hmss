@@ -15,7 +15,14 @@ import { formatINR } from '../src/utils/format';
 function setupFreshDb() {
   setStorageAdapter(createMemoryStorageAdapter());
   clearDbCache();
-  return resetDbToSeed();
+  const db = resetDbToSeed();
+  const founder = db.users.find((u) => u.id === 'usr-founder-super');
+  if (founder) founder.passwordDemo = 'TestFounder#2026!';
+  return db;
+}
+
+function loginTestFounder() {
+  return api.auth.login('taqvion91@gmail.com', 'TestFounder#2026!');
 }
 
 test('Seed data meets Indian quality bar minimums (tenants, branches, beds, services, patients, doctors)', () => {
@@ -39,7 +46,7 @@ test('RBAC permissions strictly enforced per role across APIs', () => {
   setupFreshDb();
   const reception = api.auth.login('reception@arogyacare.in', 'demo123');
   const doctor = api.auth.login('doctor@arogyacare.in', 'demo123');
-  const superAdmin = api.auth.login('superadmin@taqvion.ai', 'demo123');
+  const superAdmin = loginTestFounder();
   const labTech = api.auth.login('labtech@arogyacare.in', 'demo123');
   const pathologist = api.auth.login('pathologist@arogyacare.in', 'demo123');
   const pharmacist = api.auth.login('pharmacy@arogyacare.in', 'demo123');
@@ -92,7 +99,7 @@ test('Multi-tenant isolation blocks cross-tenant reads and updates', () => {
   );
 
   // Platform self-test passes all assertions
-  const superAdmin = api.auth.login('superadmin@taqvion.ai', 'demo123');
+  const superAdmin = loginTestFounder();
   const selfTestResults = api.tenants.runIsolationSelfTest(superAdmin);
   assert.ok(selfTestResults.length >= 4);
   assert.ok(selfTestResults.every((r) => r.passed), 'All isolation self-tests must pass');
@@ -101,7 +108,7 @@ test('Multi-tenant isolation blocks cross-tenant reads and updates', () => {
 
 test('State machine blocks invalid transitions on tenant subscription, beds, and break-glass', () => {
   setupFreshDb();
-  const superAdmin = api.auth.login('superadmin@taqvion.ai', 'demo123');
+  const superAdmin = loginTestFounder();
   const arogyaAdmin = api.auth.login('admin@arogyacare.in', 'demo123');
 
   // Valid: trial -> active

@@ -4,7 +4,6 @@ import {
   flushSyncNow,
   startAuthenticatedCloudSync,
   stopAuthenticatedCloudSync,
-  syncLocalChangesToServerNow,
 } from '../api/cloudSync';
 import { saveStoredSession } from '../api/store';
 import type { LanguageCode, PermissionCode, SessionContext } from '../types/auth';
@@ -14,7 +13,10 @@ interface AuthState {
   language: LanguageCode;
   sidebarCollapsed: boolean;
   login: (email: string, password: string) => SessionContext;
-  loginAsync: (email: string, password: string) => Promise<SessionContext>;
+  loginAsync: (identifier: string, password: string) => Promise<SessionContext>;
+  demoLoginAsync: (email: string) => Promise<SessionContext>;
+  setupFounderAsync: (email: string, password: string) => Promise<SessionContext>;
+  changePasswordAsync: (currentPassword: string, newPassword: string) => Promise<void>;
   loginPatientOtp: (mobile: string, otpCode: string) => SessionContext;
   logout: (reason?: string) => void;
   switchRole: (roleId: string) => void;
@@ -36,65 +38,101 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     return session;
   },
 
-  loginAsync: async (email, password) => {
-    const normEmail = email.trim().toLowerCase();
+  loginAsync: async (identifier, password) => {
+    const normIdentifier = identifier.trim().toLowerCase();
 
-    // Flush any pending writes (e.g. newly onboarded hospital tenant) before authenticating
-    await flushSyncNow();
+    const res = await fetch('/api/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: normIdentifier, identifier: normIdentifier, password }),
+    });
 
-    let authRejected = false;
-    try {
-      const res = await fetch('/api/v1/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: normEmail, password }),
-      });
-
-      if (res.ok) {
-        const body = (await res.json()) as { session?: SessionContext; accessToken?: string };
-        if (body.session) {
-          const session: SessionContext = {
-            ...body.session,
-            sessionToken: body.accessToken ?? body.session.sessionToken,
-          };
-          saveStoredSession(session);
-          // Connect authenticated SSE + pull authoritative tenant-scoped server snapshot
-          await startAuthenticatedCloudSync(session.sessionToken);
-          set({ session });
-          return session;
-        }
-      }
-
-      if (res.status === 403) {
-        const errBody = (await res.json().catch(() => ({}))) as { message?: string };
-        authRejected = true;
-        throw new Error(errBody.message || 'Access denied for this account.');
-      }
-
-      if (res.status === 401) {
-        const errBody = (await res.json().catch(() => ({}))) as { message?: string };
-        // If this browser created a valid account locally that hasn't reached the server yet,
-        // verify it locally and immediately push/merge it to the server.
-        try {
-          const localSession = api.auth.login(normEmail, password);
-          void syncLocalChangesToServerNow();
-          set({ session: localSession });
-          return localSession;
-        } catch {
-          authRejected = true;
-          throw new Error(errBody.message || 'Invalid email or password.');
-        }
-      }
-    } catch (err) {
-      if (authRejected) {
-        throw err;
+    if (res.ok) {
+      const body = (await res.json()) as { session?: SessionContext; accessToken?: string };
+      if (body.session) {
+        const session: SessionContext = {
+          ...body.session,
+          sessionToken: body.accessToken ?? body.session.sessionToken,
+        };
+        saveStoredSession(session);
+        await startAuthenticatedCloudSync(session.sessionToken);
+        set({ session });
+        return session;
       }
     }
 
-    // Offline / static-host fallback
-    const session = api.auth.login(normEmail, password);
+    const errBody = (await res.json().catch(() => ({}))) as { message?: string };
+    throw new Error(errBody.message || 'Invalid email/username or password.');
+  },
+
+  demoLoginAsync: async (email) => {
+    const normEmail = email.trim().toLowerCase();
+    const res = await fetch('/api/v1/auth/demo-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: normEmail }),
+    });
+    const body = (await res.json().catch(() => ({}))) as {
+      session?: SessionContext;
+      accessToken?: string;
+      message?: string;
+    };
+    if (!res.ok || !body.session) {
+      throw new Error(body.message || 'Demo sign-in unavailable for this account.');
+    }
+    const session: SessionContext = {
+      ...body.session,
+      sessionToken: body.accessToken ?? body.session.sessionToken,
+    };
+    saveStoredSession(session);
+    await startAuthenticatedCloudSync(session.sessionToken);
     set({ session });
     return session;
+  },
+
+  setupFounderAsync: async (email, password) => {
+    const res = await fetch('/api/v1/auth/founder-setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: email.trim().toLowerCase(), password }),
+    });
+    const body = (await res.json().catch(() => ({}))) as {
+      session?: SessionContext;
+      accessToken?: string;
+      message?: string;
+    };
+    if (!res.ok || !body.session) {
+      throw new Error(body.message || 'Founder setup failed.');
+    }
+    const session: SessionContext = {
+      ...body.session,
+      sessionToken: body.accessToken ?? body.session.sessionToken,
+    };
+    saveStoredSession(session);
+    await startAuthenticatedCloudSync(session.sessionToken);
+    set({ session });
+    return session;
+  },
+
+  changePasswordAsync: async (currentPassword, newPassword) => {
+    const current = get().session;
+    if (!current?.sessionToken) {
+      throw new Error('Active authenticated session required.');
+    }
+    const res = await fetch('/api/v1/auth/change-password', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${current.sessionToken}`,
+      },
+      body: JSON.stringify({ currentPassword, newPassword }),
+    });
+    const body = (await res.json().catch(() => ({}))) as { message?: string };
+    if (!res.ok) {
+      throw new Error(body.message || 'Unable to change password.');
+    }
+    const updated = api.auth.markPasswordChanged(current);
+    set({ session: updated });
   },
 
   loginPatientOtp: (mobile, otpCode) => {

@@ -28,10 +28,13 @@ export interface CreateTenantWizardInput {
   state: string;
   pinCode: string;
   hospitalPhone: string;
+  hospitalEmail?: string;
   ownerName: string;
   ownerEmail: string;
+  ownerUsername?: string;
   ownerMobile: string;
   ownerPassword: string;
+  requirePasswordChange?: boolean;
   modules: Record<HmsModuleKey, boolean>;
 }
 
@@ -80,6 +83,19 @@ export const tenantsApi = {
       throw new ValidationError('PIN code must be exactly 6 digits.');
     }
     const normalizedOwnerEmail = input.ownerEmail.trim().toLowerCase();
+    const normalizedHospitalEmail = (input.hospitalEmail?.trim() || input.ownerEmail.trim()).toLowerCase();
+    const normalizedOwnerUsername = input.ownerUsername?.trim().toLowerCase() || undefined;
+    if (!input.ownerPassword || input.ownerPassword.length < 6) {
+      throw new ValidationError('Initial owner password must be at least 6 characters.');
+    }
+    if (normalizedOwnerUsername) {
+      const takenUsername = db.users.find(
+        (u) => u.deletedAt === null && u.username?.trim().toLowerCase() === normalizedOwnerUsername
+      );
+      if (takenUsername && takenUsername.email.trim().toLowerCase() !== normalizedOwnerEmail) {
+        throw new ValidationError(`Username "${normalizedOwnerUsername}" is already in use.`);
+      }
+    }
     const existingOwner = db.users.find(
       (u) => u.email.trim().toLowerCase() === normalizedOwnerEmail
     );
@@ -104,7 +120,7 @@ export const tenantsApi = {
       edition: input.edition,
       subscriptionStatus: input.subscriptionStatus,
       primaryContactName: input.ownerName.trim(),
-      primaryContactEmail: input.ownerEmail.trim().toLowerCase(),
+      primaryContactEmail: normalizedOwnerEmail,
       primaryContactMobile: input.ownerMobile,
       modules: { ...input.modules },
       createdAt: ts,
@@ -124,7 +140,7 @@ export const tenantsApi = {
       registrationNumber: input.registrationNumber.trim(),
       gstin: input.gstin.trim().toUpperCase(),
       phone: input.hospitalPhone.trim(),
-      email: input.ownerEmail.trim().toLowerCase(),
+      email: normalizedHospitalEmail,
       address: {
         line1: `${input.branchName.trim()} Campus`,
         city: input.city.trim(),
@@ -152,7 +168,7 @@ export const tenantsApi = {
       name: input.branchName.trim(),
       code: input.branchCode.trim().toUpperCase(),
       phone: input.hospitalPhone.trim(),
-      email: input.ownerEmail.trim().toLowerCase(),
+      email: normalizedHospitalEmail,
       address: {
         line1: `${input.branchName.trim()} Campus`,
         city: input.city.trim(),
@@ -220,12 +236,14 @@ export const tenantsApi = {
         tenantId,
         fullName: input.ownerName.trim(),
         email: normalizedOwnerEmail,
+        username: normalizedOwnerUsername,
         mobile: input.ownerMobile,
         passwordDemo: input.ownerPassword,
         designation: 'Hospital Owner',
         isSuperAdmin: false,
         isActive: true,
         isDemoAccount: false,
+        passwordResetRequired: input.requirePasswordChange !== false,
         createdAt: ts,
         createdBy: session.userId,
         updatedAt: ts,
@@ -233,6 +251,20 @@ export const tenantsApi = {
         version: 1,
         deletedAt: null,
       });
+    } else if (
+      !existingOwner.isSuperAdmin &&
+      existingOwner.id !== 'usr-founder-super' &&
+      normalizedOwnerEmail !== 'taqvion91@gmail.com'
+    ) {
+      // Apply the password entered in the wizard so the owner can immediately sign in with it
+      existingOwner.passwordDemo = input.ownerPassword;
+      existingOwner.passwordResetRequired = input.requirePasswordChange !== false;
+      if (normalizedOwnerUsername) {
+        existingOwner.username = normalizedOwnerUsername;
+      }
+      existingOwner.updatedAt = ts;
+      existingOwner.updatedBy = session.userId;
+      existingOwner.version = (existingOwner.version || 1) + 1;
     }
 
     db.memberships.push({

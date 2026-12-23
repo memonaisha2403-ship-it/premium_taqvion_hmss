@@ -265,9 +265,9 @@ export function buildSeedDatabase(): HmsDatabase {
     ),
   ];
 
-  // Demo users: one per role + 8 doctors total + multi-role user
+  // Seeded users (founder super admin is strictly server-managed, private, and non-demo)
   const users: User[] = [
-    { ...base('usr-super', 'platform'), fullName: 'Vikramaditya Rao', email: 'superadmin@taqvion.ai', mobile: '9900000001', passwordDemo: 'demo123', designation: 'Platform Operations Lead', isSuperAdmin: true, isActive: true, isDemoAccount: true },
+    { ...base('usr-founder-super', 'platform'), fullName: 'TAQVION Founder', email: 'taqvion91@gmail.com', username: 'taqvion.founder', mobile: '9900000000', passwordDemo: '__SERVER_MANAGED__', designation: 'Founder & Platform Super Admin', isSuperAdmin: true, isActive: true, isDemoAccount: false },
     { ...base('usr-arogya-owner', 'ten-arogya'), fullName: 'Rajeshbhai Patel', email: 'owner@arogyacare.in', mobile: '9825011223', passwordDemo: 'demo123', designation: 'Managing Director', isSuperAdmin: false, isActive: true, isDemoAccount: true },
     { ...base('usr-arogya-admin', 'ten-arogya'), fullName: 'Meera Trivedi', email: 'admin@arogyacare.in', mobile: '9825011224', passwordDemo: 'demo123', designation: 'Medical Superintendent & Admin', isSuperAdmin: false, isActive: true, isDemoAccount: true },
     { ...base('usr-arogya-rec', 'ten-arogya'), fullName: 'Priya Solanki', email: 'reception@arogyacare.in', mobile: '9825011225', passwordDemo: 'demo123', designation: 'Front Desk Coordinator', isSuperAdmin: false, isActive: true, isDemoAccount: true },
@@ -293,7 +293,7 @@ export function buildSeedDatabase(): HmsDatabase {
   ];
 
   const memberships: Membership[] = [
-    { ...base('mem-super', 'platform'), userId: 'usr-super', hospitalId: 'platform', branchId: 'platform', allowedBranchIds: ['platform'], roleIds: ['role-platform-super'], isActive: true },
+    { ...base('mem-founder-super', 'platform'), userId: 'usr-founder-super', hospitalId: 'platform', branchId: 'platform', allowedBranchIds: ['platform'], roleIds: ['role-platform-super'], isActive: true },
     // Multi-role owner (Owner + Hospital Admin)
     { ...base('mem-arogya-owner', 'ten-arogya'), userId: 'usr-arogya-owner', hospitalId: 'hosp-arogya-1', branchId: 'br-ahm', allowedBranchIds: ['br-ahm', 'br-srt'], roleIds: ['role-ten-arogya-hospital_owner', 'role-ten-arogya-hospital_admin'], isActive: true },
     { ...base('mem-arogya-admin', 'ten-arogya'), userId: 'usr-arogya-admin', hospitalId: 'hosp-arogya-1', branchId: 'br-ahm', allowedBranchIds: ['br-ahm', 'br-srt'], roleIds: ['role-ten-arogya-hospital_admin'], isActive: true },

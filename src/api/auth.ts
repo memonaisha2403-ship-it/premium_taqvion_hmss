@@ -44,34 +44,52 @@ export const authApi = {
   listDemoAccounts(): DemoAccountSummary[] {
     const db = getDb();
     return db.users
-      .filter((u) => u.isDemoAccount && u.isActive && u.deletedAt === null)
+      .filter(
+        (u) =>
+          u.isDemoAccount &&
+          u.isActive &&
+          u.deletedAt === null &&
+          !u.isSuperAdmin &&
+          u.email.trim().toLowerCase() !== 'taqvion91@gmail.com' &&
+          u.email.trim().toLowerCase() !== 'superadmin@taqvion.ai'
+      )
       .map((u) => {
         const mem = db.memberships.find(
-          (m) => m.userId === u.id && m.deletedAt === null && m.isActive && m.status !== 'revoked'
+          (m) =>
+            m.userId === u.id &&
+            m.tenantId !== 'platform' &&
+            m.deletedAt === null &&
+            m.isActive &&
+            m.status !== 'revoked'
         );
-        const roleNames = (mem?.roleIds ?? [])
+        if (!mem) return null;
+        const roleNames = mem.roleIds
           .map((rid) => db.roles.find((r) => r.id === rid)?.name ?? rid)
           .join(' / ');
-        const tenant = db.tenants.find((t) => t.id === (mem?.tenantId ?? u.tenantId));
+        const tenant = db.tenants.find((t) => t.id === mem.tenantId);
         return {
           userId: u.id,
           fullName: u.fullName,
           email: u.email,
-          passwordDemo: u.passwordDemo,
+          passwordDemo: '',
           roleLabel: roleNames || u.designation,
-          tenantName: u.isSuperAdmin ? 'TAQVION Platform' : tenant?.name ?? u.tenantId,
+          tenantName: tenant?.name ?? mem.tenantId,
         };
-      });
+      })
+      .filter((x): x is DemoAccountSummary => Boolean(x));
   },
 
-  login(email: string, password: string, preferredTenantId?: string): SessionContext {
+  login(identifier: string, password: string, preferredTenantId?: string): SessionContext {
     const db = getDb();
-    const trimmed = email.trim().toLowerCase();
+    const trimmed = identifier.trim().toLowerCase();
     const user: User | undefined = db.users.find(
-      (u) => u.email.trim().toLowerCase() === trimmed && u.deletedAt === null
+      (u) =>
+        u.deletedAt === null &&
+        (u.email.trim().toLowerCase() === trimmed ||
+          (u.username ? u.username.trim().toLowerCase() === trimmed : false))
     );
     if (!user || !password || user.passwordDemo === '__SERVER_MANAGED__' || user.passwordDemo !== password) {
-      throw new ValidationError('Invalid email or password.');
+      throw new ValidationError('Invalid email/username or password.');
     }
     if (!user.isActive) {
       throw new ForbiddenError('This user account is deactivated.');
@@ -260,5 +278,14 @@ export const authApi = {
 
   getStoredSession(): SessionContext | null {
     return getStoredSession();
+  },
+
+  markPasswordChanged(session: SessionContext): SessionContext {
+    const updated: SessionContext = {
+      ...session,
+      passwordResetRequired: false,
+    };
+    saveStoredSession(updated);
+    return updated;
   },
 };

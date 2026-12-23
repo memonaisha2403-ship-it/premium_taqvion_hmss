@@ -10,6 +10,7 @@ from django.conf import settings
 from rest_framework import authentication, exceptions
 
 from .models import HospitalMembership, RevokedToken, UserAccount
+from .permissions import is_verified_founder
 
 
 @dataclass
@@ -35,6 +36,7 @@ def issue_access_token(
     now = datetime.now(timezone.utc)
     exp = now + settings.SIMPLE_JWT["ACCESS_TOKEN_LIFETIME"]
     jti = str(uuid.uuid4())
+    verified_super = is_verified_founder(user)
     payload = {
         "sub": user.id,
         "email": user.email,
@@ -44,7 +46,7 @@ def issue_access_token(
         "membership_id": membership.id if membership else "",
         "role_id": role_id,
         "permissions": permissions,
-        "is_super_admin": bool(user.is_super_admin),
+        "is_super_admin": verified_super,
         "jti": jti,
         "iat": int(now.timestamp()),
         "exp": int(exp.timestamp()),
@@ -75,6 +77,8 @@ class TaqvionJWTAuthentication(authentication.BaseAuthentication):
         user = UserAccount.objects.filter(id=decoded.get("sub"), deleted_at__isnull=True).first()
         if not user or not user.is_active:
             raise exceptions.AuthenticationFailed("User account is inactive or missing.")
+        if user.email.strip().lower() == "superadmin@taqvion.ai":
+            raise exceptions.AuthenticationFailed("Legacy demo super admin access is revoked.")
 
         claims = TokenClaims(
             user_id=user.id,
@@ -85,7 +89,7 @@ class TaqvionJWTAuthentication(authentication.BaseAuthentication):
             membership_id=decoded.get("membership_id", ""),
             role_id=decoded.get("role_id", ""),
             permissions=list(decoded.get("permissions", [])),
-            is_super_admin=bool(user.is_super_admin),
+            is_super_admin=is_verified_founder(user),
             jti=jti,
         )
         request.taqvion_claims = claims

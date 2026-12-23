@@ -77,6 +77,7 @@ export interface Role extends BaseEntity {
 export interface User extends BaseEntity {
   fullName: string;
   email: string;
+  username?: string;
   mobile: string;
   passwordDemo: string;
   designation: string;

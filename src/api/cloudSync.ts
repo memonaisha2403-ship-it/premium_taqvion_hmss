@@ -478,7 +478,16 @@ export async function flushSyncNow(): Promise<boolean> {
     clearTimeout(pushTimer);
     pushTimer = null;
   }
+  for (let i = 0; i < 40 && pushing; i += 1) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
   await flushMutationQueue();
+  for (let i = 0; i < 40 && pushing; i += 1) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  if (loadOfflineQueue().length > 0 && navigator.onLine && getCurrentToken()) {
+    await flushMutationQueue();
+  }
   return !pushing && loadOfflineQueue().length === 0;
 }
 

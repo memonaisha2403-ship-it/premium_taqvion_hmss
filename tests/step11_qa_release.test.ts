@@ -43,14 +43,17 @@ import {
 function setupFreshDb() {
   setStorageAdapter(createMemoryStorageAdapter());
   clearDbCache();
-  return resetDbToSeed();
+  const db = resetDbToSeed();
+  const founder = db.users.find((u) => u.id === 'usr-founder-super');
+  if (founder) founder.passwordDemo = 'TestFounder#2026!';
+  return db;
 }
 
 test('Step 11.1: Permissions matrix across all 14 ROLE_TEMPLATES (allowed + denied boundaries)', () => {
   const db = setupFreshDb();
   assert.equal(Object.keys(ROLE_TEMPLATES).length, 14);
 
-  const superAdmin = api.auth.login('superadmin@taqvion.ai', 'demo123');
+  const superAdmin = api.auth.login('taqvion91@gmail.com', 'TestFounder#2026!');
   const owner = api.auth.login('owner@arogyacare.in', 'demo123');
   const admin = api.auth.login('admin@arogyacare.in', 'demo123');
   const doctor = api.auth.login('doctor@arogyacare.in', 'demo123');
@@ -495,7 +498,7 @@ test('Step 11.4: Charge idempotency, FEFO & duplicate return block, Bed double-a
 test('Step 11.5: All 7 End-to-End Demo Journeys complete cleanly with seeded demo accounts', () => {
   const db = setupFreshDb();
   const today = new Date().toISOString().slice(0, 10);
-  const superAdmin = api.auth.login('superadmin@taqvion.ai', 'demo123');
+  const superAdmin = api.auth.login('taqvion91@gmail.com', 'TestFounder#2026!');
   const admin = api.auth.login('admin@arogyacare.in', 'demo123');
   const owner = api.auth.login('owner@arogyacare.in', 'demo123');
   const reception = api.auth.login('reception@arogyacare.in', 'demo123');

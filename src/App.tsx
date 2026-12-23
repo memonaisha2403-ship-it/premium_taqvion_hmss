@@ -6,6 +6,7 @@ import { AppShell } from './components/layout/AppShell';
 import { LoadingState } from './components/ui';
 import { LoginPage } from './modules/auth/LoginPage';
 import { NoAccessPage } from './modules/auth/NoAccessPage';
+import { ForcePasswordChangePage } from './modules/auth/ForcePasswordChangePage';
 
 function lazyNamed<T extends Record<string, ComponentType<any>>, K extends keyof T>(
   loader: () => Promise<T>,
@@ -113,6 +114,10 @@ export default function App() {
         </Suspense>
       </BrowserRouter>
     );
+  }
+
+  if (session.passwordResetRequired) {
+    return <ForcePasswordChangePage />;
   }
 
   return (

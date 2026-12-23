@@ -13,7 +13,7 @@ from rest_framework.views import APIView
 
 from .authentication import issue_access_token
 from .models import HospitalMembership, RevokedToken, Tenant, UserAccount
-from .permissions import require_permission
+from .permissions import is_verified_founder, require_permission
 
 
 def _apply_rls(tenant_id: str, branch_id: str, is_super_admin: bool) -> None:
@@ -72,20 +72,42 @@ class LoginView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
-        email = str(request.data.get("email", "")).strip().lower()
+        identifier = str(request.data.get("email") or request.data.get("identifier") or request.data.get("username") or "").strip().lower()
         password = str(request.data.get("password", ""))
         preferred_tenant_id = str(request.data.get("tenantId", "")).strip() or None
 
-        if not email or not password:
+        if not identifier or not password:
             return Response(
-                {"code": "VALIDATION_ERROR", "message": "Email and password are required."},
+                {"code": "VALIDATION_ERROR", "message": "Email/username and password are required."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        user = UserAccount.objects.filter(email__iexact=email, deleted_at__isnull=True).first()
-        if not user or not check_password(password, user.password_hash):
+        if identifier == "superadmin@taqvion.ai":
             return Response(
                 {"code": "INVALID_CREDENTIALS", "message": "Invalid email or password."},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
+        user = UserAccount.objects.filter(email__iexact=identifier, deleted_at__isnull=True).first()
+        if not user:
+            # Support login via optional payload->>'username' for hospital owners & staff
+            with connection.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id FROM users
+                    WHERE LOWER(COALESCE(payload->>'username', '')) = %s
+                      AND deleted_at IS NULL
+                    LIMIT 1
+                    """,
+                    [identifier],
+                )
+                row = cur.fetchone()
+            if row:
+                user = UserAccount.objects.filter(id=row[0], deleted_at__isnull=True).first()
+
+        if not user or not check_password(password, user.password_hash):
+            return Response(
+                {"code": "INVALID_CREDENTIALS", "message": "Invalid email/username or password."},
                 status=status.HTTP_401_UNAUTHORIZED,
             )
         if not user.is_active:
@@ -93,6 +115,8 @@ class LoginView(APIView):
                 {"code": "ACCOUNT_INACTIVE", "message": "This user account is deactivated."},
                 status=status.HTTP_403_FORBIDDEN,
             )
+
+        verified_super = is_verified_founder(user)
 
         with connection.cursor() as cur:
             # Query memberships using super-admin read strictly scoped to authenticated user_id
@@ -116,7 +140,7 @@ class LoginView(APIView):
             (mem_id, t_id, h_id, b_id, allowed_b, r_ids, is_act, mem_status, t_name, sub_status, h_name) = r
             if not is_act or mem_status in ("inactive", "revoked"):
                 continue
-            if not user.is_super_admin and sub_status == "suspended":
+            if not verified_super and (t_id == "platform" or sub_status == "suspended"):
                 continue
             role_list = json.loads(r_ids) if isinstance(r_ids, str) else list(r_ids or [])
             if not role_list:
@@ -141,10 +165,15 @@ class LoginView(APIView):
             )
 
         selected = next((u for u in usable if preferred_tenant_id and u["tenant_id"] == preferred_tenant_id), usable[0])
-        _apply_rls(selected["tenant_id"], selected["branch_id"], user.is_super_admin)
+        _apply_rls(selected["tenant_id"], selected["branch_id"], verified_super)
 
         role_id = selected["role_ids"][0]
         role_code, role_name, perms = _load_role_permissions(selected["tenant_id"], role_id)
+        if role_code == "super_admin" and not verified_super:
+            return Response(
+                {"code": "FORBIDDEN", "message": "Platform Super Admin access is restricted."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         membership_obj = HospitalMembership.objects.get(id=selected["id"])
         token, _jti, exp = issue_access_token(user, membership_obj, role_id, perms)
 
@@ -165,7 +194,7 @@ class LoginView(APIView):
                     "activeRoleName": role_name,
                     "availableRoleIds": selected["role_ids"],
                     "permissions": perms,
-                    "isSuperAdmin": user.is_super_admin,
+                    "isSuperAdmin": verified_super,
                     "passwordResetRequired": user.password_reset_required,
                     "availableHospitals": [
                         {
@@ -311,6 +340,18 @@ class ResetPasswordView(APIView):
                     status=status.HTTP_404_NOT_FOUND,
                 )
 
+        target = UserAccount.objects.filter(id=user_id, deleted_at__isnull=True).first()
+        if not target:
+            return Response(
+                {"code": "NOT_FOUND", "message": "User not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        if not claims.is_super_admin and is_verified_founder(target):
+            return Response(
+                {"code": "FORBIDDEN", "message": "Cannot reset Platform Super Admin password."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         now = datetime.now(timezone.utc)
         UserAccount.objects.filter(id=user_id, deleted_at__isnull=True).update(
             password_hash=make_password(new_password),
@@ -319,6 +360,46 @@ class ResetPasswordView(APIView):
             updated_at=now,
         )
         return Response({"userId": user_id, "resetAt": now.isoformat()})
+
+
+class ChangePasswordView(APIView):
+    """Authenticated self-service password change using Django's password hashing."""
+
+    @transaction.atomic
+    def post(self, request):
+        claims = request.taqvion_claims
+        current_password = str(request.data.get("currentPassword", ""))
+        new_password = str(request.data.get("newPassword", ""))
+
+        if len(new_password) < 8:
+            return Response(
+                {"code": "WEAK_PASSWORD", "message": "New password must be at least 8 characters."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user = UserAccount.objects.filter(id=claims.user_id, deleted_at__isnull=True).first()
+        if not user:
+            return Response(
+                {"code": "NOT_FOUND", "message": "Account not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if not user.password_reset_required and (
+            not current_password or not check_password(current_password, user.password_hash)
+        ):
+            return Response(
+                {"code": "INVALID_PASSWORD", "message": "Current password is incorrect."},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
+        now = datetime.now(timezone.utc)
+        UserAccount.objects.filter(id=user.id).update(
+            password_hash=make_password(new_password),
+            password_reset_required=False,
+            last_password_reset_at=now,
+            updated_at=now,
+        )
+        return Response({"ok": True, "changedAt": now.isoformat()})
 
 
 class SyncRevisionView(APIView):
