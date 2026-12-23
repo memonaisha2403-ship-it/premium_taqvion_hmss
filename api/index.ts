@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { createApiApp } from '../server-api';
 
-let appPromise: ReturnType<typeof createApiApp> | null = null;
+type ApiAppFactory = () => Promise<(req: unknown, res: unknown) => void>;
+let appPromise: Promise<(req: unknown, res: unknown) => void> | null = null;
 
 function normalizeVercelUrl(req: IncomingMessage): void {
   const raw = req.url || '/';
@@ -20,6 +20,13 @@ function normalizeVercelUrl(req: IncomingMessage): void {
   }
 }
 
+function sendJsonError(res: ServerResponse, status: number, code: string, message: string): void {
+  if (res.headersSent) return;
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json');
+  res.end(JSON.stringify({ code, message }));
+}
+
 export default async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
   normalizeVercelUrl(req);
 
@@ -29,26 +36,20 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     maybeReq._body = true;
   }
 
-  let app: Awaited<ReturnType<typeof createApiApp>>;
+  let app: (req: unknown, res: unknown) => void;
   try {
     if (!appPromise) {
-      appPromise = createApiApp();
+      appPromise = (async () => {
+        const mod = (await import('./_server.mjs')) as { createApiApp: ApiAppFactory };
+        return mod.createApiApp();
+      })();
     }
     app = await appPromise;
   } catch (err) {
     appPromise = null;
     const msg = err instanceof Error ? err.message : 'Server initialization failed.';
-    console.error('[taqvion] vercel init error:', err);
-    if (!res.headersSent) {
-      res.statusCode = 500;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(
-        JSON.stringify({
-          code: 'SERVER_INIT_ERROR',
-          message: `API initialization failed: ${msg}`,
-        })
-      );
-    }
+    console.error('[taqvion] vercel boot error:', err);
+    sendJsonError(res, 500, 'SERVER_BOOT_ERROR', msg);
     return;
   }
 
@@ -56,6 +57,6 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     res.on('finish', resolve);
     res.on('close', resolve);
     res.on('error', reject);
-    app(req as never, res as never);
+    app(req, res);
   });
 }
