@@ -51,6 +51,7 @@ export function LoginPage() {
   const [demoAccounts, setDemoAccounts] = useState<PublicDemoAccount[]>([]);
   const [founderLabelEmail, setFounderLabelEmail] = useState('taqvion91@gmail.com');
   const [backendOffline, setBackendOffline] = useState(false);
+  const [backendDiagnostic, setBackendDiagnostic] = useState<string | null>(null);
 
   // Patient Portal OTP state
   const [otpMobile, setOtpMobile] = useState('');
@@ -63,7 +64,15 @@ export function LoginPage() {
       .then(async (res) => {
         const ct = res.headers.get('content-type') || '';
         if (!res.ok || !ct.includes('application/json')) {
-          if (active) setBackendOffline(true);
+          let detail = `HTTP ${res.status}`;
+          if (ct.includes('application/json')) {
+            const errJson = (await res.json().catch(() => null)) as { message?: string } | null;
+            if (errJson?.message) detail = `HTTP ${res.status}: ${errJson.message}`;
+          }
+          if (active) {
+            setBackendOffline(true);
+            setBackendDiagnostic(detail);
+          }
           return null;
         }
         return (await res.json()) as FounderStatus;
@@ -72,6 +81,7 @@ export function LoginPage() {
         if (!active || !data) return;
         if (typeof data.needsSetup === 'boolean') {
           setBackendOffline(false);
+          setBackendDiagnostic(null);
           setFounderStatus(data);
           if (data.founderEmail) {
             setFounderLabelEmail(data.founderEmail);
@@ -291,8 +301,18 @@ export function LoginPage() {
 
           {backendOffline && (
             <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-900">
-              <strong className="block font-semibold">Backend server not connected</strong>
-              This URL is only serving the frontend screens. Redeploy with the latest GitHub commit so Vercel runs the built-in <span className="font-mono">/api</span> server.
+              <strong className="block font-semibold">
+                {backendDiagnostic && !backendDiagnostic.startsWith('HTTP 404') && !backendDiagnostic.startsWith('HTTP 200')
+                  ? 'Backend server error'
+                  : 'Backend server not connected'}
+              </strong>
+              {backendDiagnostic && !backendDiagnostic.startsWith('HTTP 404') && !backendDiagnostic.startsWith('HTTP 200') ? (
+                <span>{backendDiagnostic}</span>
+              ) : (
+                <span>
+                  This URL is only serving the frontend screens ({backendDiagnostic || 'no API response'}). Confirm <span className="font-mono">api/index.js</span> is in your GitHub repo and redeploy on Vercel.
+                </span>
+              )}
             </div>
           )}
 
