@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import { useIdleTimeout } from '../../hooks/useIdleTimeout';
 import { subscribeDbChange } from '../../api/store';
+import { subscribeCloudSync } from '../../api/cloudSync';
 import { Sidebar } from './Sidebar';
 import { TopBar } from './TopBar';
 import { ToastContainer } from '../ui/ToastContainer';
@@ -13,6 +14,9 @@ export function AppShell({ children }: { children: ReactNode }) {
   const pushToast = useToastStore((s) => s.push);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [syncRenderTick, setSyncRenderTick] = useState(0);
+  const [remoteRefreshKey, setRemoteRefreshKey] = useState(0);
+  const lastRemoteTickRef = useRef(0);
+  const pendingRemoteRefreshRef = useRef(false);
 
   useEffect(() => {
     let raf = 0;
@@ -25,6 +29,44 @@ export function AppShell({ children }: { children: ReactNode }) {
       unsub();
     };
   }, []);
+
+  // Automatically refresh whichever HMS module is currently open when another device syncs changes
+  useEffect(() => {
+    const applyIfSafe = (rev: number) => {
+      const hasOpenDialog = Boolean(document.querySelector('[role="dialog"]'));
+      if (hasOpenDialog) {
+        pendingRemoteRefreshRef.current = true;
+        return;
+      }
+      pendingRemoteRefreshRef.current = false;
+      setRemoteRefreshKey((k) => k + 1);
+      pushToast({
+        variant: 'info',
+        title: `Synced latest changes (Rev #${rev})`,
+      });
+    };
+
+    const unsub = subscribeCloudSync((syncStatus) => {
+      if (syncStatus.remoteSyncTick > lastRemoteTickRef.current) {
+        lastRemoteTickRef.current = syncStatus.remoteSyncTick;
+        applyIfSafe(syncStatus.revision);
+      }
+    });
+
+    // Apply deferred refresh once any open modal closes
+    const observer = new MutationObserver(() => {
+      if (pendingRemoteRefreshRef.current && !document.querySelector('[role="dialog"]')) {
+        pendingRemoteRefreshRef.current = false;
+        setRemoteRefreshKey((k) => k + 1);
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+
+    return () => {
+      unsub();
+      observer.disconnect();
+    };
+  }, [pushToast]);
 
   const handleTimeout = useCallback(() => {
     logout('Session expired after 15 minutes of inactivity');
@@ -58,7 +100,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           data-sync-tick={syncRenderTick}
           className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto outline-none"
         >
-          {children}
+          <div key={remoteRefreshKey}>{children}</div>
         </main>
       </div>
       <ToastContainer />

@@ -268,20 +268,27 @@ export function TopBar({ onOpenMobileMenu, idleFormatted, idleWarning }: TopBarP
         <button
           type="button"
           onClick={() => {
-            void pullServerSnapshot(syncStatus.state === 'conflict').then((ok) => {
+            void pullServerSnapshot(false).then((ok) => {
               if (ok) {
-                pushToast({ variant: 'success', title: 'Synced with server' });
+                pushToast({ variant: 'success', title: 'Synced with cloud server' });
               }
             });
           }}
-          title={syncStatus.lastError || `Cloud sync revision #${syncStatus.revision} (${syncStatus.backendMode})`}
+          title={
+            syncStatus.lastError ||
+            `Rev #${syncStatus.revision} · Last sync: ${
+              syncStatus.lastSyncedAt ? new Date(syncStatus.lastSyncedAt).toLocaleTimeString() : '—'
+            } · Auto-backups: ${syncStatus.backupCount} (last: ${
+              syncStatus.lastBackupAt ? new Date(syncStatus.lastBackupAt).toLocaleTimeString() : '—'
+            })`
+          }
           aria-label="Sync with server"
           className={`hms-focus hidden sm:inline-flex items-center gap-1.5 rounded-lg border px-2.5 h-9 text-[11px] font-semibold cursor-pointer ${
             syncStatus.state === 'synced'
               ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
               : syncStatus.state === 'syncing'
                 ? 'border-cyan-200 bg-cyan-50 text-cyan-800'
-                : syncStatus.state === 'conflict'
+                : syncStatus.state === 'pending' || syncStatus.state === 'conflict'
                   ? 'border-amber-300 bg-amber-50 text-amber-900'
                   : 'border-slate-200 bg-slate-50 text-slate-600'
           }`}
@@ -291,14 +298,20 @@ export function TopBar({ onOpenMobileMenu, idleFormatted, idleWarning }: TopBarP
           ) : (
             <Cloud className={`h-3.5 w-3.5 ${syncStatus.state === 'syncing' ? 'animate-pulse' : ''}`} />
           )}
-          <span className="capitalize">
+          <span>
             {syncStatus.state === 'synced'
-              ? 'Synced'
+              ? `Synced #${syncStatus.revision}`
               : syncStatus.state === 'syncing'
-                ? 'Syncing'
-                : syncStatus.state === 'conflict'
-                  ? 'Conflict'
-                  : 'Local'}
+                ? 'Syncing…'
+                : syncStatus.state === 'pending'
+                  ? `Pending (${syncStatus.pendingMutations})`
+                  : syncStatus.state === 'offline'
+                    ? syncStatus.pendingMutations > 0
+                      ? `Offline (${syncStatus.pendingMutations})`
+                      : 'Offline'
+                    : syncStatus.state === 'conflict'
+                      ? 'Merging…'
+                      : 'Cloud'}
           </span>
         </button>
 

@@ -12,7 +12,7 @@ import type {
   RadOrder,
   RadOrderStatus,
 } from '../types/erIcuOtRad';
-import { allocateNumber, generateId, getDb, persistDb } from './store';
+import { allocateNumber, generateId, getDb, persistDb, recordTombstone } from './store';
 import { assertTenantScope, filterTenantRecords, hasPermission, recordAudit, requirePermission } from './guard';
 import { OT_TRANSITIONS, RAD_TRANSITIONS, assertTransition } from '../utils/stateMachine';
 import { nowISO } from '../utils/format';
@@ -200,6 +200,7 @@ export const otApi = {
       );
     }
     db.otRooms.splice(idx, 1);
+    recordTombstone('otRooms', room.id);
     recordAudit(db, session, {
       action: 'update',
       resource: 'ot',

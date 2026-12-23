@@ -28,12 +28,35 @@ interface ServerMeta {
   revision: number;
   updatedAt: string;
   processedMutations: string[];
+  tombstones?: Record<string, Record<string, string>>;
+  lastBackupAt?: string | null;
+  lastBackupFile?: string | null;
+  lastBackupBytes?: number;
+  lastBackupChecksum?: string | null;
+  backupCount?: number;
+}
+
+interface AuthClaims {
+  sub: string;
+  email: string;
+  tenantId: string;
+  hospitalId: string;
+  isSuperAdmin: boolean;
+  jti?: string;
+  exp?: number;
 }
 
 interface SseClient {
   id: string;
   res: Response;
+  userId: string;
+  isSuperAdmin: boolean;
+  allowedTenantIds: Set<string>;
 }
+
+const MAX_ROLLING_BACKUPS = 30;
+const AUTO_BACKUP_MIN_INTERVAL_MS = 20_000;
+let lastAutoBackupRunMs = 0;
 
 const sseClients = new Set<SseClient>();
 const revokedTokenJtis = new Set<string>();
@@ -141,6 +164,97 @@ function sanitizeDbForClient(db: HmsDatabase): HmsDatabase {
   };
 }
 
+function listBackupFiles(): string[] {
+  try {
+    if (!fs.existsSync(BACKUP_DIR)) return [];
+    return fs
+      .readdirSync(BACKUP_DIR)
+      .filter((f) => f.endsWith('.json'))
+      .sort()
+      .reverse();
+  } catch {
+    return [];
+  }
+}
+
+function sha256Hex(content: string): string {
+  return crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+}
+
+function createBackupSnapshot(prefix: 'auto' | 'manual' | 'pre-migration' = 'auto', force = false): {
+  file: string;
+  bytes: number;
+  checksum: string;
+  createdAt: string;
+} | null {
+  const now = Date.now();
+  if (!force && prefix === 'auto' && now - lastAutoBackupRunMs < AUTO_BACKUP_MIN_INTERVAL_MS) {
+    return null;
+  }
+  ensureDataDirs();
+  const payload = JSON.stringify({
+    meta: {
+      revision: serverMeta.revision,
+      exportedAt: new Date().toISOString(),
+      type: prefix,
+    },
+    db: serverDb,
+  });
+  const checksum = sha256Hex(payload);
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const fileName = `${prefix}-rev${serverMeta.revision}-${stamp}.json`;
+  const target = path.resolve(BACKUP_DIR, fileName);
+  writeFileAtomic(target, payload);
+  const bytes = Buffer.byteLength(payload, 'utf8');
+  const createdAt = new Date().toISOString();
+
+  // Keep rolling backup count bounded
+  const files = listBackupFiles();
+  if (files.length > MAX_ROLLING_BACKUPS) {
+    for (const stale of files.slice(MAX_ROLLING_BACKUPS)) {
+      try {
+        const stalePath = path.resolve(BACKUP_DIR, stale);
+        if (stalePath.startsWith(BACKUP_DIR + path.sep)) {
+          fs.unlinkSync(stalePath);
+        }
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+
+  lastAutoBackupRunMs = now;
+  serverMeta.lastBackupAt = createdAt;
+  serverMeta.lastBackupFile = fileName;
+  serverMeta.lastBackupBytes = bytes;
+  serverMeta.lastBackupChecksum = checksum;
+  serverMeta.backupCount = listBackupFiles().length;
+  writeFileAtomic(META_FILE, JSON.stringify(serverMeta, null, 2));
+  return { file: fileName, bytes, checksum, createdAt };
+}
+
+function getBackupStatusSummary() {
+  const files = listBackupFiles();
+  return {
+    autoBackupEnabled: true,
+    revision: serverMeta.revision,
+    lastBackupAt: serverMeta.lastBackupAt ?? null,
+    lastBackupFile: serverMeta.lastBackupFile ?? (files[0] || null),
+    lastBackupBytes: serverMeta.lastBackupBytes ?? 0,
+    lastBackupChecksum: serverMeta.lastBackupChecksum ?? null,
+    backupCount: files.length,
+    maxRollingBackups: MAX_ROLLING_BACKUPS,
+    recentBackups: files.slice(0, 8).map((name) => {
+      try {
+        const st = fs.statSync(path.resolve(BACKUP_DIR, name));
+        return { name, bytes: st.size, createdAt: st.mtime.toISOString() };
+      } catch {
+        return { name, bytes: 0, createdAt: '' };
+      }
+    }),
+  };
+}
+
 function loadServerState(): void {
   ensureDataDirs();
   if (fs.existsSync(CREDS_FILE)) {
@@ -153,8 +267,10 @@ function loadServerState(): void {
   if (fs.existsSync(META_FILE)) {
     try {
       serverMeta = JSON.parse(fs.readFileSync(META_FILE, 'utf8'));
+      if (!serverMeta.tombstones) serverMeta.tombstones = {};
+      if (!Array.isArray(serverMeta.processedMutations)) serverMeta.processedMutations = [];
     } catch {
-      serverMeta = { revision: 1, updatedAt: new Date().toISOString(), processedMutations: [] };
+      serverMeta = { revision: 1, updatedAt: new Date().toISOString(), processedMutations: [], tombstones: {} };
     }
   }
   if (fs.existsSync(DB_FILE)) {
@@ -163,6 +279,9 @@ function loadServerState(): void {
       if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
         serverDb = parsed;
         syncCredsFromUsers(serverDb.users);
+        if (listBackupFiles().length === 0) {
+          createBackupSnapshot('auto', true);
+        }
         return;
       }
     } catch {
@@ -173,25 +292,42 @@ function loadServerState(): void {
   syncCredsFromUsers(serverDb.users);
   writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
   writeFileAtomic(META_FILE, JSON.stringify(serverMeta, null, 2));
+  createBackupSnapshot('auto', true);
 }
 
-function persistServerState(sourceClientId?: string): void {
+function persistServerState(
+  sourceClientId?: string,
+  affectedTenantIds?: Set<string> | null,
+  forceBackup = false
+): void {
   serverMeta.revision += 1;
   serverMeta.updatedAt = new Date().toISOString();
   writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
   writeFileAtomic(META_FILE, JSON.stringify(serverMeta, null, 2));
-  broadcastRevision(sourceClientId);
+  createBackupSnapshot('auto', forceBackup);
+  broadcastRevision(sourceClientId, affectedTenantIds);
 }
 
-function broadcastRevision(sourceClientId?: string): void {
+function broadcastRevision(sourceClientId?: string, affectedTenantIds?: Set<string> | null): void {
   const payload = JSON.stringify({
     type: 'revision',
     revision: serverMeta.revision,
     updatedAt: serverMeta.updatedAt,
     sourceClientId: sourceClientId || null,
+    lastBackupAt: serverMeta.lastBackupAt ?? null,
+    backupCount: serverMeta.backupCount ?? listBackupFiles().length,
     backend: DJANGO_BACKEND_URL ? 'django-postgresql-rls-proxy' : 'express-transactional-store',
   });
   for (const client of sseClients) {
+    // Only notify Super Admin or clients authorized for at least one affected tenant
+    if (
+      !client.isSuperAdmin &&
+      affectedTenantIds &&
+      affectedTenantIds.size > 0 &&
+      ![...affectedTenantIds].some((tid) => client.allowedTenantIds.has(tid))
+    ) {
+      continue;
+    }
     try {
       client.res.write(`data: ${payload}\n\n`);
     } catch {
@@ -234,24 +370,226 @@ function analyzeDb(db: HmsDatabase) {
   };
 }
 
-function mergeArrayById<T extends { id?: string; version?: number; updatedAt?: string }>(
-  existing: T[],
-  incoming: T[]
-): { merged: T[]; importedCount: number } {
-  const map = new Map<string, T>();
-  for (const row of existing) {
-    if (row?.id) map.set(row.id, row);
-  }
-  let importedCount = 0;
-  for (const row of incoming) {
-    if (!row?.id) continue;
-    const prev = map.get(row.id);
-    if (!prev || (row.version ?? 0) >= (prev.version ?? 0)) {
-      map.set(row.id, row);
-      importedCount += 1;
+function getAllowedTenantsForClaims(claims: AuthClaims): Set<string> | null {
+  if (claims.isSuperAdmin) return null; // null = unrestricted (platform operator)
+  const set = new Set<string>();
+  for (const m of serverDb.memberships || []) {
+    if (m.userId === claims.sub && m.deletedAt === null && m.isActive && m.status !== 'revoked' && m.status !== 'inactive') {
+      set.add(m.tenantId);
     }
   }
-  return { merged: [...map.values()], importedCount };
+  if (claims.tenantId) set.add(claims.tenantId);
+  return set;
+}
+
+function extractAuthClaims(req: Request, allowQueryToken = false): AuthClaims | null {
+  const auth = String(req.headers.authorization || '');
+  let token = '';
+  if (auth.startsWith('Bearer ')) {
+    token = auth.slice(7).trim();
+  } else if (allowQueryToken && typeof req.query.token === 'string') {
+    token = req.query.token.trim();
+  }
+  if (!token) return null;
+  const parsed = verifyToken(token);
+  if (!parsed || typeof parsed.sub !== 'string') return null;
+  return {
+    sub: parsed.sub,
+    email: String(parsed.email || ''),
+    tenantId: String(parsed.tenantId || ''),
+    hospitalId: String(parsed.hospitalId || ''),
+    isSuperAdmin: Boolean(parsed.isSuperAdmin),
+    jti: typeof parsed.jti === 'string' ? parsed.jti : undefined,
+    exp: typeof parsed.exp === 'number' ? parsed.exp : undefined,
+  };
+}
+
+function requireAuth(req: Request, res: Response, allowQueryToken = false): AuthClaims | null {
+  const claims = extractAuthClaims(req, allowQueryToken);
+  if (!claims) {
+    res.status(401).json({ code: 'UNAUTHORIZED', message: 'Valid session token required.' });
+    return null;
+  }
+  return claims;
+}
+
+function filterDbForAllowedTenants(db: HmsDatabase, allowedTenantIds: Set<string> | null): HmsDatabase {
+  const sanitized = sanitizeDbForClient(db);
+  if (allowedTenantIds === null) return sanitized; // Super Admin sees all
+
+  const branchToTenant = new Map<string, string>();
+  for (const br of sanitized.branches || []) {
+    if (br?.id && br?.tenantId) branchToTenant.set(br.id, br.tenantId);
+  }
+
+  const allowedUserIds = new Set<string>();
+  for (const m of sanitized.memberships || []) {
+    if (allowedTenantIds.has(m.tenantId) && m.userId) allowedUserIds.add(m.userId);
+  }
+
+  const filtered: Record<string, unknown> = {
+    schemaVersion: sanitized.schemaVersion,
+    auditSequence: sanitized.auditSequence,
+  };
+
+  for (const [key, value] of Object.entries(sanitized)) {
+    if (!Array.isArray(value)) continue;
+    if (key === 'tenants') {
+      filtered[key] = value.filter((t) => allowedTenantIds.has((t as { id?: string }).id || ''));
+    } else if (key === 'users') {
+      // Only include users belonging to or holding membership in the allowed tenant(s)
+      filtered[key] = value.filter((u) => {
+        const usr = u as { id?: string; tenantId?: string };
+        return (usr.tenantId && allowedTenantIds.has(usr.tenantId)) || (usr.id && allowedUserIds.has(usr.id));
+      });
+    } else if (key === 'otRooms') {
+      filtered[key] = value.filter((r) => {
+        const room = r as { tenantId?: string; branchId?: string };
+        const tid = room.tenantId || (room.branchId ? branchToTenant.get(room.branchId) : undefined);
+        return tid ? allowedTenantIds.has(tid) : false;
+      });
+    } else {
+      filtered[key] = value.filter((row) => {
+        const rec = row as { tenantId?: string; branchId?: string };
+        if (typeof rec.tenantId === 'string') {
+          return allowedTenantIds.has(rec.tenantId) || rec.tenantId === 'platform';
+        }
+        if (typeof rec.branchId === 'string') {
+          const tid = branchToTenant.get(rec.branchId);
+          return tid ? allowedTenantIds.has(tid) : false;
+        }
+        return true;
+      });
+    }
+  }
+
+  return filtered as unknown as HmsDatabase;
+}
+
+function recordBelongsToAllowedTenants(
+  collection: string,
+  row: Record<string, unknown>,
+  allowedTenantIds: Set<string> | null,
+  branchToTenant: Map<string, string>
+): boolean {
+  if (allowedTenantIds === null) return true;
+  if (collection === 'tenants') {
+    return typeof row.id === 'string' && allowedTenantIds.has(row.id);
+  }
+  if (collection === 'users') {
+    // Allow updating/creating users scoped to caller's allowed tenant(s)
+    return typeof row.tenantId === 'string' && allowedTenantIds.has(row.tenantId);
+  }
+  if (typeof row.tenantId === 'string') {
+    return allowedTenantIds.has(row.tenantId);
+  }
+  if (typeof row.branchId === 'string') {
+    const tid = branchToTenant.get(row.branchId);
+    return Boolean(tid && allowedTenantIds.has(tid));
+  }
+  return false;
+}
+
+function recordTime(row: { updatedAt?: string; createdAt?: string; timestamp?: string }): number {
+  const s = row.updatedAt || row.timestamp || row.createdAt || '';
+  const t = Date.parse(s);
+  return Number.isNaN(t) ? 0 : t;
+}
+
+function mergeArrayById<T extends { id?: string; version?: number; updatedAt?: string; deletedAt?: string | null }>(
+  existing: T[],
+  incoming: T[],
+  tombstoneIds?: Record<string, string>,
+  canOverwrite?: (row: T) => boolean
+): { merged: T[]; importedCount: number; conflictsResolved: number } {
+  const map = new Map<string, T>();
+  for (const row of existing) {
+    if (!row?.id) continue;
+    if (tombstoneIds && tombstoneIds[row.id]) continue;
+    map.set(row.id, row);
+  }
+  let importedCount = 0;
+  let conflictsResolved = 0;
+  for (const row of incoming) {
+    if (!row?.id) continue;
+    if (tombstoneIds && tombstoneIds[row.id]) continue;
+    if (canOverwrite && !canOverwrite(row)) continue;
+
+    const prev = map.get(row.id);
+    if (!prev) {
+      map.set(row.id, row);
+      importedCount += 1;
+      continue;
+    }
+
+    const prevVer = prev.version ?? 0;
+    const nextVer = row.version ?? 0;
+    const prevTime = recordTime(prev as { updatedAt?: string; createdAt?: string; timestamp?: string });
+    const nextTime = recordTime(row as { updatedAt?: string; createdAt?: string; timestamp?: string });
+
+    // Soft-delete always wins if newer or equal version
+    if (row.deletedAt && !prev.deletedAt && nextVer >= prevVer) {
+      map.set(row.id, row);
+      importedCount += 1;
+      continue;
+    }
+    if (prev.deletedAt && !row.deletedAt && prevVer >= nextVer) {
+      continue;
+    }
+
+    if (nextVer > prevVer) {
+      map.set(row.id, row);
+      importedCount += 1;
+    } else if (nextVer === prevVer) {
+      if (nextTime > prevTime) {
+        map.set(row.id, row);
+        importedCount += 1;
+      } else if (JSON.stringify(row) !== JSON.stringify(prev)) {
+        // Deterministic conflict resolution: keep newer timestamp; count resolved conflict
+        conflictsResolved += 1;
+      }
+    } else if (nextVer < prevVer && nextTime > prevTime) {
+      conflictsResolved += 1;
+    }
+  }
+  return { merged: [...map.values()], importedCount, conflictsResolved };
+}
+
+function mergeTombstones(
+  incomingTombstones: Record<string, Record<string, string>> | undefined
+): void {
+  if (!incomingTombstones || typeof incomingTombstones !== 'object') return;
+  if (!serverMeta.tombstones) serverMeta.tombstones = {};
+  for (const [collection, idMap] of Object.entries(incomingTombstones)) {
+    if (!idMap || typeof idMap !== 'object') continue;
+    if (!serverMeta.tombstones[collection]) serverMeta.tombstones[collection] = {};
+    for (const [id, deletedAt] of Object.entries(idMap)) {
+      if (typeof id === 'string' && typeof deletedAt === 'string') {
+        serverMeta.tombstones[collection][id] = deletedAt;
+      }
+    }
+    // Bound tombstone map size per collection to last 500 entries
+    const entries = Object.entries(serverMeta.tombstones[collection]);
+    if (entries.length > 500) {
+      serverMeta.tombstones[collection] = Object.fromEntries(entries.slice(-500));
+    }
+  }
+}
+
+function isAdminClaims(claims: AuthClaims): boolean {
+  if (claims.isSuperAdmin) return true;
+  const mems = (serverDb.memberships || []).filter(
+    (m) => m.userId === claims.sub && m.deletedAt === null && m.isActive && m.status !== 'revoked'
+  );
+  for (const m of mems) {
+    for (const rid of m.roleIds || []) {
+      const role = (serverDb.roles || []).find((r) => r.id === rid && r.deletedAt === null);
+      if (role && (role.code === 'hospital_admin' || role.code === 'hospital_owner' || role.code === 'super_admin')) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 async function startServer(): Promise<void> {
@@ -292,27 +630,58 @@ async function startServer(): Promise<void> {
     });
   } else {
     app.get('/api/v1/health', (_req, res) => {
+      const backup = getBackupStatusSummary();
       res.json({
         status: 'ok',
         backend: 'express-transactional-store',
         revision: serverMeta.revision,
         updatedAt: serverMeta.updatedAt,
+        lastBackupAt: backup.lastBackupAt,
+        backupCount: backup.backupCount,
         connectedClients: sseClients.size,
       });
     });
 
+    app.get('/api/v1/sync/revision', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const backup = getBackupStatusSummary();
+      res.json({
+        revision: serverMeta.revision,
+        updatedAt: serverMeta.updatedAt,
+        lastBackupAt: backup.lastBackupAt,
+        backupCount: backup.backupCount,
+        lastBackupChecksum: backup.lastBackupChecksum,
+        backend: 'express-transactional-store',
+      });
+    });
+
     app.get('/api/v1/sync/events', (req, res) => {
+      const claims = requireAuth(req, res, true);
+      if (!claims) return;
+      const allowed = getAllowedTenantsForClaims(claims);
+
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
       res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
       res.flushHeaders?.();
 
-      const client: SseClient = { id: crypto.randomUUID(), res };
+      const client: SseClient = {
+        id: crypto.randomUUID(),
+        res,
+        userId: claims.sub,
+        isSuperAdmin: claims.isSuperAdmin,
+        allowedTenantIds: allowed ?? new Set<string>(),
+      };
       sseClients.add(client);
       res.write(
         `data: ${JSON.stringify({
           type: 'connected',
           revision: serverMeta.revision,
+          updatedAt: serverMeta.updatedAt,
+          lastBackupAt: serverMeta.lastBackupAt ?? null,
+          backupCount: serverMeta.backupCount ?? listBackupFiles().length,
           backend: 'express-transactional-store',
         })}\n\n`
       );
@@ -324,7 +693,7 @@ async function startServer(): Promise<void> {
           clearInterval(keepAlive);
           sseClients.delete(client);
         }
-      }, 25000);
+      }, 20000);
 
       req.on('close', () => {
         clearInterval(keepAlive);
@@ -467,20 +836,31 @@ async function startServer(): Promise<void> {
       res.json({ ok: true });
     });
 
-    app.get('/api/v1/state/snapshot', (_req, res) => {
+    app.get('/api/v1/state/snapshot', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const allowed = getAllowedTenantsForClaims(claims);
+      const backup = getBackupStatusSummary();
       res.json({
         revision: serverMeta.revision,
         updatedAt: serverMeta.updatedAt,
         backend: 'express-transactional-store',
-        db: sanitizeDbForClient(serverDb),
+        lastBackupAt: backup.lastBackupAt,
+        backupCount: backup.backupCount,
+        lastBackupChecksum: backup.lastBackupChecksum,
+        db: filterDbForAllowedTenants(serverDb, allowed),
       });
     });
 
     app.post('/api/v1/state/sync', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const allowed = getAllowedTenantsForClaims(claims);
+
       const mutationId = String(req.body?.clientMutationId || '').trim();
-      const baseRevision = Number(req.body?.baseRevision ?? 0);
       const sourceClientId = String(req.body?.clientId || req.headers['x-client-id'] || '').trim();
       const incoming = req.body?.db as HmsDatabase | undefined;
+      const incomingTombstones = req.body?.tombstones as Record<string, Record<string, string>> | undefined;
 
       if (!incoming || incoming.schemaVersion !== 11 || !Array.isArray(incoming.tenants)) {
         res.status(400).json({ code: 'INVALID_PAYLOAD', message: 'Expected valid HmsDatabase v11 payload.' });
@@ -488,49 +868,217 @@ async function startServer(): Promise<void> {
       }
 
       if (mutationId && serverMeta.processedMutations.includes(mutationId)) {
+        const backup = getBackupStatusSummary();
         res.json({
           revision: serverMeta.revision,
           updatedAt: serverMeta.updatedAt,
           deduplicated: true,
+          conflictsResolved: 0,
+          lastBackupAt: backup.lastBackupAt,
+          backupCount: backup.backupCount,
+          lastBackupChecksum: backup.lastBackupChecksum,
+          db: filterDbForAllowedTenants(serverDb, allowed),
         });
         return;
       }
 
-      if (baseRevision > 0 && baseRevision < serverMeta.revision) {
-        res.status(409).json({
-          code: 'REVISION_CONFLICT',
-          message: `Stale base revision ${baseRevision}; server is at revision ${serverMeta.revision}.`,
-          serverRevision: serverMeta.revision,
-        });
-        return;
+      // Build branch -> tenant lookup across both existing and incoming records
+      const branchToTenant = new Map<string, string>();
+      for (const br of [...(serverDb.branches || []), ...(incoming.branches || [])]) {
+        if (br?.id && br?.tenantId) branchToTenant.set(br.id, br.tenantId);
       }
 
-      // Preserve existing server-side password values so scrubbed client snapshots never clobber real passwords
-      const existingUsersById = new Map((serverDb.users || []).map((u) => [u.id, u]));
-      const reconciledUsers = (incoming.users || []).map((u) => {
-        const prev = existingUsersById.get(u.id);
-        if (u.passwordDemo === '__SERVER_MANAGED__' && prev && prev.passwordDemo !== '__SERVER_MANAGED__') {
-          return { ...u, passwordDemo: prev.passwordDemo };
+      // Only accept tombstones for records actually owned by caller's allowed tenant(s)
+      const scopedTombstones: Record<string, Record<string, string>> = {};
+      if (incomingTombstones && typeof incomingTombstones === 'object') {
+        for (const [col, idMap] of Object.entries(incomingTombstones)) {
+          if (!idMap || typeof idMap !== 'object') continue;
+          const currentCol = Array.isArray((serverDb as unknown as Record<string, unknown>)[col])
+            ? ((serverDb as unknown as Record<string, unknown>)[col] as Record<string, unknown>[])
+            : [];
+          for (const [id, deletedAt] of Object.entries(idMap)) {
+            if (typeof id !== 'string' || typeof deletedAt !== 'string') continue;
+            const existingRow = currentCol.find((r) => r?.id === id);
+            if (!existingRow || recordBelongsToAllowedTenants(col, existingRow, allowed, branchToTenant)) {
+              if (!scopedTombstones[col]) scopedTombstones[col] = {};
+              scopedTombstones[col][id] = deletedAt;
+            }
+          }
         }
-        return u;
-      });
-      const nextServerDb: HmsDatabase = { ...incoming, users: reconciledUsers };
-
-      syncCredsFromUsers(nextServerDb.users);
-      serverDb = nextServerDb;
-      if (mutationId) {
-        serverMeta.processedMutations = [...serverMeta.processedMutations.slice(-200), mutationId];
       }
-      persistServerState(sourceClientId);
+      mergeTombstones(scopedTombstones);
 
+      // Record-level merge with LWW conflict resolution + tenant isolation
+      const existingUsersById = new Map((serverDb.users || []).map((u) => [u.id, u]));
+      const nextDb: Record<string, unknown> = {
+        ...serverDb,
+        schemaVersion: 11,
+        auditSequence: Math.max(serverDb.auditSequence || 0, incoming.auditSequence || 0),
+      };
+
+      let totalMerged = 0;
+      let totalConflictsResolved = 0;
+      let credsOrUsersChanged = false;
+      const affectedTenants = new Set<string>();
+
+      for (const [key, value] of Object.entries(incoming)) {
+        if (!Array.isArray(value)) continue;
+        const currentArr = Array.isArray((serverDb as unknown as Record<string, unknown>)[key])
+          ? ((serverDb as unknown as Record<string, unknown>)[key] as ({ id?: string; version?: number; updatedAt?: string; deletedAt?: string | null; tenantId?: string; branchId?: string })[])
+          : [];
+        const incomingArr =
+          key === 'users'
+            ? (value as HmsDatabase['users']).map((u) => {
+                const prev = u?.id ? existingUsersById.get(u.id) : undefined;
+                if (u.passwordDemo === '__SERVER_MANAGED__' && prev && prev.passwordDemo !== '__SERVER_MANAGED__') {
+                  return { ...u, passwordDemo: prev.passwordDemo };
+                }
+                if (!prev || prev.passwordDemo !== u.passwordDemo || prev.email !== u.email) {
+                  credsOrUsersChanged = true;
+                }
+                return u;
+              })
+            : (value as ({ id?: string; version?: number; updatedAt?: string; deletedAt?: string | null; tenantId?: string; branchId?: string })[]);
+
+        const { merged, importedCount, conflictsResolved } = mergeArrayById(
+          currentArr,
+          incomingArr,
+          serverMeta.tombstones?.[key],
+          (row) => {
+            const ok = recordBelongsToAllowedTenants(key, row as unknown as Record<string, unknown>, allowed, branchToTenant);
+            if (ok) {
+              const tid =
+                key === 'tenants'
+                  ? (row.id || '')
+                  : row.tenantId || (row.branchId ? branchToTenant.get(row.branchId) || '' : '');
+              if (tid) affectedTenants.add(tid);
+            }
+            return ok;
+          }
+        );
+
+        nextDb[key] = merged;
+        totalMerged += importedCount;
+        totalConflictsResolved += conflictsResolved;
+      }
+
+      // Also honor tombstones on collections that may have been omitted in incoming
+      for (const [col, idMap] of Object.entries(serverMeta.tombstones || {})) {
+        const arr = nextDb[col];
+        if (Array.isArray(arr) && idMap) {
+          const before = arr.length;
+          nextDb[col] = arr.filter((r) => !(r && typeof (r as { id?: string }).id === 'string' && idMap[(r as { id: string }).id]));
+          if ((nextDb[col] as unknown[]).length !== before) {
+            totalMerged += before - (nextDb[col] as unknown[]).length;
+          }
+        }
+      }
+
+      serverDb = nextDb as unknown as HmsDatabase;
+      syncCredsFromUsers(serverDb.users || []);
+      if (mutationId) {
+        serverMeta.processedMutations = [...serverMeta.processedMutations.slice(-500), mutationId];
+      }
+
+      if (totalMerged > 0 || Object.keys(scopedTombstones).length > 0 || totalConflictsResolved > 0) {
+        persistServerState(sourceClientId, allowed === null ? null : affectedTenants, credsOrUsersChanged);
+      }
+
+      const backup = getBackupStatusSummary();
       res.json({
         revision: serverMeta.revision,
         updatedAt: serverMeta.updatedAt,
         deduplicated: false,
+        mergedCount: totalMerged,
+        conflictsResolved: totalConflictsResolved,
+        lastBackupAt: backup.lastBackupAt,
+        backupCount: backup.backupCount,
+        lastBackupChecksum: backup.lastBackupChecksum,
+        db: filterDbForAllowedTenants(serverDb, allowed),
       });
     });
 
+    app.get('/api/v1/backups/status', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      res.json(getBackupStatusSummary());
+    });
+
+    app.post('/api/v1/backups/run', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!isAdminClaims(claims)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Only Hospital Admin, Owner, or Super Admin can run backups.' });
+        return;
+      }
+      const created = createBackupSnapshot('manual', true);
+      res.json({
+        ok: true,
+        backup: created,
+        status: getBackupStatusSummary(),
+      });
+    });
+
+    app.post('/api/v1/backups/verify', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const summary = getBackupStatusSummary();
+      if (!summary.lastBackupFile) {
+        res.status(404).json({ ok: false, message: 'No backup file found yet.' });
+        return;
+      }
+      const target = path.resolve(BACKUP_DIR, path.basename(summary.lastBackupFile));
+      if (!target.startsWith(BACKUP_DIR + path.sep) || !fs.existsSync(target)) {
+        res.status(404).json({ ok: false, message: 'Latest backup file is missing from disk.' });
+        return;
+      }
+      const raw = fs.readFileSync(target, 'utf8');
+      const actualChecksum = sha256Hex(raw);
+      const parsed = JSON.parse(raw) as { meta?: { revision?: number }; db?: HmsDatabase };
+      const valid = Boolean(parsed?.db?.schemaVersion === 11 && Array.isArray(parsed.db.tenants));
+      const checksumMatch = !summary.lastBackupChecksum || actualChecksum === summary.lastBackupChecksum;
+      res.json({
+        ok: valid && checksumMatch,
+        file: summary.lastBackupFile,
+        checksumMatch,
+        checksum: actualChecksum,
+        bytes: Buffer.byteLength(raw, 'utf8'),
+        verifiedAt: new Date().toISOString(),
+      });
+    });
+
+    app.get('/api/v1/backups/download', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!isAdminClaims(claims)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Only Hospital Admin, Owner, or Super Admin can download backups.' });
+        return;
+      }
+      const allowed = getAllowedTenantsForClaims(claims);
+      const scopedDb = filterDbForAllowedTenants(serverDb, allowed);
+      const exportPayload = JSON.stringify({
+        meta: {
+          exportedAt: new Date().toISOString(),
+          revision: serverMeta.revision,
+          scope: allowed === null ? 'platform_full' : [...allowed],
+        },
+        db: scopedDb,
+      }, null, 2);
+      const filename = `taqvion-hms-cloud-backup-rev${serverMeta.revision}-${new Date().toISOString().slice(0, 10)}.json`;
+      res.setHeader('Content-Type', 'application/json');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.send(exportPayload);
+    });
+
     app.post('/api/v1/migration/import', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!isAdminClaims(claims)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Only Hospital Admin, Owner, or Super Admin can migrate data.' });
+        return;
+      }
+      const allowed = getAllowedTenantsForClaims(claims);
+
       const incoming = req.body?.db as HmsDatabase | undefined;
       const sourceClientId = String(req.body?.clientId || '').trim();
       if (!incoming || incoming.schemaVersion !== 11 || !Array.isArray(incoming.tenants)) {
@@ -551,10 +1099,13 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      // Create timestamped pre-migration backup snapshot (never lose existing server data)
-      const backupName = `pre-migration-rev${serverMeta.revision}-${Date.now()}.json`;
-      const backupPath = path.resolve(BACKUP_DIR, backupName);
-      writeFileAtomic(backupPath, JSON.stringify(serverDb));
+      // Create verified timestamped pre-migration backup snapshot (never lose existing server data)
+      const preBackup = createBackupSnapshot('pre-migration', true);
+
+      const branchToTenant = new Map<string, string>();
+      for (const br of [...(serverDb.branches || []), ...(incoming.branches || [])]) {
+        if (br?.id && br?.tenantId) branchToTenant.set(br.id, br.tenantId);
+      }
 
       const importedCounts: Record<string, number> = {};
       const nextDb: Record<string, unknown> = {
@@ -568,7 +1119,7 @@ async function startServer(): Promise<void> {
       for (const [key, value] of Object.entries(incoming)) {
         if (!Array.isArray(value)) continue;
         const currentArr = Array.isArray((serverDb as unknown as Record<string, unknown>)[key])
-          ? ((serverDb as unknown as Record<string, unknown>)[key] as { id?: string; version?: number }[])
+          ? ((serverDb as unknown as Record<string, unknown>)[key] as ({ id?: string; version?: number; updatedAt?: string; deletedAt?: string | null })[])
           : [];
         const incomingArr =
           key === 'users'
@@ -579,20 +1130,25 @@ async function startServer(): Promise<void> {
                 }
                 return u;
               })
-            : value;
-        const { merged, importedCount } = mergeArrayById(currentArr, incomingArr as { id?: string; version?: number }[]);
+            : (value as ({ id?: string; version?: number; updatedAt?: string; deletedAt?: string | null })[]);
+        const { merged, importedCount } = mergeArrayById(
+          currentArr,
+          incomingArr,
+          serverMeta.tombstones?.[key],
+          (row) => recordBelongsToAllowedTenants(key, row as unknown as Record<string, unknown>, allowed, branchToTenant)
+        );
         nextDb[key] = merged;
         importedCounts[key] = importedCount;
       }
 
       serverDb = nextDb as unknown as HmsDatabase;
       syncCredsFromUsers(serverDb.users || []);
-      persistServerState(sourceClientId);
+      persistServerState(sourceClientId, allowed, true);
 
-      const postAnalysis = analyzeDb(serverDb);
+      const postAnalysis = analyzeDb(filterDbForAllowedTenants(serverDb, allowed));
       res.json({
         status: 'completed',
-        backupFile: backupName,
+        backupFile: preBackup?.file,
         revision: serverMeta.revision,
         analysis,
         importedCounts,
@@ -607,6 +1163,33 @@ async function startServer(): Promise<void> {
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+    });
+    // Vite 8 still emits an unconditional transport.connect() in /@vite/client
+    // even when server.hmr and server.ws are false, causing WebSocket errors in
+    // middleware mode. Serve the transformed module with that call stripped so
+    // CSS injection (updateStyle/removeStyle) and client exports remain intact.
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (!result) return next();
+        const patched = result.code
+          .replace(
+            'transport.connect(createHMRHandler(handleMessage));',
+            '/* HMR WebSocket disabled in middleware mode */'
+          )
+          .replace(
+            'else throw new SendBeforeConnectError("send was called before connect");',
+            'else return;'
+          )
+          .replace(
+            'else throw new SendBeforeConnectError("invoke was called before connect");',
+            'else return;'
+          );
+        res.setHeader('Cache-Control', 'no-store');
+        res.type('application/javascript').send(patched);
+      } catch (err) {
+        next(err);
+      }
     });
     app.use(vite.middlewares);
   } else {

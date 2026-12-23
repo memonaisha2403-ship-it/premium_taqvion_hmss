@@ -287,10 +287,47 @@ export interface HmsDatabase {
 
 let cachedDb: HmsDatabase | null = null;
 let cloudSyncHook: ((db: HmsDatabase) => void) | null = null;
+let pendingTombstones: Record<string, Record<string, string>> = {};
 const dbChangeListeners = new Set<() => void>();
+const remoteSyncListeners = new Set<() => void>();
 
 export function setCloudSyncHook(fn: ((db: HmsDatabase) => void) | null): void {
   cloudSyncHook = fn;
+}
+
+export function recordTombstone(collection: string, id: string): void {
+  if (!collection || !id) return;
+  if (!pendingTombstones[collection]) pendingTombstones[collection] = {};
+  pendingTombstones[collection][id] = new Date().toISOString();
+}
+
+export function getPendingTombstones(): Record<string, Record<string, string>> {
+  return JSON.parse(JSON.stringify(pendingTombstones)) as Record<string, Record<string, string>>;
+}
+
+export function mergePendingTombstones(incoming: Record<string, Record<string, string>> | undefined): void {
+  if (!incoming) return;
+  for (const [col, idMap] of Object.entries(incoming)) {
+    if (!idMap || typeof idMap !== 'object') continue;
+    if (!pendingTombstones[col]) pendingTombstones[col] = {};
+    Object.assign(pendingTombstones[col], idMap);
+  }
+}
+
+export function clearPendingTombstones(sent?: Record<string, Record<string, string>>): void {
+  if (!sent) {
+    pendingTombstones = {};
+    return;
+  }
+  for (const [col, idMap] of Object.entries(sent)) {
+    if (!pendingTombstones[col]) continue;
+    for (const id of Object.keys(idMap || {})) {
+      delete pendingTombstones[col][id];
+    }
+    if (Object.keys(pendingTombstones[col]).length === 0) {
+      delete pendingTombstones[col];
+    }
+  }
 }
 
 export function subscribeDbChange(listener: () => void): () => void {
@@ -300,12 +337,29 @@ export function subscribeDbChange(listener: () => void): () => void {
   };
 }
 
+export function subscribeRemoteSync(listener: () => void): () => void {
+  remoteSyncListeners.add(listener);
+  return () => {
+    remoteSyncListeners.delete(listener);
+  };
+}
+
 function notifyDbListeners(): void {
   dbChangeListeners.forEach((fn) => {
     try {
       fn();
     } catch {
       // keep store notifications resilient
+    }
+  });
+}
+
+function notifyRemoteSyncListeners(): void {
+  remoteSyncListeners.forEach((fn) => {
+    try {
+      fn();
+    } catch {
+      // keep listener notifications resilient
     }
   });
 }
@@ -360,6 +414,7 @@ export function replaceDbFromServer(db: HmsDatabase): void {
   getStorageAdapter().setItem(DB_STORAGE_KEY, JSON.stringify(db));
   broadcastOpdSync();
   notifyDbListeners();
+  notifyRemoteSyncListeners();
 }
 
 export function resetDbToSeed(): HmsDatabase {

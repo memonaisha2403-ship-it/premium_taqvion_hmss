@@ -1,6 +1,11 @@
 import { create } from 'zustand';
 import { api } from '../api';
-import { flushSyncNow, pullServerSnapshot, syncLocalChangesToServerNow } from '../api/cloudSync';
+import {
+  flushSyncNow,
+  startAuthenticatedCloudSync,
+  stopAuthenticatedCloudSync,
+  syncLocalChangesToServerNow,
+} from '../api/cloudSync';
 import { saveStoredSession } from '../api/store';
 import type { LanguageCode, PermissionCode, SessionContext } from '../types/auth';
 
@@ -53,8 +58,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
             sessionToken: body.accessToken ?? body.session.sessionToken,
           };
           saveStoredSession(session);
-          // Refresh client snapshot so newly provisioned tenant/roles are present locally
-          await pullServerSnapshot(false);
+          // Connect authenticated SSE + pull authoritative tenant-scoped server snapshot
+          await startAuthenticatedCloudSync(session.sessionToken);
           set({ session });
           return session;
         }
@@ -99,7 +104,18 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   logout: (reason) => {
-    api.auth.logout(get().session, reason);
+    const current = get().session;
+    const token = current?.sessionToken;
+    api.auth.logout(current, reason);
+    if (token && typeof window !== 'undefined' && navigator.onLine) {
+      void flushSyncNow().finally(() => {
+        void fetch('/api/v1/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        }).catch(() => {});
+      });
+    }
+    stopAuthenticatedCloudSync();
     set({ session: null });
   },
 
