@@ -1,4 +1,6 @@
-import { Pool } from 'pg';
+import pg from 'pg';
+
+const { Pool } = pg;
 
 export interface PgStateBundle {
   db: unknown;
@@ -6,26 +8,35 @@ export interface PgStateBundle {
   meta: Record<string, unknown>;
 }
 
-const connectionString = (
-  process.env.DATABASE_URL ||
-  process.env.POSTGRES_URL ||
-  process.env.POSTGRES_PRISMA_URL ||
-  ''
-).trim();
+function getConnectionString(): string {
+  return (
+    process.env.DATABASE_URL ||
+    process.env.POSTGRES_URL ||
+    process.env.POSTGRES_PRISMA_URL ||
+    process.env.NEON_DATABASE_URL ||
+    ''
+  ).trim();
+}
 
-let pool: Pool | null = null;
+let pool: InstanceType<typeof Pool> | null = null;
+let poolConnStr = '';
 let schemaReady = false;
 
 export function isPgEnabled(): boolean {
-  return Boolean(connectionString);
+  return Boolean(getConnectionString());
 }
 
-function getPool(): Pool {
-  if (!pool) {
+function getPool(): InstanceType<typeof Pool> {
+  const conn = getConnectionString();
+  if (!pool || poolConnStr !== conn) {
+    poolConnStr = conn;
+    schemaReady = false;
     const isLocal =
-      connectionString.includes('localhost') || connectionString.includes('127.0.0.1');
+      conn.includes('localhost') ||
+      conn.includes('127.0.0.1') ||
+      conn.includes('sslmode=disable');
     pool = new Pool({
-      connectionString,
+      connectionString: conn,
       max: 3,
       idleTimeoutMillis: 10_000,
       connectionTimeoutMillis: 10_000,

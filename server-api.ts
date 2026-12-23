@@ -76,12 +76,21 @@ function writeFileAtomic(targetPath: string, content: string): void {
   if (!resolved.startsWith(DATA_DIR + path.sep)) {
     throw new Error('Refusing write outside data directory.');
   }
-  const tmpPath = `${resolved}.tmp-${process.pid}-${Date.now()}`;
-  fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmpPath, resolved);
   if (resolved === DB_FILE) markPgDirty('db');
   else if (resolved === CREDS_FILE) markPgDirty('creds');
   else if (resolved === META_FILE) markPgDirty('meta');
+
+  try {
+    fs.mkdirSync(path.dirname(resolved), { recursive: true });
+    const tmpPath = `${resolved}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, resolved);
+  } catch (err) {
+    // When PostgreSQL is enabled, it is the authoritative store — don't fail a serverless request on /tmp disk errors
+    if (!isPgEnabled()) {
+      throw err;
+    }
+  }
 }
 
 function hashPasswordScrypt(password: string, salt?: string): { salt: string; hash: string } {
@@ -417,6 +426,9 @@ function createBackupSnapshot(prefix: 'auto' | 'manual' | 'pre-migration' = 'aut
   checksum: string;
   createdAt: string;
 } | null {
+  if (IS_VERCEL && prefix === 'auto') {
+    return null;
+  }
   const now = Date.now();
   if (!force && prefix === 'auto' && now - lastAutoBackupRunMs < AUTO_BACKUP_MIN_INTERVAL_MS) {
     return null;
@@ -529,6 +541,11 @@ function loadServerState(): void {
 
 async function ensurePgStateLoaded(forceCheck = true): Promise<void> {
   if (!isPgEnabled()) return;
+  try {
+    ensureDataDirs();
+  } catch {
+    // Ignore read-only/ephemeral disk errors when Postgres is authoritative
+  }
   if (!process.env.JWT_SECRET) {
     TOKEN_SECRET = await loadOrCreatePgSecret('jwt_secret', TOKEN_SECRET);
   }
