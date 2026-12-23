@@ -49,6 +49,7 @@ export function LoginPage() {
   // Server-provided hospital-only demo accounts (no Platform Super Admin, no passwords exposed)
   const [demoAccounts, setDemoAccounts] = useState<PublicDemoAccount[]>([]);
   const [founderLabelEmail, setFounderLabelEmail] = useState('taqvion91@gmail.com');
+  const [backendOffline, setBackendOffline] = useState(false);
 
   // Patient Portal OTP state
   const [otpMobile, setOtpMobile] = useState('');
@@ -58,9 +59,18 @@ export function LoginPage() {
   useEffect(() => {
     let active = true;
     fetch('/api/v1/auth/founder-status', { cache: 'no-store' })
-      .then((res) => (res.ok ? res.json() : null))
+      .then(async (res) => {
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json')) {
+          if (active) setBackendOffline(true);
+          return null;
+        }
+        return (await res.json()) as FounderStatus;
+      })
       .then((data: FounderStatus | null) => {
-        if (active && data && typeof data.needsSetup === 'boolean') {
+        if (!active || !data) return;
+        if (typeof data.needsSetup === 'boolean') {
+          setBackendOffline(false);
           setFounderStatus(data);
           if (data.founderEmail) {
             setFounderLabelEmail(data.founderEmail);
@@ -68,18 +78,31 @@ export function LoginPage() {
         }
       })
       .catch(() => {
-        // Ignore when offline
+        if (active) setBackendOffline(true);
       });
 
     fetch('/api/v1/auth/demo-accounts', { cache: 'no-store' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { accounts?: PublicDemoAccount[]; founderEmail?: string } | null) => {
+      .then(async (res) => {
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json')) return null;
+        return (await res.json()) as { accounts?: PublicDemoAccount[]; founderEmail?: string };
+      })
+      .then((data) => {
         if (!active) return;
         if (data?.accounts && Array.isArray(data.accounts)) {
           setDemoAccounts(data.accounts);
           if (data.founderEmail) {
             setFounderLabelEmail(data.founderEmail);
           }
+        } else {
+          const fallback = api.auth.listDemoAccounts().map((a) => ({
+            userId: a.userId,
+            fullName: a.fullName,
+            email: a.email,
+            roleLabel: a.roleLabel,
+            tenantName: a.tenantName,
+          }));
+          setDemoAccounts(fallback);
         }
       })
       .catch(() => {
@@ -264,6 +287,13 @@ export function LoginPage() {
                 ? `No initial founder password is configured on the server yet. Set a strong password (min 10 characters) for ${founderStatus?.founderEmail}. This setup locks immediately after completion.`
                 : 'Enter your registered 10-digit mobile number to receive a one-time verification code.'}
           </p>
+
+          {backendOffline && (
+            <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-900">
+              <strong className="block font-semibold">Backend server not connected</strong>
+              This URL is only serving the frontend screens. To sign in and sync data across devices, deploy the backend server (for example on Render, Railway, or Cloud Run) and connect <span className="font-mono">/api/v1</span>.
+            </div>
+          )}
 
           {authError && (
             <div className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-800">
