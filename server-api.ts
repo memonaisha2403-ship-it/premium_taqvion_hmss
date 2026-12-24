@@ -18,9 +18,31 @@ const CREDS_FILE = path.resolve(DATA_DIR, 'taqvion_server_creds.json');
 const META_FILE = path.resolve(DATA_DIR, 'taqvion_server_meta.json');
 const INTEGRATIONS_FILE = path.resolve(DATA_DIR, 'taqvion_server_integrations.json');
 
-const FOUNDER_EMAIL = (process.env.FOUNDER_EMAIL || 'taqvion91@gmail.com').trim().toLowerCase();
 const FOUNDER_USER_ID = 'usr-founder-super';
 const FOUNDER_MEMBERSHIP_ID = 'mem-founder-super';
+const FOUNDER_USERNAME = 'taqvion.founder';
+let warnedShortFounderPassword = false;
+
+function normalizeEnvValue(raw: string | undefined): string {
+  if (typeof raw !== 'string') return '';
+  let value = raw.trim();
+  if (
+    value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
+  ) {
+    value = value.slice(1, -1).trim();
+  }
+  return value;
+}
+
+function getFounderEmail(): string {
+  const configured = normalizeEnvValue(process.env.FOUNDER_EMAIL).toLowerCase();
+  return configured || 'taqvion91@gmail.com';
+}
+
+function getFounderInitialPassword(): string {
+  return normalizeEnvValue(process.env.FOUNDER_INITIAL_PASSWORD);
+}
 
 interface ServerCredEntry {
   userId: string;
@@ -101,11 +123,23 @@ function hashPasswordScrypt(password: string, salt?: string): { salt: string; ha
   return { salt: usedSalt, hash: derived };
 }
 
+function isValidCredEntry(entry: ServerCredEntry | undefined | null): entry is ServerCredEntry {
+  if (!entry || typeof entry.salt !== 'string' || typeof entry.hash !== 'string') return false;
+  return entry.salt.length >= 16 && /^[0-9a-f]{128}$/i.test(entry.hash);
+}
+
 function verifyPasswordScrypt(password: string, salt: string, storedHash: string): boolean {
-  const derived = crypto.scryptSync(password, salt, 64);
-  const expected = Buffer.from(storedHash, 'hex');
-  if (derived.length !== expected.length) return false;
-  return crypto.timingSafeEqual(derived, expected);
+  if (typeof password !== 'string' || password.length === 0) return false;
+  if (typeof salt !== 'string' || salt.length === 0) return false;
+  if (typeof storedHash !== 'string' || !/^[0-9a-f]{128}$/i.test(storedHash)) return false;
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(storedHash, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
 }
 
 function signToken(payload: Record<string, unknown>): { token: string; jti: string; exp: number } {
@@ -244,17 +278,18 @@ function isFounderAccount(u: { id?: string; email?: string; isSuperAdmin?: boole
   return (
     u.id === FOUNDER_USER_ID &&
     typeof u.email === 'string' &&
-    u.email.trim().toLowerCase() === FOUNDER_EMAIL &&
+    u.email.trim().toLowerCase() === getFounderEmail() &&
     Boolean(u.isSuperAdmin)
   );
 }
 
 function syncCredsFromUsers(users: HmsDatabase['users']): void {
+  const founderEmail = getFounderEmail();
   let changed = false;
   for (const u of users) {
     const normEmail = u.email.trim().toLowerCase();
     // Never auto-provision or overwrite the private founder account from client sync payloads
-    if (u.id === FOUNDER_USER_ID || normEmail === FOUNDER_EMAIL || u.isSuperAdmin) {
+    if (u.id === FOUNDER_USER_ID || normEmail === founderEmail || u.isSuperAdmin) {
       continue;
     }
     // Never keep active credentials for legacy demo super admin
@@ -298,74 +333,90 @@ function syncCredsFromUsers(users: HmsDatabase['users']): void {
 
 function reconcileFounderAccount(): boolean {
   const ts = new Date().toISOString();
+  const founderEmail = getFounderEmail();
   let dbChanged = false;
   let credsChanged = false;
 
   // Ensure platform super_admin role exists
   if (!serverDb.roles.some((r) => r.id === 'role-platform-super' && r.deletedAt === null)) {
-    const template = buildSeedDatabase().roles.find((r) => r.id === 'role-platform-super');
-    if (template) {
-      serverDb.roles.push(template);
+    const existingSuperRole = serverDb.roles.find((r) => r.id === 'role-platform-super');
+    if (existingSuperRole) {
+      existingSuperRole.deletedAt = null;
+      existingSuperRole.code = 'super_admin';
+      existingSuperRole.version = (existingSuperRole.version || 1) + 1;
+      existingSuperRole.updatedAt = ts;
       dbChanged = true;
-    }
-  }
-
-  // Demote and deactivate legacy demo super admin and any unauthorized super_admin accounts
-  for (const u of serverDb.users) {
-    const normEmail = u.email.trim().toLowerCase();
-    const isLegacyDemoSuper = u.id === 'usr-super' || normEmail === 'superadmin@taqvion.ai';
-    const isUnauthorizedSuper = u.isSuperAdmin && !(u.id === FOUNDER_USER_ID && normEmail === FOUNDER_EMAIL);
-    if (isLegacyDemoSuper || isUnauthorizedSuper) {
-      if (u.isSuperAdmin || u.isActive || u.isDemoAccount || u.passwordDemo !== '__SERVER_MANAGED__') {
-        u.isSuperAdmin = false;
-        u.isActive = false;
-        u.isDemoAccount = false;
-        u.passwordDemo = '__SERVER_MANAGED__';
-        u.version = (u.version || 1) + 1;
-        u.updatedAt = ts;
+    } else {
+      const template = buildSeedDatabase().roles.find((r) => r.id === 'role-platform-super');
+      if (template) {
+        serverDb.roles.push(template);
         dbChanged = true;
       }
-      if (serverCreds[u.id]) {
-        delete serverCreds[u.id];
-        credsChanged = true;
-      }
-      for (const m of serverDb.memberships) {
-        if (m.userId === u.id && (m.isActive || m.status !== 'revoked')) {
-          m.isActive = false;
-          m.status = 'revoked';
-          m.revokedAt = ts;
-          m.revokedReason = 'Legacy demo super admin access revoked';
-          m.version = (m.version || 1) + 1;
-          m.updatedAt = ts;
-          dbChanged = true;
-        }
-      }
     }
   }
 
-  // Ensure the single permanent founder account exists
+  // Deduplicate any duplicate records carrying FOUNDER_USER_ID (keep the first canonical record)
+  let seenFounderId = false;
+  const dedupedUsers = serverDb.users.filter((u) => {
+    if (u.id !== FOUNDER_USER_ID) return true;
+    if (!seenFounderId) {
+      seenFounderId = true;
+      return true;
+    }
+    dbChanged = true;
+    return false;
+  });
+  if (dedupedUsers.length !== serverDb.users.length) {
+    serverDb.users = dedupedUsers;
+  }
+
+  // Ensure the single permanent founder account exists (restore if soft-deleted)
   let founder = serverDb.users.find((u) => u.id === FOUNDER_USER_ID);
   if (!founder) {
-    // Also check if an existing record already uses FOUNDER_EMAIL
-    const byEmail = serverDb.users.find((u) => u.email.trim().toLowerCase() === FOUNDER_EMAIL && u.deletedAt === null);
+    // Also check if an existing record already uses founderEmail
+    const byEmail = serverDb.users.find(
+      (u) => u.email.trim().toLowerCase() === founderEmail && u.deletedAt === null
+    );
     if (byEmail) {
+      const previousId = byEmail.id;
       founder = byEmail;
       founder.id = FOUNDER_USER_ID;
       founder.tenantId = 'platform';
+      founder.email = founderEmail;
+      founder.username = founder.username || FOUNDER_USERNAME;
       founder.isSuperAdmin = true;
       founder.isActive = true;
       founder.isDemoAccount = false;
       founder.passwordDemo = '__SERVER_MANAGED__';
+      founder.deletedAt = null;
       founder.version = (founder.version || 1) + 1;
       founder.updatedAt = ts;
+      if (previousId && previousId !== FOUNDER_USER_ID) {
+        const oldCred = serverCreds[previousId];
+        if (!isValidCredEntry(serverCreds[FOUNDER_USER_ID]) && isValidCredEntry(oldCred)) {
+          serverCreds[FOUNDER_USER_ID] = { ...oldCred, userId: FOUNDER_USER_ID, email: founderEmail };
+          credsChanged = true;
+        }
+        if (serverCreds[previousId]) {
+          delete serverCreds[previousId];
+          credsChanged = true;
+        }
+        for (const m of serverDb.memberships) {
+          if (m.userId === previousId) {
+            m.userId = FOUNDER_USER_ID;
+            m.updatedAt = ts;
+            m.version = (m.version || 1) + 1;
+          }
+        }
+      }
       dbChanged = true;
     } else {
       founder = {
         id: FOUNDER_USER_ID,
         tenantId: 'platform',
         fullName: 'TAQVION Founder',
-        email: FOUNDER_EMAIL,
-        username: 'taqvion.founder',
+        email: founderEmail,
+        username: FOUNDER_USERNAME,
         mobile: '9900000000',
         passwordDemo: '__SERVER_MANAGED__',
         designation: 'Founder & Platform Super Admin',
@@ -385,17 +436,20 @@ function reconcileFounderAccount(): boolean {
     }
   } else {
     if (
-      founder.email.trim().toLowerCase() !== FOUNDER_EMAIL ||
+      founder.email.trim().toLowerCase() !== founderEmail ||
+      founder.tenantId !== 'platform' ||
       !founder.isSuperAdmin ||
       !founder.isActive ||
       founder.isDemoAccount ||
+      founder.deletedAt !== null ||
       founder.passwordDemo !== '__SERVER_MANAGED__'
     ) {
-      founder.email = FOUNDER_EMAIL;
+      founder.email = founderEmail;
       founder.tenantId = 'platform';
       founder.isSuperAdmin = true;
       founder.isActive = true;
       founder.isDemoAccount = false;
+      founder.deletedAt = null;
       founder.passwordDemo = '__SERVER_MANAGED__';
       founder.version = (founder.version || 1) + 1;
       founder.updatedAt = ts;
@@ -403,7 +457,44 @@ function reconcileFounderAccount(): boolean {
     }
   }
 
-  // Ensure founder active platform membership exists
+  // Demote and deactivate legacy demo super admin, unauthorized super_admin accounts, and duplicate founder-email records
+  for (const u of serverDb.users) {
+    if (u.id === FOUNDER_USER_ID) continue;
+    const normEmail = u.email.trim().toLowerCase();
+    const isLegacyDemoSuper = u.id === 'usr-super' || normEmail === 'superadmin@taqvion.ai';
+    const isDuplicateFounderEmail = normEmail === founderEmail;
+    const isUnauthorizedSuper = Boolean(u.isSuperAdmin);
+    if (isLegacyDemoSuper || isDuplicateFounderEmail || isUnauthorizedSuper) {
+      if (u.isSuperAdmin || u.isActive || u.isDemoAccount || u.passwordDemo !== '__SERVER_MANAGED__') {
+        u.isSuperAdmin = false;
+        u.isActive = false;
+        u.isDemoAccount = false;
+        u.passwordDemo = '__SERVER_MANAGED__';
+        u.version = (u.version || 1) + 1;
+        u.updatedAt = ts;
+        dbChanged = true;
+      }
+      if (serverCreds[u.id]) {
+        delete serverCreds[u.id];
+        credsChanged = true;
+      }
+      for (const m of serverDb.memberships) {
+        if (m.userId === u.id && (m.isActive || m.status !== 'revoked')) {
+          m.isActive = false;
+          m.status = 'revoked';
+          m.revokedAt = ts;
+          m.revokedReason = isDuplicateFounderEmail
+            ? 'Duplicate founder email account revoked'
+            : 'Legacy demo super admin access revoked';
+          m.version = (m.version || 1) + 1;
+          m.updatedAt = ts;
+          dbChanged = true;
+        }
+      }
+    }
+  }
+
+  // Ensure founder active platform membership exists (restore if soft-deleted or inactive)
   let founderMem = serverDb.memberships.find((m) => m.id === FOUNDER_MEMBERSHIP_ID);
   if (!founderMem) {
     founderMem = {
@@ -425,25 +516,54 @@ function reconcileFounderAccount(): boolean {
     };
     serverDb.memberships.unshift(founderMem);
     dbChanged = true;
-  } else if (!founderMem.isActive || founderMem.status === 'revoked' || founderMem.userId !== FOUNDER_USER_ID || !founderMem.roleIds.includes('role-platform-super')) {
+  } else if (
+    founderMem.deletedAt !== null ||
+    !founderMem.isActive ||
+    founderMem.status === 'inactive' ||
+    founderMem.status === 'revoked' ||
+    founderMem.userId !== FOUNDER_USER_ID ||
+    founderMem.tenantId !== 'platform' ||
+    !founderMem.roleIds.includes('role-platform-super')
+  ) {
+    founderMem.tenantId = 'platform';
     founderMem.userId = FOUNDER_USER_ID;
+    founderMem.hospitalId = 'platform';
+    founderMem.branchId = 'platform';
+    founderMem.allowedBranchIds = ['platform'];
     founderMem.isActive = true;
     founderMem.status = 'active';
+    founderMem.deletedAt = null;
     founderMem.roleIds = ['role-platform-super'];
     founderMem.version = (founderMem.version || 1) + 1;
     founderMem.updatedAt = ts;
     dbChanged = true;
   }
 
-  // Hash FOUNDER_INITIAL_PASSWORD from server-only env secret if provided and not yet overridden by a manual password change
-  const envFounderPassword = process.env.FOUNDER_INITIAL_PASSWORD || '';
+  // Discard corrupt founder credential entries so env secret or first-time setup can recover cleanly
+  const existingCred = serverCreds[FOUNDER_USER_ID];
+  if (existingCred && !isValidCredEntry(existingCred)) {
+    delete serverCreds[FOUNDER_USER_ID];
+    credsChanged = true;
+  }
+
+  // Hash FOUNDER_INITIAL_PASSWORD from server-only env secret if provided.
+  // Never overwrite a password intentionally changed in-app ('changed') or claimed via one-time setup ('setup').
+  const envFounderPassword = getFounderInitialPassword();
+  const currentCred = serverCreds[FOUNDER_USER_ID];
   if (envFounderPassword.length >= 8) {
-    const existingCred = serverCreds[FOUNDER_USER_ID];
-    if (!existingCred || (existingCred.source === 'env' && !verifyPasswordScrypt(envFounderPassword, existingCred.salt, existingCred.hash))) {
+    const canSyncFromEnv =
+      !currentCred ||
+      currentCred.source === 'env' ||
+      (currentCred.source !== 'changed' && currentCred.source !== 'setup');
+
+    if (
+      !currentCred ||
+      (canSyncFromEnv && !verifyPasswordScrypt(envFounderPassword, currentCred.salt, currentCred.hash))
+    ) {
       const { salt, hash } = hashPasswordScrypt(envFounderPassword);
       serverCreds[FOUNDER_USER_ID] = {
         userId: FOUNDER_USER_ID,
-        email: FOUNDER_EMAIL,
+        email: founderEmail,
         salt,
         hash,
         source: 'env',
@@ -453,6 +573,22 @@ function reconcileFounderAccount(): boolean {
       founder.passwordResetRequired = true;
       founder.updatedAt = ts;
       dbChanged = true;
+    } else if (currentCred.email !== founderEmail) {
+      currentCred.email = founderEmail;
+      currentCred.updatedAt = ts;
+      credsChanged = true;
+    }
+  } else {
+    if (envFounderPassword.length > 0 && !warnedShortFounderPassword) {
+      warnedShortFounderPassword = true;
+      console.warn(
+        '[taqvion] FOUNDER_INITIAL_PASSWORD is set but shorter than 8 characters; founder password was not initialized.'
+      );
+    }
+    if (currentCred && currentCred.email !== founderEmail) {
+      currentCred.email = founderEmail;
+      currentCred.updatedAt = ts;
+      credsChanged = true;
     }
   }
 
@@ -578,6 +714,8 @@ function loadServerState(): void {
     } catch {
       serverCreds = {};
     }
+  } else {
+    serverCreds = {};
   }
   if (fs.existsSync(INTEGRATIONS_FILE)) {
     try {
@@ -696,6 +834,12 @@ async function ensurePgStateLoaded(forceCheck = true): Promise<void> {
             tombstones: m.tombstones && typeof m.tombstones === 'object' ? m.tombstones : {},
           };
           pgLastCredsUpdatedAt = info.credsUpdatedAt ?? pgLastCredsUpdatedAt;
+          const reconciled = reconcileFounderAccount();
+          if (reconciled) {
+            await flushPgWrites();
+            const refreshed = await getPgMetaRevision();
+            pgLastCredsUpdatedAt = refreshed?.credsUpdatedAt ?? pgLastCredsUpdatedAt;
+          }
         }
       }
     }
@@ -927,7 +1071,7 @@ function recordBelongsToAllowedTenants(
       row.id !== FOUNDER_USER_ID &&
       row.id !== 'usr-super' &&
       !row.isSuperAdmin &&
-      (typeof row.email !== 'string' || row.email.trim().toLowerCase() !== FOUNDER_EMAIL);
+      (typeof row.email !== 'string' || row.email.trim().toLowerCase() !== getFounderEmail());
     return tidOk && notFounder;
   }
   if (collection === 'memberships') {
@@ -1205,18 +1349,20 @@ export async function createApiApp(): Promise<express.Express> {
     });
 
     app.get('/api/v1/auth/founder-status', (_req, res) => {
-      const envSet = Boolean((process.env.FOUNDER_INITIAL_PASSWORD || '').length >= 8);
-      const hasCred = Boolean(serverCreds[FOUNDER_USER_ID]);
+      const founderEmail = getFounderEmail();
+      const envSet = getFounderInitialPassword().length >= 8;
+      const hasCred = isValidCredEntry(serverCreds[FOUNDER_USER_ID]);
       res.json({
         needsSetup: !envSet && !hasCred,
-        founderEmail: FOUNDER_EMAIL,
+        founderEmail,
         storageMode: getStorageMode(),
       });
     });
 
     app.post('/api/v1/auth/founder-setup', (req, res) => {
-      const envSet = Boolean((process.env.FOUNDER_INITIAL_PASSWORD || '').length >= 8);
-      if (envSet || serverCreds[FOUNDER_USER_ID]) {
+      const founderEmail = getFounderEmail();
+      const envSet = getFounderInitialPassword().length >= 8;
+      if (envSet || isValidCredEntry(serverCreds[FOUNDER_USER_ID])) {
         res.status(409).json({
           code: 'ALREADY_CONFIGURED',
           message: 'Founder account is already configured. Please sign in normally.',
@@ -1225,7 +1371,7 @@ export async function createApiApp(): Promise<express.Express> {
       }
       const email = String(req.body?.email || '').trim().toLowerCase();
       const password = String(req.body?.password || '');
-      if (email !== FOUNDER_EMAIL) {
+      if (email !== founderEmail) {
         res.status(403).json({
           code: 'FORBIDDEN',
           message: 'Only the authorized TAQVION founder email can complete initial setup.',
@@ -1253,7 +1399,7 @@ export async function createApiApp(): Promise<express.Express> {
       const { salt, hash } = hashPasswordScrypt(password);
       serverCreds[FOUNDER_USER_ID] = {
         userId: FOUNDER_USER_ID,
-        email: FOUNDER_EMAIL,
+        email: founderEmail,
         salt,
         hash,
         source: 'setup',
@@ -1333,6 +1479,12 @@ export async function createApiApp(): Promise<express.Express> {
         return;
       }
 
+      const founderEmail = getFounderEmail();
+      const isFounderAttempt = identifier === founderEmail || identifier === FOUNDER_USERNAME;
+      if (isFounderAttempt) {
+        reconcileFounderAccount();
+      }
+
       const candidates = serverDb.users
         .filter(
           (u) =>
@@ -1357,15 +1509,14 @@ export async function createApiApp(): Promise<express.Express> {
         return;
       }
 
-      // If identifier is FOUNDER_EMAIL, only accept the real founder account (never a stale duplicate)
-      const scannable =
-        identifier === FOUNDER_EMAIL
-          ? candidates.filter((u) => u.id === FOUNDER_USER_ID)
-          : candidates;
+      // If identifier is FOUNDER_EMAIL or FOUNDER_USERNAME, only accept the real founder account (never a stale duplicate)
+      const scannable = isFounderAttempt
+        ? candidates.filter((u) => u.id === FOUNDER_USER_ID)
+        : candidates;
 
       const matchedUsers = scannable.filter((u) => {
         const cred = serverCreds[u.id];
-        return cred ? verifyPasswordScrypt(password, cred.salt, cred.hash) : false;
+        return isValidCredEntry(cred) ? verifyPasswordScrypt(password, cred.salt, cred.hash) : false;
       });
 
       const user = matchedUsers.find((u) => u.isActive) ?? matchedUsers[0];
@@ -1493,7 +1644,7 @@ export async function createApiApp(): Promise<express.Express> {
       if (u.deletedAt !== null || !u.isActive || !u.isDemoAccount) return false;
       if (u.isSuperAdmin || isFounderAccount(u)) return false;
       const normEmail = u.email.trim().toLowerCase();
-      if (normEmail === FOUNDER_EMAIL || normEmail === 'superadmin@taqvion.ai') return false;
+      if (normEmail === getFounderEmail() || normEmail === 'superadmin@taqvion.ai') return false;
       if (u.tenantId === 'platform') return false;
       return true;
     };
@@ -1533,7 +1684,7 @@ export async function createApiApp(): Promise<express.Express> {
       res.json({
         accounts,
         founderLocked: true,
-        founderEmail: FOUNDER_EMAIL,
+        founderEmail: getFounderEmail(),
       });
     });
 
@@ -1544,7 +1695,7 @@ export async function createApiApp(): Promise<express.Express> {
         return;
       }
 
-      if (email === FOUNDER_EMAIL || email === 'superadmin@taqvion.ai') {
+      if (email === getFounderEmail() || email === 'superadmin@taqvion.ai') {
         res.status(403).json({
           code: 'FOUNDER_LOCKED',
           message: 'Platform Super Admin is locked. Sign in with your founder email and password.',
@@ -1891,7 +2042,7 @@ export async function createApiApp(): Promise<express.Express> {
             ? (value as HmsDatabase['users']).map((u) => {
                 const prev = u?.id ? existingUsersById.get(u.id) : undefined;
                 // Protect founder and block client-driven privilege escalation to super_admin
-                const safeSuper = u.id === FOUNDER_USER_ID && u.email.trim().toLowerCase() === FOUNDER_EMAIL
+                const safeSuper = u.id === FOUNDER_USER_ID && u.email.trim().toLowerCase() === getFounderEmail()
                   ? true
                   : false;
                 const sanitizedIncoming = {
@@ -2115,7 +2266,7 @@ export async function createApiApp(): Promise<express.Express> {
                 }
                 const sanitized = {
                   ...u,
-                  isSuperAdmin: u.id === FOUNDER_USER_ID && u.email.trim().toLowerCase() === FOUNDER_EMAIL,
+                  isSuperAdmin: u.id === FOUNDER_USER_ID && u.email.trim().toLowerCase() === getFounderEmail(),
                 };
                 if (u.passwordDemo === '__SERVER_MANAGED__' && prev && prev.passwordDemo !== '__SERVER_MANAGED__') {
                   return { ...sanitized, passwordDemo: prev.passwordDemo };
