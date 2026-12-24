@@ -1,3 +1,3 @@
-import type { Express } from 'express';
-
-export function createApiApp(): Promise<Express>;
+declare module './_server.mjs' {
+  export function createApiApp(): Promise<(req: unknown, res: unknown) => void>;
+}

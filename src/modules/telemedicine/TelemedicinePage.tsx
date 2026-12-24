@@ -6,6 +6,7 @@ import {
   CalendarPlus,
   Clock,
   CreditCard,
+  ExternalLink,
   PauseCircle,
   PlayCircle,
   Plus,
@@ -16,6 +17,7 @@ import {
   Users,
   Video,
 } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import { api } from '../../api';
 import { flushSyncNow, syncLocalChangesToServerNow } from '../../api/cloudSync';
 import { useAuthStore } from '../../store/useAuthStore';
@@ -25,6 +27,7 @@ import type { DayOfWeek, ScheduleSession } from '../../types/opd';
 import type { DrugScheduleClass } from '../../types/pharmacy';
 import type { TeleconsultSchedule } from '../../types/telemedicine';
 import { formatINR, formatISTDateTime } from '../../utils/format';
+import { HospitalBrandMark } from '../../components/common/HospitalBrandMark';
 import { Button, ErrorState, Input, Modal, Select, StatusChip } from '../../components/ui';
 import { TelemedicineRoomModal } from './TelemedicineRoomModal';
 
@@ -377,20 +380,24 @@ export function TelemedicinePage() {
     <div className="space-y-6">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-bold text-[#020B2D] flex items-center gap-2">
-            <Video className="h-5 w-5 text-[#020B2D]" />
-            Telemedicine Video Consultation Hub
-          </h1>
+        <div className="space-y-1">
+          <HospitalBrandMark size="sm" subtitle="Telemedicine Video Consultation Hub" />
           <p className="text-xs text-slate-600">
-            Dedicated teleconsultation schedules &amp; fees · Pre-consult consent &amp; identity check · Dual-consent recording gate · Mock WebRTC room
+            Dedicated teleconsultation schedules &amp; fees · Google Calendar &amp; Meet integration · Dual-consent recording gate · Pluggable WebRTC-ready room
           </p>
         </div>
-        {can('telemedicine.create') && (
-          <Button variant="primary" leftIcon={<CalendarPlus className="h-4 w-4" />} onClick={() => setTab('book')}>
-            Book Teleconsultation
-          </Button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <Link to="/waiting-room">
+            <Button variant="outline" leftIcon={<Users className="h-4 w-4" />}>
+              Digital Waiting Room
+            </Button>
+          </Link>
+          {can('telemedicine.create') && (
+            <Button variant="primary" leftIcon={<CalendarPlus className="h-4 w-4" />} onClick={() => setTab('book')}>
+              Book Teleconsultation
+            </Button>
+          )}
+        </div>
       </div>
 
       {/* Reports & Telemetry Summary */}
@@ -519,11 +526,22 @@ export function TelemedicinePage() {
                             {tc.scheduledDate} · {tc.slotTime} · <strong>{tc.doctorName}</strong> ({tc.departmentName}) ·{' '}
                             {tc.chiefComplaint}
                           </div>
-                          <div className="text-[11px] text-slate-500 flex flex-wrap gap-3">
+                          <div className="text-[11px] text-slate-500 flex flex-wrap gap-3 items-center">
                             <span>Consent: {tc.preConsultConsent ? `Accepted (${tc.preConsultConsent.language.toUpperCase()})` : 'Pending'}</span>
                             <span>ID Check: {tc.identityCheck ? 'Confirmed' : 'Pending'}</span>
                             <span>Recording: {tc.recordingEnabled ? 'ON' : 'OFF (Default)'}</span>
                             {tc.durationMinutes ? <span>Duration: {tc.durationMinutes}m</span> : null}
+                            {tc.meetingUrl && (
+                              <a
+                                href={tc.meetingUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:underline"
+                              >
+                                <ExternalLink className="h-3 w-3" />
+                                Google Meet Ready
+                              </a>
+                            )}
                           </div>
                         </div>
 

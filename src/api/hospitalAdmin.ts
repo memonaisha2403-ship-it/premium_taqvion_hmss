@@ -45,7 +45,7 @@ export const hospitalAdminApi = {
   updateHospital(
     session: SessionContext,
     hospitalId: string,
-    patch: Partial<Pick<Hospital, 'name' | 'registrationNumber' | 'gstin' | 'phone' | 'email' | 'address'>>
+    patch: Partial<Pick<Hospital, 'name' | 'registrationNumber' | 'gstin' | 'phone' | 'email' | 'website' | 'address'>>
   ): Hospital {
     const db = getDb();
     requirePermission(db, session, 'hospitals.update', 'hospitals');
@@ -58,6 +58,9 @@ export const hospitalAdminApi = {
       updatedAt: nowISO(),
       updatedBy: session.userId,
     });
+    if (patch.website !== undefined && hosp.letterhead) {
+      hosp.letterhead = { ...hosp.letterhead, website: patch.website };
+    }
     recordAudit(db, session, {
       action: 'update',
       resource: 'hospitals',

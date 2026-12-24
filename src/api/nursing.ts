@@ -10,6 +10,13 @@ import type {
   NursingRiskAssessment,
   SbarHandover,
 } from '../types/ipd';
+import type {
+  NursingNoteCategory,
+  NursingNoteEntry,
+  NursingTaskEntry,
+  NursingTaskPriority,
+  NursingTaskStatus,
+} from '../types/integrations';
 import { generateId, getDb, persistDb } from './store';
 import { assertTenantScope, filterTenantRecords, recordAudit, requirePermission } from './guard';
 import { nowISO } from '../utils/format';
@@ -18,16 +25,18 @@ export const nursingApi = {
   getWardDashboard(session: SessionContext, dateStr = new Date().toISOString().slice(0, 10)) {
     const db = getDb();
     requirePermission(db, session, 'ipd.view', 'ipd');
-    const branchBeds = filterTenantRecords(session, db.beds).filter((b) => b.branchId === session.branchId);
-    const activeAdmissions = filterTenantRecords(session, db.ipdAdmissions).filter(
-      (a) => a.branchId === session.branchId && a.status !== 'discharged'
+    const branchBeds = filterTenantRecords(session, db.beds || []).filter((b) =>
+      session.branchId ? b.branchId === session.branchId : true
+    );
+    const activeAdmissions = filterTenantRecords(session, db.ipdAdmissions || []).filter(
+      (a) => (session.branchId ? a.branchId === session.branchId : true) && a.status !== 'discharged'
     );
 
     const activeAdmIds = new Set(activeAdmissions.map((a) => a.id));
-    const schedules = filterTenantRecords(session, db.marSchedules).filter(
+    const schedules = filterTenantRecords(session, db.marSchedules || []).filter(
       (m) => activeAdmIds.has(m.admissionId) && m.isActive
     );
-    const records = filterTenantRecords(session, db.marAdminRecords).filter(
+    const records = filterTenantRecords(session, db.marAdminRecords || []).filter(
       (r) => activeAdmIds.has(r.admissionId) && r.scheduledDate === dateStr
     );
     const recordedKeys = new Set(records.map((r) => r.doseKey));
@@ -46,7 +55,7 @@ export const nursingApi = {
     for (const sched of schedules) {
       const adm = activeAdmissions.find((a) => a.id === sched.admissionId);
       if (!adm) continue;
-      for (const tm of sched.scheduledTimes) {
+      for (const tm of sched.scheduledTimes || []) {
         const doseKey = `${sched.id}:${dateStr}:${tm}`;
         if (!recordedKeys.has(doseKey)) {
           dueMedications.push({
@@ -73,12 +82,210 @@ export const nursingApi = {
       wardMap.set(b.wardName, row);
     }
 
+    // Real nursing staff roster from users/memberships + HR records
+    const tenantRoles = (db.roles || []).filter((r) => r.tenantId === session.tenantId && r.deletedAt === null);
+    const nurseRoleIds = new Set(tenantRoles.filter((r) => r.code === 'nurse').map((r) => r.id));
+    const tenantMems = (db.memberships || []).filter(
+      (m) => m.tenantId === session.tenantId && m.deletedAt === null && m.isActive && m.status !== 'revoked'
+    );
+    const nurseUserIds = new Set(
+      tenantMems.filter((m) => m.roleIds.some((rid) => nurseRoleIds.has(rid))).map((m) => m.userId)
+    );
+    const nurseUsers = (db.users || []).filter(
+      (u) => u.deletedAt === null && u.isActive && nurseUserIds.has(u.id)
+    );
+    const hrEmployees = filterTenantRecords(session, db.hrEmployees || []);
+    const nurseHrIds = new Set(
+      hrEmployees
+        .filter((e) => (e.linkedUserId && nurseUserIds.has(e.linkedUserId)) || /nurs/i.test(e.roleTitle || '') || /nurs/i.test(e.department || ''))
+        .map((e) => e.id)
+    );
+    const nursingStaff = nurseUsers.map((u) => {
+      const hr = hrEmployees.find((e) => e.linkedUserId === u.id);
+      return {
+        userId: u.id,
+        fullName: u.fullName,
+        email: u.email,
+        mobile: u.mobile,
+        designation: u.designation || hr?.roleTitle || 'Staff Nurse',
+        departmentName: u.departmentName || hr?.department || 'Nursing',
+        employeeCode: hr?.employeeCode,
+        isActive: u.isActive,
+      };
+    });
+
+    const nursingRosterShifts = filterTenantRecords(session, db.hrRosterShifts || [])
+      .filter((s) => nurseHrIds.has(s.employeeId))
+      .sort((a, b) => (b.shiftDate || '').localeCompare(a.shiftDate || ''))
+      .slice(0, 30);
+
+    const nursingNotes = filterTenantRecords(session, db.nursingNotes || [])
+      .filter((n) => (session.branchId ? n.branchId === session.branchId : true))
+      .sort((a, b) => (b.recordedAt || '').localeCompare(a.recordedAt || ''));
+
+    const nursingTasks = filterTenantRecords(session, db.nursingTasks || [])
+      .filter((t) => (session.branchId ? t.branchId === session.branchId : true))
+      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+
+    const recentVitals = filterTenantRecords(session, db.ipdVitalsIo || [])
+      .filter((v) => activeAdmIds.has(v.admissionId))
+      .sort((a, b) => (b.recordedAt || '').localeCompare(a.recordedAt || ''))
+      .slice(0, 20);
+
     return {
       wardCensus: Array.from(wardMap.values()),
       activeAdmissions,
       dueMedications,
       completedDosesToday: records.length,
+      nursingStaff,
+      nursingRosterShifts,
+      nursingNotes,
+      nursingTasks,
+      recentVitals,
     };
+  },
+
+  addNursingNote(
+    session: SessionContext,
+    input: {
+      admissionId: string;
+      category: NursingNoteCategory;
+      note: string;
+    }
+  ): NursingNoteEntry {
+    const db = getDb();
+    requirePermission(db, session, 'ipd.update', 'ipd');
+    const adm = (db.ipdAdmissions || []).find((a) => a.id === input.admissionId && a.deletedAt === null);
+    if (!adm) throw new NotFoundError('Admission not found.');
+    assertTenantScope(db, session, adm.tenantId, 'ipd', adm.id);
+    if (!input.note.trim()) throw new ValidationError('Nursing note text is required.');
+    if (!Array.isArray(db.nursingNotes)) db.nursingNotes = [];
+
+    const ts = nowISO();
+    const entry: NursingNoteEntry = {
+      id: generateId('nnote'),
+      tenantId: session.tenantId,
+      hospitalId: adm.hospitalId,
+      branchId: adm.branchId,
+      admissionId: adm.id,
+      patientId: adm.patientId,
+      patientName: adm.patientName,
+      bedCode: adm.bedCode,
+      wardName: adm.wardName,
+      category: input.category,
+      note: input.note.trim(),
+      authorId: session.userId,
+      authorName: session.userName,
+      recordedAt: ts,
+      createdAt: ts,
+      createdBy: session.userId,
+      updatedAt: ts,
+      updatedBy: session.userId,
+      version: 1,
+      deletedAt: null,
+    };
+    db.nursingNotes.unshift(entry);
+    recordAudit(db, session, {
+      action: 'create',
+      resource: 'ipd',
+      recordId: entry.id,
+      summary: `Nursing ${input.category} note added for ${adm.patientName} (${adm.bedCode})`,
+    });
+    persistDb(db);
+    return entry;
+  },
+
+  createNursingTask(
+    session: SessionContext,
+    input: {
+      admissionId: string;
+      title: string;
+      details?: string;
+      priority: NursingTaskPriority;
+      assignedToUserId?: string;
+      dueAt?: string;
+    }
+  ): NursingTaskEntry {
+    const db = getDb();
+    requirePermission(db, session, 'ipd.update', 'ipd');
+    const adm = (db.ipdAdmissions || []).find((a) => a.id === input.admissionId && a.deletedAt === null);
+    if (!adm) throw new NotFoundError('Admission not found.');
+    assertTenantScope(db, session, adm.tenantId, 'ipd', adm.id);
+    if (!input.title.trim()) throw new ValidationError('Task title is required.');
+    if (!Array.isArray(db.nursingTasks)) db.nursingTasks = [];
+
+    const assignee = input.assignedToUserId
+      ? (db.users || []).find((u) => u.id === input.assignedToUserId && u.deletedAt === null)
+      : undefined;
+
+    const ts = nowISO();
+    const task: NursingTaskEntry = {
+      id: generateId('ntask'),
+      tenantId: session.tenantId,
+      hospitalId: adm.hospitalId,
+      branchId: adm.branchId,
+      admissionId: adm.id,
+      patientId: adm.patientId,
+      patientName: adm.patientName,
+      bedCode: adm.bedCode,
+      wardName: adm.wardName,
+      title: input.title.trim(),
+      details: input.details?.trim(),
+      priority: input.priority,
+      status: 'pending',
+      assignedToUserId: assignee?.id,
+      assignedToName: assignee?.fullName,
+      dueAt: input.dueAt || undefined,
+      createdAt: ts,
+      createdBy: session.userId,
+      updatedAt: ts,
+      updatedBy: session.userId,
+      version: 1,
+      deletedAt: null,
+    };
+    db.nursingTasks.unshift(task);
+    recordAudit(db, session, {
+      action: 'create',
+      resource: 'ipd',
+      recordId: task.id,
+      summary: `Nursing task "${task.title}" created for ${adm.patientName} (${adm.bedCode})`,
+    });
+    persistDb(db);
+    return task;
+  },
+
+  updateNursingTaskStatus(
+    session: SessionContext,
+    taskId: string,
+    status: NursingTaskStatus
+  ): NursingTaskEntry {
+    const db = getDb();
+    requirePermission(db, session, 'ipd.update', 'ipd');
+    const task = (db.nursingTasks || []).find((t) => t.id === taskId && t.deletedAt === null);
+    if (!task) throw new NotFoundError('Nursing task not found.');
+    assertTenantScope(db, session, task.tenantId, 'ipd', task.id);
+
+    const ts = nowISO();
+    task.status = status;
+    if (status === 'completed') {
+      task.completedAt = ts;
+      task.completedByName = session.userName;
+    } else {
+      task.completedAt = undefined;
+      task.completedByName = undefined;
+    }
+    task.updatedAt = ts;
+    task.updatedBy = session.userId;
+    task.version += 1;
+
+    recordAudit(db, session, {
+      action: 'update',
+      resource: 'ipd',
+      recordId: task.id,
+      summary: `Nursing task "${task.title}" -> ${status}`,
+    });
+    persistDb(db);
+    return task;
   },
 
   addCarePlan(

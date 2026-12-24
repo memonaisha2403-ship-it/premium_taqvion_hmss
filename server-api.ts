@@ -16,6 +16,7 @@ const BACKUP_DIR = path.resolve(DATA_DIR, 'backups');
 const DB_FILE = path.resolve(DATA_DIR, 'taqvion_server_db.json');
 const CREDS_FILE = path.resolve(DATA_DIR, 'taqvion_server_creds.json');
 const META_FILE = path.resolve(DATA_DIR, 'taqvion_server_meta.json');
+const INTEGRATIONS_FILE = path.resolve(DATA_DIR, 'taqvion_server_integrations.json');
 
 const FOUNDER_EMAIL = (process.env.FOUNDER_EMAIL || 'taqvion91@gmail.com').trim().toLowerCase();
 const FOUNDER_USER_ID = 'usr-founder-super';
@@ -79,6 +80,7 @@ function writeFileAtomic(targetPath: string, content: string): void {
   if (resolved === DB_FILE) markPgDirty('db');
   else if (resolved === CREDS_FILE) markPgDirty('creds');
   else if (resolved === META_FILE) markPgDirty('meta');
+  else if (resolved === INTEGRATIONS_FILE) markPgDirty('integrations');
 
   try {
     fs.mkdirSync(path.dirname(resolved), { recursive: true });
@@ -132,14 +134,84 @@ function verifyToken(token: string): Record<string, unknown> | null {
   }
 }
 
+interface GuestInviteSecretRecord {
+  id: string;
+  tenantId: string;
+  hospitalId: string;
+  branchId: string;
+  appointmentId: string;
+  teleconsultId?: string;
+  tokenHash: string;
+  trackingTokenHash: string;
+  guestName: string;
+  guestPhoneE164: string;
+  guestWhatsAppE164: string;
+  guestEmail?: string;
+  doctorId: string;
+  doctorName: string;
+  departmentName: string;
+  appointmentDate: string;
+  slotTime: string;
+  appointmentType: 'in_person' | 'teleconsultation';
+  reason?: string;
+  whatsappConsent: boolean;
+  consentCapturedAt?: string;
+  expiresAt: string;
+  otpHash?: string;
+  otpSalt?: string;
+  otpExpiresAt?: string;
+  otpAttempts: number;
+  otpLastSentAt?: string;
+  staffHandoffCode?: string;
+  verifiedAt?: string;
+  verifiedName?: string;
+  checkedInAt?: string;
+  doctorApprovalStatus: 'pending_verification' | 'waiting_approval' | 'approved' | 'denied';
+  approvedByDoctorId?: string;
+  approvedByDoctorName?: string;
+  approvedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface HospitalIntegrationSecretRecord {
+  hospitalId: string;
+  tenantId: string;
+  whatsapp?: {
+    enabled: boolean;
+    phoneNumberId: string;
+    businessAccountId: string;
+    apiVersion: string;
+    senderName: string;
+    receptionWhatsAppNumber?: string;
+    accessToken?: string;
+    webhookVerifyToken?: string;
+    templates: Record<string, string>;
+    updatedAt?: string;
+  };
+  google?: {
+    connected: boolean;
+    accountEmail: string;
+    calendarId: string;
+    clientId?: string;
+    clientSecret?: string;
+    refreshToken?: string;
+    videoProviderMode: 'google_meet' | 'webrtc_ready';
+    lastConnectedAt?: string;
+    updatedAt?: string;
+  };
+  guestInvites?: GuestInviteSecretRecord[];
+}
+
 let serverDb: HmsDatabase;
 let serverCreds: Record<string, ServerCredEntry> = {};
 let serverMeta: ServerMeta = { revision: 1, updatedAt: new Date().toISOString(), processedMutations: [] };
+let serverIntegrations: Record<string, HospitalIntegrationSecretRecord> = {};
 let pgLoaded = false;
 let pgLastCredsUpdatedAt: string | null = null;
-const pendingPgDirty = new Set<'db' | 'creds' | 'meta'>();
+const pendingPgDirty = new Set<'db' | 'creds' | 'meta' | 'integrations'>();
 
-function markPgDirty(key: 'db' | 'creds' | 'meta'): void {
+function markPgDirty(key: 'db' | 'creds' | 'meta' | 'integrations'): void {
   if (isPgEnabled()) pendingPgDirty.add(key);
 }
 
@@ -147,11 +219,12 @@ async function flushPgWrites(): Promise<void> {
   if (!isPgEnabled() || pendingPgDirty.size === 0) return;
   const keys = [...pendingPgDirty];
   pendingPgDirty.clear();
-  const entries: { key: 'db' | 'creds' | 'meta'; value: unknown }[] = [];
+  const entries: { key: 'db' | 'creds' | 'meta' | 'integrations'; value: unknown }[] = [];
   for (const k of keys) {
     if (k === 'db' && serverDb) entries.push({ key: 'db', value: serverDb });
     if (k === 'creds') entries.push({ key: 'creds', value: serverCreds });
     if (k === 'meta') entries.push({ key: 'meta', value: serverMeta });
+    if (k === 'integrations') entries.push({ key: 'integrations', value: serverIntegrations });
   }
   try {
     await savePgEntries(entries);
@@ -506,6 +579,13 @@ function loadServerState(): void {
       serverCreds = {};
     }
   }
+  if (fs.existsSync(INTEGRATIONS_FILE)) {
+    try {
+      serverIntegrations = JSON.parse(fs.readFileSync(INTEGRATIONS_FILE, 'utf8'));
+    } catch {
+      serverIntegrations = {};
+    }
+  }
   if (fs.existsSync(META_FILE)) {
     try {
       serverMeta = JSON.parse(fs.readFileSync(META_FILE, 'utf8'));
@@ -556,6 +636,9 @@ async function ensurePgStateLoaded(forceCheck = true): Promise<void> {
       if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
         serverDb = parsed;
         serverCreds = (bundle.creds || {}) as Record<string, ServerCredEntry>;
+        if (bundle.integrations && typeof bundle.integrations === 'object') {
+          serverIntegrations = bundle.integrations as Record<string, HospitalIntegrationSecretRecord>;
+        }
         const m = (bundle.meta || {}) as Partial<ServerMeta>;
         serverMeta = {
           revision: typeof m.revision === 'number' ? m.revision : 1,
@@ -602,6 +685,9 @@ async function ensurePgStateLoaded(forceCheck = true): Promise<void> {
         if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
           serverDb = parsed;
           serverCreds = (bundle.creds || {}) as Record<string, ServerCredEntry>;
+          if (bundle.integrations && typeof bundle.integrations === 'object') {
+            serverIntegrations = bundle.integrations as Record<string, HospitalIntegrationSecretRecord>;
+          }
           const m = (bundle.meta || {}) as Partial<ServerMeta>;
           serverMeta = {
             ...serverMeta,
@@ -714,6 +800,7 @@ function extractAuthClaims(req: Request, allowQueryToken = false): AuthClaims | 
   if (!token) return null;
   const parsed = verifyToken(token);
   if (!parsed || typeof parsed.sub !== 'string') return null;
+  if (parsed.kind === 'guest_consult') return null;
   // Always re-verify active user and genuine founder super_admin status against server DB
   const liveUser = (serverDb.users || []).find((u) => u.id === parsed.sub && u.deletedAt === null);
   if (!liveUser || !liveUser.isActive) return null;
@@ -2059,6 +2146,1964 @@ export async function createApiApp(): Promise<express.Express> {
         importedCounts,
         verifiedTotalServerRecords: postAnalysis.totalRecords,
         timestamp: serverMeta.updatedAt,
+      });
+    });
+
+    // =========================================================================
+    // ADVANCED HMS FEATURES: Public Hospitals, Patient Self-Registration,
+    // Hospital-Scoped Google Calendar/Meet API, Official WhatsApp Cloud API
+    // =========================================================================
+    const DEFAULT_WA_TEMPLATES: Record<string, string> = {
+      appointment_confirmation: 'hms_appointment_confirmation',
+      appointment_rescheduled: 'hms_appointment_rescheduled',
+      appointment_cancelled: 'hms_appointment_cancelled',
+      appointment_reminder: 'hms_appointment_reminder',
+      doctor_ready: 'hms_doctor_ready',
+      join_teleconsultation: 'hms_join_teleconsultation',
+      consultation_completed: 'hms_consultation_completed',
+      guest_invite: 'hms_guest_teleconsult_invite',
+      guest_otp: 'hms_guest_otp_code',
+    };
+
+    const canAccessHospital = (claims: AuthClaims, hospitalId: string): { ok: boolean; tenantId?: string } => {
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.deletedAt === null);
+      if (!hosp) return { ok: false };
+      if (claims.isSuperAdmin) return { ok: true, tenantId: hosp.tenantId };
+      const allowed = getAllowedTenantsForClaims(claims);
+      if (allowed && !allowed.has(hosp.tenantId)) return { ok: false };
+      return { ok: true, tenantId: hosp.tenantId };
+    };
+
+    const buildPublicIntegrationConfig = (hospitalId: string, tenantId: string) => {
+      const rec = serverIntegrations[hospitalId];
+      const envWaToken = (process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
+      const envWaPhoneId = (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
+      const envWaBizId = (process.env.WHATSAPP_BUSINESS_ACCOUNT_ID || '').trim();
+      const envWaVersion = (process.env.WHATSAPP_API_VERSION || 'v21.0').trim();
+      const envWaVerify = (process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim();
+
+      const waToken = rec?.whatsapp?.accessToken || envWaToken;
+      const waSource = rec?.whatsapp?.accessToken ? 'hospital' : envWaToken ? 'env' : 'none';
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId);
+
+      const envGClientId = (process.env.GOOGLE_CLIENT_ID || '').trim();
+      const envGSecret = (process.env.GOOGLE_CLIENT_SECRET || '').trim();
+      const envGRefresh = (process.env.GOOGLE_REFRESH_TOKEN || '').trim();
+      const envGCalId = (process.env.GOOGLE_CALENDAR_ID || 'primary').trim();
+
+      const gClientId = rec?.google?.clientId || envGClientId;
+      const gSecret = rec?.google?.clientSecret || envGSecret;
+      const gRefresh = rec?.google?.refreshToken || envGRefresh;
+      const gSource = rec?.google?.refreshToken || rec?.google?.clientId ? 'hospital' : envGRefresh ? 'env' : 'none';
+      const gConnected = Boolean(gClientId && gSecret && gRefresh);
+
+      return {
+        hospitalId,
+        tenantId,
+        whatsapp: {
+          enabled: rec?.whatsapp ? rec.whatsapp.enabled : Boolean(envWaToken && envWaPhoneId),
+          phoneNumberId: rec?.whatsapp?.phoneNumberId || envWaPhoneId || '',
+          businessAccountId: rec?.whatsapp?.businessAccountId || envWaBizId || '',
+          apiVersion: rec?.whatsapp?.apiVersion || envWaVersion || 'v21.0',
+          senderName: rec?.whatsapp?.senderName || hosp?.name || 'Hospital',
+          receptionWhatsAppNumber: rec?.whatsapp?.receptionWhatsAppNumber || hosp?.phone || '',
+          hasAccessToken: Boolean(waToken),
+          tokenLast4: waToken ? waToken.slice(-4) : '',
+          webhookVerifyTokenSet: Boolean(rec?.whatsapp?.webhookVerifyToken || envWaVerify),
+          templates: { ...DEFAULT_WA_TEMPLATES, ...(rec?.whatsapp?.templates || {}) },
+          source: waSource,
+          updatedAt: rec?.whatsapp?.updatedAt,
+        },
+        google: {
+          connected: gConnected,
+          accountEmail: rec?.google?.accountEmail || '',
+          calendarId: rec?.google?.calendarId || envGCalId || 'primary',
+          hasClientId: Boolean(gClientId),
+          hasClientSecret: Boolean(gSecret),
+          hasRefreshToken: Boolean(gRefresh),
+          videoProviderMode: rec?.google?.videoProviderMode || 'google_meet',
+          source: gSource,
+          lastConnectedAt: rec?.google?.lastConnectedAt,
+          updatedAt: rec?.google?.updatedAt,
+        },
+      };
+    };
+
+    const isHospitalStaffClaims = (claims: AuthClaims, hospitalId: string): boolean => {
+      if (claims.isSuperAdmin) return true;
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.deletedAt === null);
+      if (!hosp) return false;
+      const mems = (serverDb.memberships || []).filter(
+        (m) => m.userId === claims.sub && m.tenantId === hosp.tenantId && m.deletedAt === null && m.isActive && m.status !== 'revoked'
+      );
+      if (mems.length === 0) return false;
+      const roleIds = new Set(mems.flatMap((m) => m.roleIds));
+      const roles = (serverDb.roles || []).filter((r) => roleIds.has(r.id) && r.deletedAt === null);
+      return roles.some((r) => r.code !== 'patient_portal');
+    };
+
+    const normalizePhoneE164 = (raw: string, fallbackCountryCode = '91'): string => {
+      const trimmed = String(raw || '').trim();
+      const digits = trimmed.replace(/\D+/g, '');
+      if (!digits) return '';
+      if (trimmed.startsWith('+') || trimmed.startsWith('00')) {
+        const clean = digits.startsWith('00') ? digits.slice(2) : digits;
+        return clean.replace(/^0+/, '');
+      }
+      const noLeadingZero = digits.replace(/^0+/, '');
+      const cc = fallbackCountryCode.replace(/\D+/g, '') || '91';
+      if (noLeadingZero.length === 10) {
+        return `${cc}${noLeadingZero}`;
+      }
+      return noLeadingZero;
+    };
+
+    const isValidWhatsAppE164 = (digits: string): boolean => {
+      return /^[1-9]\d{6,14}$/.test(digits);
+    };
+
+    const sha256Hex = (value: string): string => crypto.createHash('sha256').update(value).digest('hex');
+
+    const safeEqualsHex = (a: string, b: string): boolean => {
+      const bufA = Buffer.from(a, 'utf8');
+      const bufB = Buffer.from(b, 'utf8');
+      if (bufA.length !== bufB.length) return false;
+      return crypto.timingSafeEqual(bufA, bufB);
+    };
+
+    const getOriginForLinks = (req: Request): string => {
+      const appUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+      if (appUrl && /^https?:\/\//i.test(appUrl)) return appUrl;
+      const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+      const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+      if (host && /^[a-z0-9.:-]+$/i.test(host)) {
+        return `${proto === 'http' ? 'http' : 'https'}://${host}`;
+      }
+      return '';
+    };
+
+    const findGuestInviteByToken = (
+      rawToken: string,
+      field: 'tokenHash' | 'trackingTokenHash'
+    ): { hospitalId: string; rec: HospitalIntegrationSecretRecord; invite: GuestInviteSecretRecord } | null => {
+      if (!rawToken || rawToken.length < 16) return null;
+      const targetHash = sha256Hex(rawToken);
+      for (const [hospitalId, rec] of Object.entries(serverIntegrations)) {
+        const list = rec.guestInvites || [];
+        for (const invite of list) {
+          if (invite[field] && safeEqualsHex(invite[field], targetHash)) {
+            return { hospitalId, rec, invite };
+          }
+        }
+      }
+      return null;
+    };
+
+    const formatPreviewMessage = (templateKey: string, vars: Record<string, string>): string => {
+      const hosp = vars.hospitalName || 'Hospital';
+      const pat = vars.patientName || 'Guest';
+      const doc = vars.doctorName || 'Doctor';
+      const when = `${vars.date || ''} ${vars.time || ''}`.trim();
+      const aptId = vars.appointmentId ? ` [${vars.appointmentId}]` : '';
+      const link = vars.meetingUrl ? ` Link: ${vars.meetingUrl}` : vars.trackingUrl ? ` Track: ${vars.trackingUrl}` : '';
+      switch (templateKey) {
+        case 'appointment_confirmation':
+          return `${hosp}: Confirmed appointment${aptId} for ${pat} with ${doc} on ${when} (${vars.type || 'In-Person'}).${link}`;
+        case 'appointment_rescheduled':
+          return `${hosp}: Appointment${aptId} rescheduled for ${pat} with ${doc} to ${when}.${link}`;
+        case 'appointment_cancelled':
+          return `${hosp}: Appointment${aptId} for ${pat} with ${doc} on ${when} has been cancelled.`;
+        case 'appointment_reminder':
+          return `${hosp}: Reminder for ${pat}'s upcoming appointment with ${doc} on ${when}.${link}`;
+        case 'doctor_ready':
+          return `${hosp}: ${doc} is ready for your consultation${aptId}.${link}`;
+        case 'join_teleconsultation':
+          return `${hosp}: Please join your online consultation with ${doc}.${link}`;
+        case 'guest_invite':
+          return `${hosp}: Secure consultation invite${aptId} for ${pat} with ${doc} on ${when}. Open link & verify with OTP to enter waiting room.${link}`;
+        case 'guest_otp':
+          return `${hosp}: Your one-time verification code for consultation access is ${vars.otpCode || '******'}. Valid for 10 minutes. Do not share.`;
+        case 'consultation_completed':
+          return `${hosp}: Your consultation${aptId} with ${doc} is completed. Thank you for visiting ${hosp}.`;
+        default:
+          return `${hosp}: Notification for ${pat} regarding ${doc} (${when}).${link}`;
+      }
+    };
+
+    const executeWhatsAppCloudSend = async (
+      hospitalId: string,
+      log: {
+        templateKey: string;
+        templateName: string;
+        recipientName: string;
+        recipientPhone: string;
+        messagePreview: string;
+        variables?: Record<string, string>;
+      }
+    ): Promise<{ ok: boolean; providerMessageId?: string; error?: string; status: 'sent' | 'failed' }> => {
+      const rec = serverIntegrations[hospitalId];
+      const enabled = rec?.whatsapp ? rec.whatsapp.enabled : Boolean(process.env.WHATSAPP_ACCESS_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID);
+      const token = (rec?.whatsapp?.accessToken || process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
+      const phoneNumberId = (rec?.whatsapp?.phoneNumberId || process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
+      const apiVersion = (rec?.whatsapp?.apiVersion || process.env.WHATSAPP_API_VERSION || 'v21.0').trim();
+
+      if (!enabled || !token || !phoneNumberId) {
+        return {
+          ok: false,
+          status: 'failed',
+          error: 'WhatsApp Business Cloud API is not configured for this hospital yet. Configure Access Token & Phone Number ID in Admin → Branding & Integrations.',
+        };
+      }
+
+      const toDigits = normalizePhoneE164(log.recipientPhone);
+      if (!isValidWhatsAppE164(toDigits)) {
+        return { ok: false, status: 'failed', error: 'Recipient WhatsApp number must be a valid international number with country code (7–15 digits).' };
+      }
+
+      const paramsList = Object.values(log.variables || {})
+        .filter((v) => String(v || '').trim().length > 0)
+        .slice(0, 6)
+        .map((text) => ({ type: 'text', text: String(text).slice(0, 120) }));
+
+      const bodyPayload = {
+        messaging_product: 'whatsapp',
+        to: toDigits,
+        type: 'template',
+        template: {
+          name: log.templateName || DEFAULT_WA_TEMPLATES[log.templateKey] || 'hms_appointment_confirmation',
+          language: { code: 'en' },
+          ...(paramsList.length > 0
+            ? { components: [{ type: 'body', parameters: paramsList }] }
+            : {}),
+        },
+      };
+
+      try {
+        const resp = await fetch(`https://graph.facebook.com/${encodeURIComponent(apiVersion)}/${encodeURIComponent(phoneNumberId)}/messages`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(bodyPayload),
+        });
+        const json = (await resp.json().catch(() => ({}))) as {
+          messages?: { id?: string }[];
+          error?: { message?: string };
+        };
+        if (!resp.ok) {
+          return {
+            ok: false,
+            status: 'failed',
+            error: json?.error?.message || `Meta WhatsApp API error (HTTP ${resp.status})`,
+          };
+        }
+        return {
+          ok: true,
+          status: 'sent',
+          providerMessageId: json?.messages?.[0]?.id,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          status: 'failed',
+          error: err instanceof Error ? err.message : 'Network error calling WhatsApp Cloud API.',
+        };
+      }
+    };
+
+    // Public hospital picker for Patient Portal self-registration (non-secret fields only)
+    app.get('/api/v1/auth/public-hospitals', (_req, res) => {
+      const hospitals = (serverDb.hospitals || [])
+        .filter((h) => h.deletedAt === null)
+        .map((h) => ({
+          id: h.id,
+          tenantId: h.tenantId,
+          name: h.name,
+          city: h.address?.city || '',
+          logoDataUrl:
+            h.letterhead?.logoDataUrl &&
+            (h.letterhead.logoDataUrl.startsWith('data:image/') || h.letterhead.logoDataUrl.startsWith('https://'))
+              ? h.letterhead.logoDataUrl
+              : undefined,
+        }));
+      res.json({ hospitals });
+    });
+
+    // Real Patient Self-Registration (strictly isolated to selected hospital)
+    app.post('/api/v1/auth/patient-register', (req, res) => {
+      const hospitalId = String(req.body?.hospitalId || '').trim();
+      const fullName = String(req.body?.fullName || '').trim();
+      const mobile = String(req.body?.mobile || '').replace(/\D+/g, '');
+      const email = String(req.body?.email || '').trim().toLowerCase();
+      const password = String(req.body?.password || '');
+      const gender = req.body?.gender === 'female' ? 'female' : req.body?.gender === 'other' ? 'other' : 'male';
+      const ageYears = Math.max(0, Math.min(125, Number(req.body?.ageYears) || 25));
+
+      if (!hospitalId || fullName.length < 2 || !/^\d{10}$/.test(mobile) || !email.includes('@') || password.length < 8) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Please provide hospital, full name, 10-digit mobile, valid email, and password (min 8 chars).',
+        });
+        return;
+      }
+
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.deletedAt === null);
+      if (!hosp) {
+        res.status(404).json({ code: 'NOT_FOUND', message: 'Selected hospital not found.' });
+        return;
+      }
+      const branch = (serverDb.branches || []).find(
+        (b) => b.tenantId === hosp.tenantId && b.hospitalId === hosp.id && b.deletedAt === null && b.isActive
+      ) || (serverDb.branches || []).find((b) => b.tenantId === hosp.tenantId && b.deletedAt === null);
+      if (!branch) {
+        res.status(400).json({ code: 'NO_BRANCH', message: 'Hospital has no active branch configured.' });
+        return;
+      }
+
+      const dupUser = (serverDb.users || []).find(
+        (u) => u.deletedAt === null && u.email.trim().toLowerCase() === email
+      );
+      if (dupUser) {
+        res.status(409).json({ code: 'DUPLICATE_EMAIL', message: 'An account with this email already exists. Please sign in.' });
+        return;
+      }
+
+      const patientRole = (serverDb.roles || []).find(
+        (r) => r.tenantId === hosp.tenantId && r.code === 'patient_portal' && r.deletedAt === null
+      );
+      if (!patientRole) {
+        res.status(400).json({ code: 'ROLE_MISSING', message: 'Patient Portal role is not enabled for this hospital.' });
+        return;
+      }
+
+      const ts = new Date().toISOString();
+      const userId = `usr-pat-${crypto.randomUUID().slice(0, 8)}`;
+      const memId = `mem-pat-${crypto.randomUUID().slice(0, 8)}`;
+      const patId = `pat-reg-${crypto.randomUUID().slice(0, 8)}`;
+      const uhidSeq = (serverDb.patients || []).filter((p) => p.tenantId === hosp.tenantId).length + 1;
+      const uhid = `${branch.code}/PT/${String(uhidSeq).padStart(5, '0')}`;
+
+      const newUser = {
+        id: userId,
+        tenantId: hosp.tenantId,
+        fullName,
+        email,
+        username: email.split('@')[0] + '.' + mobile.slice(-4),
+        mobile,
+        passwordDemo: '__SERVER_MANAGED__',
+        designation: 'Patient Portal Member',
+        isSuperAdmin: false,
+        isActive: true,
+        isDemoAccount: false,
+        passwordResetRequired: false,
+        createdAt: ts,
+        createdBy: userId,
+        updatedAt: ts,
+        updatedBy: userId,
+        version: 1,
+        deletedAt: null,
+      };
+      const newMembership = {
+        id: memId,
+        tenantId: hosp.tenantId,
+        hospitalId: hosp.id,
+        branchId: branch.id,
+        userId,
+        roleIds: [patientRole.id],
+        allowedBranchIds: [branch.id],
+        isActive: true,
+        status: 'active' as const,
+        createdAt: ts,
+        createdBy: userId,
+        updatedAt: ts,
+        updatedBy: userId,
+        version: 1,
+        deletedAt: null,
+      };
+      const newPatient = {
+        id: patId,
+        tenantId: hosp.tenantId,
+        hospitalId: hosp.id,
+        branchId: branch.id,
+        uhid,
+        fullName,
+        mobile,
+        email,
+        gender,
+        ageYears,
+        payerClass: 'cash' as const,
+        bloodGroup: 'unknown' as const,
+        address: { line1: 'Self-registered via Portal', city: hosp.address?.city || '', state: hosp.address?.state || '', pinCode: hosp.address?.pinCode || '000000' },
+        emergencyContact: { name: fullName, relation: 'Self', mobile },
+        idProofs: [],
+        createdAt: ts,
+        createdBy: userId,
+        updatedAt: ts,
+        updatedBy: userId,
+        version: 1,
+        deletedAt: null,
+      };
+
+      const { salt, hash } = hashPasswordScrypt(password);
+      serverCreds[userId] = { userId, email, salt, hash, source: 'setup', updatedAt: ts };
+      serverDb.users.unshift(newUser as HmsDatabase['users'][number]);
+      serverDb.memberships.unshift(newMembership as HmsDatabase['memberships'][number]);
+      serverDb.patients.unshift(newPatient as unknown as HmsDatabase['patients'][number]);
+
+      writeFileAtomic(CREDS_FILE, JSON.stringify(serverCreds, null, 2));
+      persistServerState('patient-register', new Set([hosp.tenantId]), false);
+
+      const { token } = signToken({
+        sub: userId,
+        email,
+        tenantId: hosp.tenantId,
+        hospitalId: hosp.id,
+        isSuperAdmin: false,
+      });
+
+      res.status(201).json({
+        token,
+        user: newUser,
+        membership: newMembership,
+        role: patientRole,
+        patient: newPatient,
+      });
+    });
+
+    app.get('/api/v1/integrations/config', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.query.hospitalId || claims.hospitalId || '').trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Access denied to this hospital configuration.' });
+        return;
+      }
+      res.json(buildPublicIntegrationConfig(hospitalId, access.tenantId));
+    });
+
+    app.post('/api/v1/integrations/google', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!isAdminClaims(claims)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Only Hospital Admin or Owner can configure Google Meet.' });
+        return;
+      }
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Access denied to this hospital.' });
+        return;
+      }
+      const ts = new Date().toISOString();
+      const existing = serverIntegrations[hospitalId] || { hospitalId, tenantId: access.tenantId };
+      if (req.body?.disconnect) {
+        existing.google = {
+          connected: false,
+          accountEmail: '',
+          calendarId: 'primary',
+          videoProviderMode: 'webrtc_ready',
+          updatedAt: ts,
+        };
+      } else {
+        const prev = existing.google;
+        const clientId = String(req.body?.clientId ?? '').trim() || prev?.clientId;
+        const clientSecret = String(req.body?.clientSecret ?? '').trim() || prev?.clientSecret;
+        const refreshToken = String(req.body?.refreshToken ?? '').trim() || prev?.refreshToken;
+        existing.google = {
+          connected: Boolean(clientId && clientSecret && refreshToken),
+          accountEmail: String(req.body?.accountEmail ?? prev?.accountEmail ?? '').trim(),
+          calendarId: String(req.body?.calendarId ?? prev?.calendarId ?? 'primary').trim() || 'primary',
+          clientId,
+          clientSecret,
+          refreshToken,
+          videoProviderMode: req.body?.videoProviderMode === 'webrtc_ready' ? 'webrtc_ready' : 'google_meet',
+          lastConnectedAt: Boolean(clientId && clientSecret && refreshToken) ? ts : prev?.lastConnectedAt,
+          updatedAt: ts,
+        };
+      }
+      serverIntegrations[hospitalId] = existing;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      res.json(buildPublicIntegrationConfig(hospitalId, access.tenantId));
+    });
+
+    app.post('/api/v1/integrations/google/create-meet', async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const teleconsultId = String(req.body?.teleconsultId || '').trim();
+      const summary = String(req.body?.summary || 'TAQVION Teleconsultation').trim();
+      const description = String(req.body?.description || 'Online medical consultation').trim();
+      const startIso = String(req.body?.startIso || new Date().toISOString());
+      const durationMinutes = Math.max(5, Math.min(180, Number(req.body?.durationMinutes) || 20));
+      const attendeeEmails = Array.isArray(req.body?.attendeeEmails)
+        ? req.body.attendeeEmails.filter((e: unknown) => typeof e === 'string' && e.includes('@'))
+        : [];
+
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Access denied to this hospital.' });
+        return;
+      }
+
+      // Accept either a live client OAuth Bearer token header or server-side stored refresh token
+      let accessToken = String(req.headers['x-google-access-token'] || '').trim();
+      const rec = serverIntegrations[hospitalId]?.google;
+      const clientId = rec?.clientId || (process.env.GOOGLE_CLIENT_ID || '').trim();
+      const clientSecret = rec?.clientSecret || (process.env.GOOGLE_CLIENT_SECRET || '').trim();
+      const refreshToken = rec?.refreshToken || (process.env.GOOGLE_REFRESH_TOKEN || '').trim();
+      const calendarId = rec?.calendarId || (process.env.GOOGLE_CALENDAR_ID || 'primary').trim() || 'primary';
+
+      if (!accessToken) {
+        if (!clientId || !clientSecret || !refreshToken) {
+          res.status(422).json({
+            code: 'GOOGLE_NOT_CONNECTED',
+            message:
+              'Google Calendar & Meet is not connected for this hospital. Add Google OAuth Client ID, Client Secret, and Refresh Token in Admin → Branding & Integrations (or env vars). Fake Meet links are never generated.',
+          });
+          return;
+        }
+        try {
+          const tokenResp = await fetch('https://oauth2.googleapis.com/token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({
+              client_id: clientId,
+              client_secret: clientSecret,
+              refresh_token: refreshToken,
+              grant_type: 'refresh_token',
+            }),
+          });
+          const tokenJson = (await tokenResp.json().catch(() => ({}))) as {
+            access_token?: string;
+            error_description?: string;
+          };
+          if (!tokenResp.ok || !tokenJson.access_token) {
+            res.status(502).json({
+              code: 'GOOGLE_AUTH_FAILED',
+              message: tokenJson.error_description || 'Failed to exchange Google OAuth refresh token.',
+            });
+            return;
+          }
+          accessToken = tokenJson.access_token;
+        } catch (err) {
+          res.status(502).json({
+            code: 'GOOGLE_AUTH_ERROR',
+            message: err instanceof Error ? err.message : 'Network error reaching Google OAuth.',
+          });
+          return;
+        }
+      }
+
+      const startMs = new Date(startIso).getTime();
+      const validStart = Number.isNaN(startMs) ? new Date() : new Date(startMs);
+      const validEnd = new Date(validStart.getTime() + durationMinutes * 60_000);
+      const requestId = `hms-${teleconsultId || crypto.randomUUID()}-${Date.now()}`;
+
+      try {
+        const gResp = await fetch(
+          `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?conferenceDataVersion=1`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              summary,
+              description,
+              start: { dateTime: validStart.toISOString() },
+              end: { dateTime: validEnd.toISOString() },
+              attendees: attendeeEmails.map((email: string) => ({ email })),
+              conferenceData: {
+                createRequest: {
+                  requestId,
+                  conferenceSolutionKey: { type: 'hangoutsMeet' },
+                },
+              },
+            }),
+          }
+        );
+        const eventJson = (await gResp.json().catch(() => ({}))) as {
+          id?: string;
+          hangoutLink?: string;
+          conferenceData?: { conferenceId?: string; entryPoints?: { entryPointType?: string; uri?: string }[] };
+          error?: { message?: string };
+        };
+        if (!gResp.ok) {
+          res.status(502).json({
+            code: 'GOOGLE_API_ERROR',
+            message: eventJson?.error?.message || `Google Calendar API error (HTTP ${gResp.status})`,
+          });
+          return;
+        }
+        const meetingUrl =
+          eventJson.hangoutLink ||
+          eventJson.conferenceData?.entryPoints?.find((ep) => ep.entryPointType === 'video')?.uri;
+        if (!meetingUrl) {
+          res.status(502).json({
+            code: 'GOOGLE_MEET_MISSING',
+            message: 'Google Calendar event was created, but no Meet link was returned.',
+          });
+          return;
+        }
+
+        // Persist link on the teleconsult session in server DB
+        const tc = (serverDb.teleconsultSessions || []).find((t) => t.id === teleconsultId && t.tenantId === access.tenantId);
+        if (tc) {
+          tc.videoProvider = 'google_meet';
+          tc.meetingUrl = meetingUrl;
+          tc.meetingId = eventJson.conferenceData?.conferenceId;
+          tc.calendarEventId = eventJson.id;
+          tc.meetingProviderStatus = 'created';
+          tc.meetingProviderError = undefined;
+          tc.updatedAt = new Date().toISOString();
+          tc.version = (tc.version || 1) + 1;
+          persistServerState('google-meet', new Set([access.tenantId]), false);
+        }
+
+        res.json({
+          meetingUrl,
+          meetingId: eventJson.conferenceData?.conferenceId,
+          calendarEventId: eventJson.id || '',
+          provider: 'google_meet',
+        });
+      } catch (err) {
+        res.status(502).json({
+          code: 'GOOGLE_API_ERROR',
+          message: err instanceof Error ? err.message : 'Network error calling Google Calendar API.',
+        });
+      }
+    });
+
+    app.post('/api/v1/integrations/whatsapp', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!isAdminClaims(claims)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Only Hospital Admin or Owner can configure WhatsApp.' });
+        return;
+      }
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Access denied to this hospital.' });
+        return;
+      }
+      const ts = new Date().toISOString();
+      const existing = serverIntegrations[hospitalId] || { hospitalId, tenantId: access.tenantId };
+      const prev = existing.whatsapp;
+      const incomingToken = String(req.body?.accessToken ?? '').trim();
+      const incomingVerify = String(req.body?.webhookVerifyToken ?? '').trim();
+      existing.whatsapp = {
+        enabled: Boolean(req.body?.enabled),
+        phoneNumberId: String(req.body?.phoneNumberId ?? prev?.phoneNumberId ?? '').trim(),
+        businessAccountId: String(req.body?.businessAccountId ?? prev?.businessAccountId ?? '').trim(),
+        apiVersion: String(req.body?.apiVersion ?? prev?.apiVersion ?? 'v21.0').trim() || 'v21.0',
+        senderName: String(req.body?.senderName ?? prev?.senderName ?? '').trim(),
+        receptionWhatsAppNumber: String(req.body?.receptionWhatsAppNumber ?? prev?.receptionWhatsAppNumber ?? '').trim(),
+        accessToken: incomingToken || prev?.accessToken,
+        webhookVerifyToken: incomingVerify || prev?.webhookVerifyToken,
+        templates: {
+          ...DEFAULT_WA_TEMPLATES,
+          ...(prev?.templates || {}),
+          ...(req.body?.templates && typeof req.body.templates === 'object' ? req.body.templates : {}),
+        },
+        updatedAt: ts,
+      };
+      serverIntegrations[hospitalId] = existing;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      res.json(buildPublicIntegrationConfig(hospitalId, access.tenantId));
+    });
+
+    app.get('/api/v1/integrations/whatsapp/logs', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.query.hospitalId || '').trim();
+      const allowed = getAllowedTenantsForClaims(claims);
+      const logs = (serverDb.whatsappLogs || []).filter((l) => {
+        if (allowed && !allowed.has(l.tenantId)) return false;
+        if (hospitalId && l.hospitalId !== hospitalId) return false;
+        return l.deletedAt === null;
+      });
+      res.json({ logs: logs.slice(0, 150) });
+    });
+
+    app.post('/api/v1/integrations/whatsapp/send', async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Access denied to this hospital.' });
+        return;
+      }
+
+      const allowedRoles = ['patient', 'doctor', 'reception', 'admin', 'staff', 'guest', 'external'];
+      const templateKey = String(req.body?.templateKey || 'appointment_confirmation').trim();
+      const rawRole = String(req.body?.recipientRole || 'patient').trim();
+      const recipientRole = (allowedRoles.includes(rawRole) ? rawRole : 'external') as 'patient' | 'doctor';
+      const recipientName = String(req.body?.recipientName || 'Recipient').trim();
+      const recipientPhone = String(req.body?.recipientPhone || '').trim();
+      const appointmentId = req.body?.appointmentId ? String(req.body.appointmentId).trim() : undefined;
+      const teleconsultId = req.body?.teleconsultId ? String(req.body.teleconsultId).trim() : undefined;
+      const variables = req.body?.variables && typeof req.body.variables === 'object' ? (req.body.variables as Record<string, string>) : {};
+
+      if (!serverDb.whatsappLogs) serverDb.whatsappLogs = [];
+      const idempotencyKey = `${hospitalId}:${appointmentId || teleconsultId || recipientPhone}:${templateKey}:${recipientRole}`;
+      const existing = serverDb.whatsappLogs.find(
+        (l) => l.idempotencyKey === idempotencyKey && (l.status === 'sent' || l.status === 'delivered' || l.status === 'read')
+      );
+      if (existing) {
+        res.json({ log: existing, delivered: true, deduplicated: true });
+        return;
+      }
+
+      const rec = serverIntegrations[hospitalId];
+      const templateName = rec?.whatsapp?.templates?.[templateKey] || DEFAULT_WA_TEMPLATES[templateKey] || templateKey;
+      const messagePreview = formatPreviewMessage(templateKey, variables);
+      const ts = new Date().toISOString();
+
+      const result = await executeWhatsAppCloudSend(hospitalId, {
+        templateKey,
+        templateName,
+        recipientName,
+        recipientPhone,
+        messagePreview,
+        variables,
+      });
+
+      const logEntry = {
+        id: `wa-${crypto.randomUUID().slice(0, 10)}`,
+        tenantId: access.tenantId,
+        hospitalId,
+        branchId: req.body?.branchId ? String(req.body.branchId) : undefined,
+        idempotencyKey,
+        templateKey: templateKey as HmsDatabase['whatsappLogs'] extends (infer U)[] | undefined ? U extends { templateKey: infer K } ? K : never : never,
+        templateName,
+        recipientRole: recipientRole as 'patient' | 'doctor',
+        recipientName,
+        recipientPhone,
+        appointmentId,
+        teleconsultId,
+        messagePreview,
+        status: result.status,
+        providerMessageId: result.providerMessageId,
+        attempts: 1,
+        lastError: result.error,
+        lastAttemptAt: ts,
+        createdAt: ts,
+        createdBy: claims.sub,
+        updatedAt: ts,
+        updatedBy: claims.sub,
+        version: 1,
+        deletedAt: null,
+      };
+      serverDb.whatsappLogs.unshift(logEntry as NonNullable<HmsDatabase['whatsappLogs']>[number]);
+      if (serverDb.whatsappLogs.length > 500) {
+        serverDb.whatsappLogs = serverDb.whatsappLogs.slice(0, 500);
+      }
+      persistServerState('whatsapp', new Set([access.tenantId]), false);
+      res.json({ log: logEntry, delivered: result.ok });
+    });
+
+    app.post('/api/v1/integrations/whatsapp/retry/:logId', async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const logId = String(req.params.logId || '').trim();
+      const log = (serverDb.whatsappLogs || []).find((l) => l.id === logId && l.deletedAt === null);
+      if (!log) {
+        res.status(404).json({ code: 'NOT_FOUND', message: 'Notification log not found.' });
+        return;
+      }
+      const access = canAccessHospital(claims, log.hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Access denied.' });
+        return;
+      }
+      if ((log.attempts || 0) >= 3) {
+        res.status(429).json({ code: 'MAX_RETRIES', message: 'Maximum 3 delivery attempts reached.' });
+        return;
+      }
+      const result = await executeWhatsAppCloudSend(log.hospitalId, {
+        templateKey: log.templateKey,
+        templateName: log.templateName,
+        recipientName: log.recipientName,
+        recipientPhone: log.recipientPhone,
+        messagePreview: log.messagePreview,
+      });
+      const ts = new Date().toISOString();
+      log.attempts = (log.attempts || 0) + 1;
+      log.status = result.status;
+      log.providerMessageId = result.providerMessageId ?? log.providerMessageId;
+      log.lastError = result.error;
+      log.lastAttemptAt = ts;
+      log.updatedAt = ts;
+      log.version = (log.version || 1) + 1;
+      persistServerState('whatsapp-retry', new Set([access.tenantId]), false);
+      res.json({ log, delivered: result.ok });
+    });
+
+    // Meta WhatsApp Webhook verification
+    app.get('/api/v1/webhooks/whatsapp', (req, res) => {
+      const mode = String(req.query['hub.mode'] || '');
+      const verifyToken = String(req.query['hub.verify_token'] || '');
+      const challenge = String(req.query['hub.challenge'] || '');
+      const expectedEnv = (process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim();
+      const matchesHospital = Object.values(serverIntegrations).some(
+        (rec) => rec.whatsapp?.webhookVerifyToken && rec.whatsapp.webhookVerifyToken === verifyToken
+      );
+      if (mode === 'subscribe' && verifyToken && (verifyToken === expectedEnv || matchesHospital)) {
+        res.status(200).send(challenge);
+        return;
+      }
+      res.status(403).send('Verification failed');
+    });
+
+    // Meta WhatsApp delivery status webhook (sent -> delivered -> read | failed)
+    app.post('/api/v1/webhooks/whatsapp', (req, res) => {
+      try {
+        const entries = Array.isArray(req.body?.entry) ? req.body.entry : [];
+        let touched = false;
+        const ts = new Date().toISOString();
+        for (const entry of entries) {
+          const changes = Array.isArray(entry?.changes) ? entry.changes : [];
+          for (const ch of changes) {
+            const statuses = Array.isArray(ch?.value?.statuses) ? ch.value.statuses : [];
+            for (const st of statuses) {
+              const msgId = String(st?.id || '');
+              const state = String(st?.status || '');
+              if (!msgId || !['sent', 'delivered', 'read', 'failed'].includes(state)) continue;
+              const log = (serverDb.whatsappLogs || []).find((l) => l.providerMessageId === msgId);
+              if (log) {
+                log.status = state as 'sent' | 'delivered' | 'read' | 'failed';
+                if (state === 'delivered') log.deliveredAt = ts;
+                if (state === 'read') log.readAt = ts;
+                if (state === 'failed') {
+                  log.lastError = st?.errors?.[0]?.title || st?.errors?.[0]?.message || 'Delivery failed';
+                }
+                log.updatedAt = ts;
+                log.version = (log.version || 1) + 1;
+                touched = true;
+              }
+            }
+          }
+        }
+        if (touched) {
+          persistServerState('whatsapp-webhook', null, false);
+        }
+      } catch {
+        // Always acknowledge webhook with 200 to prevent Meta retry storm
+      }
+      res.sendStatus(200);
+    });
+
+    // =========================================================================
+    // UNIVERSAL PUBLIC BOOKING, TRACKING, WHATSAPP ANY-NUMBER & GUEST TELEMEDICINE
+    // =========================================================================
+
+    const logAndSendUniversalWhatsApp = async (input: {
+      hospitalId: string;
+      tenantId: string;
+      branchId?: string;
+      templateKey: string;
+      recipientRole: 'patient' | 'doctor' | 'reception' | 'admin' | 'staff' | 'guest' | 'external';
+      recipientName: string;
+      recipientPhone: string;
+      appointmentId?: string;
+      teleconsultId?: string;
+      variables: Record<string, string>;
+      actorId: string;
+      forceSend?: boolean;
+    }) => {
+      if (!serverDb.whatsappLogs) serverDb.whatsappLogs = [];
+      const normalizedPhone = normalizePhoneE164(input.recipientPhone);
+      const idempotencyKey = `${input.hospitalId}:${input.appointmentId || input.teleconsultId || normalizedPhone}:${input.templateKey}:${input.recipientRole}:${normalizedPhone}`;
+      if (!input.forceSend) {
+        const existing = serverDb.whatsappLogs.find(
+          (l) => l.idempotencyKey === idempotencyKey && (l.status === 'sent' || l.status === 'delivered' || l.status === 'read')
+        );
+        if (existing) return { log: existing, delivered: true, deduplicated: true };
+      }
+
+      const rec = serverIntegrations[input.hospitalId];
+      const templateName = rec?.whatsapp?.templates?.[input.templateKey] || DEFAULT_WA_TEMPLATES[input.templateKey] || input.templateKey;
+      const messagePreview = formatPreviewMessage(input.templateKey, input.variables);
+      const ts = new Date().toISOString();
+
+      const result = await executeWhatsAppCloudSend(input.hospitalId, {
+        templateKey: input.templateKey,
+        templateName,
+        recipientName: input.recipientName,
+        recipientPhone: normalizedPhone,
+        messagePreview,
+        variables: input.variables,
+      });
+
+      const logEntry = {
+        id: `wa-${crypto.randomUUID().slice(0, 10)}`,
+        tenantId: input.tenantId,
+        hospitalId: input.hospitalId,
+        branchId: input.branchId,
+        idempotencyKey,
+        templateKey: input.templateKey as NonNullable<HmsDatabase['whatsappLogs']>[number]['templateKey'],
+        templateName,
+        recipientRole: input.recipientRole,
+        recipientName: input.recipientName,
+        recipientPhone: normalizedPhone ? `+${normalizedPhone}` : input.recipientPhone,
+        appointmentId: input.appointmentId,
+        teleconsultId: input.teleconsultId,
+        messagePreview,
+        status: result.status,
+        providerMessageId: result.providerMessageId,
+        attempts: 1,
+        lastError: result.error,
+        lastAttemptAt: ts,
+        createdAt: ts,
+        createdBy: input.actorId,
+        updatedAt: ts,
+        updatedBy: input.actorId,
+        version: 1,
+        deletedAt: null,
+      };
+      serverDb.whatsappLogs.unshift(logEntry as NonNullable<HmsDatabase['whatsappLogs']>[number]);
+      if (serverDb.whatsappLogs.length > 500) {
+        serverDb.whatsappLogs = serverDb.whatsappLogs.slice(0, 500);
+      }
+      persistServerState('whatsapp-universal', new Set([input.tenantId]), false);
+      return { log: logEntry, delivered: result.ok, deduplicated: false };
+    };
+
+    // Authenticated staff route: send approved WhatsApp template to ANY valid E.164 WhatsApp number
+    app.post('/api/v1/integrations/whatsapp/send-any', async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId || !isHospitalStaffClaims(claims, hospitalId)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Only authorized hospital staff can send universal WhatsApp notifications.' });
+        return;
+      }
+
+      const recipientPhone = String(req.body?.recipientPhone || '').trim();
+      const normalized = normalizePhoneE164(recipientPhone);
+      if (!isValidWhatsAppE164(normalized)) {
+        res.status(400).json({
+          code: 'INVALID_PHONE',
+          message: 'Enter a valid WhatsApp number with country code (e.g. +919876543210, 7–15 digits).',
+        });
+        return;
+      }
+      if (req.body?.consentConfirmed !== true) {
+        res.status(400).json({
+          code: 'CONSENT_REQUIRED',
+          message: 'Recipient WhatsApp messaging consent must be confirmed before sending.',
+        });
+        return;
+      }
+
+      const allowedRoles = ['patient', 'doctor', 'reception', 'admin', 'staff', 'guest', 'external'] as const;
+      const rawRole = String(req.body?.recipientRole || 'external').trim();
+      const recipientRole = (allowedRoles as readonly string[]).includes(rawRole)
+        ? (rawRole as (typeof allowedRoles)[number])
+        : 'external';
+      const templateKey = String(req.body?.templateKey || 'appointment_confirmation').trim();
+      const recipientName = String(req.body?.recipientName || 'Recipient').trim();
+      const variables =
+        req.body?.variables && typeof req.body.variables === 'object'
+          ? (req.body.variables as Record<string, string>)
+          : {};
+
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId);
+      const result = await logAndSendUniversalWhatsApp({
+        hospitalId,
+        tenantId: access.tenantId,
+        branchId: req.body?.branchId ? String(req.body.branchId) : undefined,
+        templateKey,
+        recipientRole,
+        recipientName,
+        recipientPhone: `+${normalized}`,
+        appointmentId: req.body?.appointmentId ? String(req.body.appointmentId).trim() : undefined,
+        teleconsultId: req.body?.teleconsultId ? String(req.body.teleconsultId).trim() : undefined,
+        variables: {
+          hospitalName: hosp?.name || 'Hospital',
+          hospitalPhone: hosp?.phone || '',
+          ...variables,
+        },
+        actorId: claims.sub,
+        forceSend: true,
+      });
+
+      res.json(result);
+    });
+
+    // Public: list non-PHI doctors, departments, and open slots for a hospital
+    app.get('/api/v1/public/hospitals/:hospitalId/doctors', (req, res) => {
+      const hospitalId = String(req.params.hospitalId || '').trim();
+      const dateStr = String(req.query.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.deletedAt === null);
+      if (!hosp) {
+        res.status(404).json({ code: 'NOT_FOUND', message: 'Hospital not found.' });
+        return;
+      }
+
+      const branches = (serverDb.branches || []).filter(
+        (b) => b.tenantId === hosp.tenantId && b.hospitalId === hosp.id && b.deletedAt === null && b.isActive
+      );
+      const roleIds = new Set(
+        (serverDb.roles || [])
+          .filter((r) => r.tenantId === hosp.tenantId && r.deletedAt === null && (r.code === 'doctor' || r.code === 'resident'))
+          .map((r) => r.id)
+      );
+      const docUserIds = new Set(
+        (serverDb.memberships || [])
+          .filter((m) => m.tenantId === hosp.tenantId && m.hospitalId === hosp.id && m.deletedAt === null && m.isActive && m.roleIds.some((rid) => roleIds.has(rid)))
+          .map((m) => m.userId)
+      );
+
+      const defaultSlots = ['09:30', '10:00', '10:30', '11:00', '11:30', '12:00', '14:30', '15:00', '15:30', '16:00', '16:30', '17:00'];
+      const doctors = (serverDb.users || [])
+        .filter((u) => u.deletedAt === null && u.isActive && docUserIds.has(u.id))
+        .map((doc) => {
+          const opdSch = (serverDb.doctorSchedules || []).find(
+            (s) => s.tenantId === hosp.tenantId && s.doctorId === doc.id && s.deletedAt === null && s.isActive
+          );
+          const teleSch = (serverDb.teleconsultSchedules || []).find(
+            (s) => s.tenantId === hosp.tenantId && s.doctorId === doc.id && s.deletedAt === null && s.isActive
+          );
+          const bookedSlots = new Set(
+            (serverDb.appointments || [])
+              .filter(
+                (a) =>
+                  a.tenantId === hosp.tenantId &&
+                  a.doctorId === doc.id &&
+                  a.appointmentDate === dateStr &&
+                  a.deletedAt === null &&
+                  a.status !== 'cancelled'
+              )
+              .map((a) => a.slotTime)
+          );
+          const slots = defaultSlots.map((time) => ({ time, available: !bookedSlots.has(time) }));
+          return {
+            doctorId: doc.id,
+            fullName: doc.fullName,
+            departmentName: opdSch?.departmentName || teleSch?.departmentName || doc.departmentName || 'General Medicine',
+            designation: doc.designation || 'Consultant Doctor',
+            supportsOnline: true,
+            consultationFeePaise: teleSch?.feePaise ?? 50000,
+            slots,
+          };
+        });
+
+      res.json({
+        hospital: {
+          id: hosp.id,
+          name: hosp.name,
+          phone: hosp.phone,
+          email: hosp.email,
+          website: hosp.website || hosp.letterhead?.website || '',
+          city: hosp.address?.city || '',
+          state: hosp.address?.state || '',
+          logoDataUrl:
+            hosp.letterhead?.logoDataUrl &&
+            (hosp.letterhead.logoDataUrl.startsWith('data:image/') || hosp.letterhead.logoDataUrl.startsWith('https://'))
+              ? hosp.letterhead.logoDataUrl
+              : undefined,
+        },
+        branches: branches.map((b) => ({ id: b.id, name: b.name, code: b.code })),
+        doctors,
+      });
+    });
+
+    // Public: universal appointment booking (NO HMS account required!)
+    app.post('/api/v1/public/appointments', async (req, res) => {
+      const fullName = String(req.body?.fullName || '').trim();
+      const countryCode = String(req.body?.countryCode || '91').replace(/\D+/g, '') || '91';
+      const mobileRaw = String(req.body?.mobile || '').trim();
+      const whatsappRaw = String(req.body?.whatsappNumber || mobileRaw).trim();
+      const email = String(req.body?.email || '').trim().toLowerCase();
+      const hospitalId = String(req.body?.hospitalId || '').trim();
+      const doctorId = String(req.body?.doctorId || '').trim();
+      const departmentNameInput = String(req.body?.departmentName || '').trim();
+      const appointmentDate = String(req.body?.appointmentDate || '').slice(0, 10);
+      const slotTime = String(req.body?.slotTime || '').trim();
+      const appointmentType = req.body?.appointmentType === 'teleconsultation' ? 'teleconsultation' : 'in_person';
+      const reason = String(req.body?.reason || '').trim();
+      const whatsappConsent = Boolean(req.body?.whatsappConsent);
+
+      const mobileE164 = normalizePhoneE164(mobileRaw, countryCode);
+      const waE164 = normalizePhoneE164(whatsappRaw, countryCode);
+
+      if (fullName.length < 2) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Full name is required.' });
+        return;
+      }
+      if (!isValidWhatsAppE164(mobileE164) || !isValidWhatsAppE164(waE164)) {
+        res.status(400).json({
+          code: 'INVALID_PHONE',
+          message: 'Please enter a valid mobile and WhatsApp number with country code (7–15 digits).',
+        });
+        return;
+      }
+      if (!hospitalId || !doctorId || !/^\d{4}-\d{2}-\d{2}$/.test(appointmentDate) || !slotTime) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Please select hospital, doctor, appointment date, and time slot.',
+        });
+        return;
+      }
+      if (email && !email.includes('@')) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Please enter a valid email address or leave it blank.' });
+        return;
+      }
+
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.deletedAt === null);
+      if (!hosp) {
+        res.status(404).json({ code: 'NOT_FOUND', message: 'Selected hospital not found.' });
+        return;
+      }
+      const branch =
+        (serverDb.branches || []).find((b) => b.tenantId === hosp.tenantId && b.hospitalId === hosp.id && b.deletedAt === null && b.isActive) ||
+        (serverDb.branches || []).find((b) => b.tenantId === hosp.tenantId && b.deletedAt === null);
+      if (!branch) {
+        res.status(400).json({ code: 'NO_BRANCH', message: 'Hospital has no active branch configured.' });
+        return;
+      }
+      const doctor = (serverDb.users || []).find((u) => u.id === doctorId && u.deletedAt === null && u.isActive);
+      if (!doctor) {
+        res.status(404).json({ code: 'NOT_FOUND', message: 'Selected doctor not found.' });
+        return;
+      }
+
+      // Prevent duplicate active booking on same doctor + date + slot
+      const slotTaken = (serverDb.appointments || []).find(
+        (a) =>
+          a.tenantId === hosp.tenantId &&
+          a.doctorId === doctor.id &&
+          a.appointmentDate === appointmentDate &&
+          a.slotTime === slotTime &&
+          a.deletedAt === null &&
+          a.status !== 'cancelled'
+      );
+      if (slotTaken) {
+        res.status(409).json({
+          code: 'SLOT_TAKEN',
+          message: `The ${slotTime} slot on ${appointmentDate} with ${doctor.fullName} is already booked. Please choose another time.`,
+        });
+        return;
+      }
+
+      const ts = new Date().toISOString();
+      const opdSch = (serverDb.doctorSchedules || []).find(
+        (s) => s.tenantId === hosp.tenantId && s.doctorId === doctor.id && s.deletedAt === null
+      );
+      const departmentName = departmentNameInput || opdSch?.departmentName || doctor.departmentName || 'General Medicine';
+
+      // Create minimal guest patient record scoped strictly inside this hospital (no account needed, no enumeration)
+      const guestPatId = `pat-gst-${crypto.randomUUID().slice(0, 8)}`;
+      const uhidSeq = (serverDb.patients || []).filter((p) => p.tenantId === hosp.tenantId).length + 1;
+      const uhid = `${branch.code}/GST/${String(uhidSeq).padStart(5, '0')}`;
+      const newPatient = {
+        id: guestPatId,
+        tenantId: hosp.tenantId,
+        hospitalId: hosp.id,
+        branchId: branch.id,
+        uhid,
+        fullName,
+        mobile: `+${mobileE164}`,
+        email: email || undefined,
+        gender: 'other' as const,
+        ageYears: 0,
+        payerClass: 'cash' as const,
+        bloodGroup: 'unknown' as const,
+        address: { line1: 'Guest Booking', city: hosp.address?.city || '', state: hosp.address?.state || '', pinCode: hosp.address?.pinCode || '000000' },
+        emergencyContact: { name: fullName, relation: 'Self', mobile: `+${mobileE164}` },
+        idProofs: [],
+        createdAt: ts,
+        createdBy: 'public-guest',
+        updatedAt: ts,
+        updatedBy: 'public-guest',
+        version: 1,
+        deletedAt: null,
+      };
+      serverDb.patients.unshift(newPatient as unknown as HmsDatabase['patients'][number]);
+
+      const aptId = `apt-gst-${crypto.randomUUID().slice(0, 8)}`;
+      const newApt = {
+        id: aptId,
+        tenantId: hosp.tenantId,
+        hospitalId: hosp.id,
+        branchId: branch.id,
+        patientId: guestPatId,
+        patientName: fullName,
+        patientUhid: uhid,
+        doctorId: doctor.id,
+        doctorName: doctor.fullName,
+        departmentName,
+        appointmentDate,
+        slotTime,
+        source: 'portal' as const,
+        visitType: 'new' as const,
+        appointmentType,
+        status: 'booked' as const,
+        chiefComplaint: reason || 'General consultation',
+        bookedAt: ts,
+        createdAt: ts,
+        createdBy: 'public-guest',
+        updatedAt: ts,
+        updatedBy: 'public-guest',
+        version: 1,
+        deletedAt: null,
+      };
+      serverDb.appointments.unshift(newApt as HmsDatabase['appointments'][number]);
+
+      let teleconsultId: string | undefined;
+      if (appointmentType === 'teleconsultation') {
+        const teleSch = (serverDb.teleconsultSchedules || []).find(
+          (s) => s.tenantId === hosp.tenantId && s.doctorId === doctor.id && s.deletedAt === null
+        );
+        teleconsultId = `tc-gst-${crypto.randomUUID().slice(0, 8)}`;
+        const roomCode = `GST-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+        serverDb.teleconsultSessions.unshift({
+          id: teleconsultId,
+          tenantId: hosp.tenantId,
+          hospitalId: hosp.id,
+          branchId: branch.id,
+          appointmentId: aptId,
+          appointmentType: 'teleconsultation',
+          roomCode,
+          patientId: guestPatId,
+          patientName: fullName,
+          patientUhid: uhid,
+          patientAgeYears: 0,
+          patientMobile: `+${mobileE164}`,
+          doctorId: doctor.id,
+          doctorName: doctor.fullName,
+          departmentName,
+          scheduledDate: appointmentDate,
+          slotTime,
+          bookingSource: 'portal',
+          chiefComplaint: reason || 'Online consultation',
+          status: 'booked',
+          serviceId: teleSch?.teleconsultServiceId || 'svc-tele',
+          feePaise: teleSch?.feePaise ?? 50000,
+          paymentStatus: 'pending',
+          recordingEnabled: false,
+          patientRecordingConsent: false,
+          createdAt: ts,
+          createdBy: 'public-guest',
+          updatedAt: ts,
+          updatedBy: 'public-guest',
+          version: 1,
+          deletedAt: null,
+        });
+      }
+
+      // Generate opaque CSPRNG tokens (stored SHA-256 hashed at rest in serverIntegrations)
+      const rawTrackingToken = crypto.randomBytes(24).toString('base64url');
+      const rawInviteToken = crypto.randomBytes(24).toString('base64url');
+      const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24 * 7).toISOString(); // 7 days
+      const handoffCode = String(crypto.randomInt(100000, 999999));
+      const inviteRecord: GuestInviteSecretRecord = {
+        id: `ginv-${crypto.randomUUID().slice(0, 8)}`,
+        tenantId: hosp.tenantId,
+        hospitalId: hosp.id,
+        branchId: branch.id,
+        appointmentId: aptId,
+        teleconsultId,
+        tokenHash: sha256Hex(rawInviteToken),
+        trackingTokenHash: sha256Hex(rawTrackingToken),
+        guestName: fullName,
+        guestPhoneE164: `+${mobileE164}`,
+        guestWhatsAppE164: `+${waE164}`,
+        guestEmail: email || undefined,
+        doctorId: doctor.id,
+        doctorName: doctor.fullName,
+        departmentName,
+        appointmentDate,
+        slotTime,
+        appointmentType,
+        reason: reason || undefined,
+        whatsappConsent,
+        consentCapturedAt: whatsappConsent ? ts : undefined,
+        expiresAt,
+        otpAttempts: 0,
+        staffHandoffCode: handoffCode,
+        doctorApprovalStatus: 'pending_verification',
+        createdAt: ts,
+        updatedAt: ts,
+      };
+
+      const intRec = serverIntegrations[hospitalId] || { hospitalId, tenantId: hosp.tenantId };
+      if (!intRec.guestInvites) intRec.guestInvites = [];
+      intRec.guestInvites.unshift(inviteRecord);
+      if (intRec.guestInvites.length > 500) intRec.guestInvites = intRec.guestInvites.slice(0, 500);
+      serverIntegrations[hospitalId] = intRec;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      persistServerState('public-booking', new Set([hosp.tenantId]), false);
+
+      const origin = getOriginForLinks(req);
+      const trackingPath = `/track/${rawTrackingToken}`;
+      const consultPath = `/guest-consult/${rawInviteToken}`;
+      const trackingUrl = origin ? `${origin}${trackingPath}` : trackingPath;
+      const consultUrl = origin ? `${origin}${consultPath}` : consultPath;
+
+      const aptCode = aptId.slice(-8).toUpperCase();
+      const baseVars = {
+        hospitalName: hosp.name,
+        hospitalPhone: hosp.phone || '',
+        patientName: fullName,
+        doctorName: doctor.fullName,
+        date: appointmentDate,
+        time: slotTime,
+        type: appointmentType === 'teleconsultation' ? 'Online Video' : 'In-Person',
+        appointmentId: aptCode,
+        meetingUrl: appointmentType === 'teleconsultation' ? consultUrl : trackingUrl,
+        trackingUrl,
+      };
+
+      // Dispatch WhatsApp notifications to patient (if consented), doctor, and hospital reception
+      const notificationResults: Record<string, { delivered: boolean; status: string; error?: string }> = {};
+      if (whatsappConsent) {
+        const patWa = await logAndSendUniversalWhatsApp({
+          hospitalId: hosp.id,
+          tenantId: hosp.tenantId,
+          branchId: branch.id,
+          templateKey: appointmentType === 'teleconsultation' ? 'guest_invite' : 'appointment_confirmation',
+          recipientRole: 'guest',
+          recipientName: fullName,
+          recipientPhone: `+${waE164}`,
+          appointmentId: aptId,
+          teleconsultId,
+          variables: baseVars,
+          actorId: 'public-guest',
+        });
+        notificationResults.patient = {
+          delivered: patWa.delivered,
+          status: patWa.log.status,
+          error: patWa.log.lastError,
+        };
+      } else {
+        notificationResults.patient = { delivered: false, status: 'skipped_no_consent' };
+      }
+
+      if (doctor.mobile) {
+        const docWa = await logAndSendUniversalWhatsApp({
+          hospitalId: hosp.id,
+          tenantId: hosp.tenantId,
+          branchId: branch.id,
+          templateKey: 'appointment_confirmation',
+          recipientRole: 'doctor',
+          recipientName: doctor.fullName,
+          recipientPhone: doctor.mobile,
+          appointmentId: aptId,
+          teleconsultId,
+          variables: baseVars,
+          actorId: 'public-guest',
+        });
+        notificationResults.doctor = {
+          delivered: docWa.delivered,
+          status: docWa.log.status,
+          error: docWa.log.lastError,
+        };
+      }
+
+      const receptionPhone = intRec.whatsapp?.receptionWhatsAppNumber || hosp.phone || '';
+      const receptionNormalized = normalizePhoneE164(receptionPhone);
+      if (receptionNormalized && isValidWhatsAppE164(receptionNormalized)) {
+        const recWa = await logAndSendUniversalWhatsApp({
+          hospitalId: hosp.id,
+          tenantId: hosp.tenantId,
+          branchId: branch.id,
+          templateKey: 'appointment_confirmation',
+          recipientRole: 'reception',
+          recipientName: `${hosp.name} Reception`,
+          recipientPhone: `+${receptionNormalized}`,
+          appointmentId: aptId,
+          teleconsultId,
+          variables: baseVars,
+          actorId: 'public-guest',
+        });
+        notificationResults.reception = {
+          delivered: recWa.delivered,
+          status: recWa.log.status,
+          error: recWa.log.lastError,
+        };
+      } else {
+        notificationResults.reception = {
+          delivered: false,
+          status: 'skipped_no_reception_phone',
+          error: 'Configure Reception WhatsApp Number in Admin → Branding & Integrations.',
+        };
+      }
+
+      res.status(201).json({
+        appointmentId: aptId,
+        appointmentCode: aptCode,
+        teleconsultId,
+        status: 'booked',
+        hospital: {
+          id: hosp.id,
+          name: hosp.name,
+          phone: hosp.phone,
+          logoDataUrl: hosp.letterhead?.logoDataUrl,
+        },
+        doctorName: doctor.fullName,
+        departmentName,
+        appointmentDate,
+        slotTime,
+        appointmentType,
+        trackingPath,
+        trackingUrl,
+        consultPath,
+        consultUrl,
+        expiresAt,
+        notifications: notificationResults,
+      });
+    });
+
+    // Public: zero-PHI appointment tracking link
+    app.get('/api/v1/public/appointments/track/:token', (req, res) => {
+      const found = findGuestInviteByToken(String(req.params.token || '').trim(), 'trackingTokenHash');
+      if (!found) {
+        res.status(404).json({ code: 'NOT_FOUND', message: 'Tracking link not found or invalid.' });
+        return;
+      }
+      const { invite, hospitalId } = found;
+      if (new Date(invite.expiresAt).getTime() < Date.now()) {
+        res.status(410).json({ code: 'LINK_EXPIRED', message: 'This appointment link has expired.' });
+        return;
+      }
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId);
+      const apt = (serverDb.appointments || []).find((a) => a.id === invite.appointmentId && a.deletedAt === null);
+      const tc = invite.teleconsultId
+        ? (serverDb.teleconsultSessions || []).find((t) => t.id === invite.teleconsultId && t.deletedAt === null)
+        : undefined;
+
+      const sameDocQueue = (serverDb.appointments || []).filter(
+        (a) =>
+          a.tenantId === invite.tenantId &&
+          a.doctorId === invite.doctorId &&
+          a.appointmentDate === invite.appointmentDate &&
+          a.deletedAt === null &&
+          (a.status === 'booked' || a.status === 'arrived' || a.status === 'in_consultation')
+      );
+      const queueIdx = sameDocQueue.findIndex((a) => a.id === invite.appointmentId);
+
+      res.json({
+        appointmentCode: invite.appointmentId.slice(-8).toUpperCase(),
+        status: apt?.status || 'booked',
+        guestName: invite.guestName,
+        doctorName: invite.doctorName,
+        departmentName: invite.departmentName,
+        appointmentDate: invite.appointmentDate,
+        slotTime: invite.slotTime,
+        appointmentType: invite.appointmentType,
+        queuePosition: queueIdx >= 0 ? queueIdx + 1 : null,
+        totalInQueue: sameDocQueue.length,
+        teleconsultStatus: tc?.status || null,
+        doctorApprovalStatus: invite.doctorApprovalStatus,
+        hospital: hosp
+          ? {
+              id: hosp.id,
+              name: hosp.name,
+              phone: hosp.phone,
+              email: hosp.email,
+              logoDataUrl:
+                hosp.letterhead?.logoDataUrl &&
+                (hosp.letterhead.logoDataUrl.startsWith('data:image/') || hosp.letterhead.logoDataUrl.startsWith('https://'))
+                  ? hosp.letterhead.logoDataUrl
+                  : undefined,
+            }
+          : null,
+      });
+    });
+
+    // Public: request OTP for guest consultation access (never returns plaintext OTP!)
+    app.post('/api/v1/public/guest/request-otp', async (req, res) => {
+      const rawToken = String(req.body?.inviteToken || '').trim();
+      const found = findGuestInviteByToken(rawToken, 'tokenHash');
+      if (!found) {
+        res.status(404).json({ code: 'INVALID_INVITE', message: 'Invalid consultation link.' });
+        return;
+      }
+      const { invite, hospitalId } = found;
+      if (new Date(invite.expiresAt).getTime() < Date.now()) {
+        res.status(410).json({ code: 'LINK_EXPIRED', message: 'This consultation link has expired.' });
+        return;
+      }
+      if (invite.otpLastSentAt && Date.now() - new Date(invite.otpLastSentAt).getTime() < 30_000) {
+        res.status(429).json({ code: 'RATE_LIMITED', message: 'Please wait 30 seconds before requesting another OTP.' });
+        return;
+      }
+
+      const otpCode = String(crypto.randomInt(100000, 999999));
+      const salt = crypto.randomBytes(16).toString('hex');
+      const otpHash = sha256Hex(`${salt}:${otpCode}`);
+      const ts = new Date().toISOString();
+      invite.otpHash = otpHash;
+      invite.otpSalt = salt;
+      invite.otpExpiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
+      invite.otpAttempts = 0;
+      invite.otpLastSentAt = ts;
+      invite.staffHandoffCode = otpCode;
+      invite.updatedAt = ts;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId);
+      const waOut = await logAndSendUniversalWhatsApp({
+        hospitalId,
+        tenantId: invite.tenantId,
+        branchId: invite.branchId,
+        templateKey: 'guest_otp',
+        recipientRole: 'guest',
+        recipientName: invite.guestName,
+        recipientPhone: invite.guestWhatsAppE164,
+        appointmentId: invite.appointmentId,
+        teleconsultId: invite.teleconsultId,
+        variables: {
+          hospitalName: hosp?.name || 'Hospital',
+          patientName: invite.guestName,
+          otpCode,
+        },
+        actorId: 'guest-otp',
+        forceSend: true,
+      });
+
+      const maskedPhone = `${invite.guestWhatsAppE164.slice(0, 4)}****${invite.guestWhatsAppE164.slice(-3)}`;
+      res.json({
+        sentViaWhatsApp: waOut.delivered,
+        maskedPhone,
+        expiresInMinutes: 10,
+        message: waOut.delivered
+          ? `A 6-digit verification code was sent to your WhatsApp (${maskedPhone}).`
+          : 'WhatsApp Cloud API is not active for this hospital yet. Ask reception or your doctor for the 6-digit guest verification code shown on their waiting room screen.',
+      });
+    });
+
+    // Public: verify guest OTP & issue scoped short-lived guest_consult token (NO HMS account created)
+    app.post('/api/v1/public/guest/verify-otp', (req, res) => {
+      const rawToken = String(req.body?.inviteToken || '').trim();
+      const enteredName = String(req.body?.guestName || '').trim();
+      const enteredOtp = String(req.body?.otpCode || '').replace(/\D+/g, '');
+
+      if (enteredName.length < 2 || enteredOtp.length !== 6) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Enter your full name and the 6-digit verification code.' });
+        return;
+      }
+
+      const found = findGuestInviteByToken(rawToken, 'tokenHash');
+      if (!found) {
+        res.status(404).json({ code: 'INVALID_INVITE', message: 'Invalid consultation link.' });
+        return;
+      }
+      const { invite } = found;
+      if (new Date(invite.expiresAt).getTime() < Date.now()) {
+        res.status(410).json({ code: 'LINK_EXPIRED', message: 'This consultation link has expired.' });
+        return;
+      }
+      if ((invite.otpAttempts || 0) >= 5) {
+        res.status(429).json({ code: 'TOO_MANY_ATTEMPTS', message: 'Too many invalid attempts. Please request a new code.' });
+        return;
+      }
+
+      const hasValidOtpHash =
+        invite.otpHash &&
+        invite.otpSalt &&
+        invite.otpExpiresAt &&
+        new Date(invite.otpExpiresAt).getTime() >= Date.now() &&
+        safeEqualsHex(sha256Hex(`${invite.otpSalt}:${enteredOtp}`), invite.otpHash);
+
+      const hasValidHandoff =
+        Boolean(invite.staffHandoffCode) && safeEqualsHex(sha256Hex(enteredOtp), sha256Hex(invite.staffHandoffCode!));
+
+      if (!hasValidOtpHash && !hasValidHandoff) {
+        invite.otpAttempts = (invite.otpAttempts || 0) + 1;
+        invite.updatedAt = new Date().toISOString();
+        writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+        res.status(401).json({ code: 'INVALID_OTP', message: 'Invalid or expired verification code.' });
+        return;
+      }
+
+      const ts = new Date().toISOString();
+      invite.verifiedAt = ts;
+      invite.verifiedName = enteredName;
+      invite.checkedInAt = invite.checkedInAt || ts;
+      invite.otpHash = undefined;
+      invite.otpSalt = undefined;
+      invite.otpExpiresAt = undefined;
+      invite.otpAttempts = 0;
+      if (invite.doctorApprovalStatus === 'pending_verification') {
+        invite.doctorApprovalStatus = 'waiting_approval';
+      }
+      invite.updatedAt = ts;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+
+      // Move appointment & teleconsult into waiting room automatically
+      const apt = (serverDb.appointments || []).find((a) => a.id === invite.appointmentId && a.deletedAt === null);
+      if (apt && apt.status === 'booked') {
+        apt.status = 'arrived';
+        apt.arrivedAt = apt.arrivedAt || ts;
+        apt.updatedAt = ts;
+      }
+      if (invite.teleconsultId) {
+        const tc = (serverDb.teleconsultSessions || []).find((t) => t.id === invite.teleconsultId && t.deletedAt === null);
+        if (tc && tc.status === 'booked') {
+          tc.status = 'patient_waiting';
+          tc.patientJoinedAt = tc.patientJoinedAt || ts;
+          tc.updatedAt = ts;
+        }
+      }
+      persistServerState('guest-checkin', new Set([invite.tenantId]), false);
+
+      const { token: guestToken } = signToken({
+        kind: 'guest_consult',
+        inviteId: invite.id,
+        hospitalId: invite.hospitalId,
+        tenantId: invite.tenantId,
+        appointmentId: invite.appointmentId,
+        teleconsultId: invite.teleconsultId || '',
+        guestName: enteredName,
+      });
+
+      res.json({
+        guestToken,
+        guestName: enteredName,
+        doctorApprovalStatus: invite.doctorApprovalStatus,
+      });
+    });
+
+    const extractGuestClaims = (req: Request, res: Response): { invite: GuestInviteSecretRecord; hospitalId: string } | null => {
+      const auth = String(req.headers.authorization || '');
+      const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : String(req.headers['x-guest-token'] || '').trim();
+      if (!token) {
+        res.status(401).json({ code: 'UNAUTHORIZED', message: 'Guest verification token required.' });
+        return null;
+      }
+      const parsed = verifyToken(token);
+      if (!parsed || parsed.kind !== 'guest_consult' || typeof parsed.inviteId !== 'string' || typeof parsed.hospitalId !== 'string') {
+        res.status(401).json({ code: 'UNAUTHORIZED', message: 'Invalid or expired guest session.' });
+        return null;
+      }
+      const rec = serverIntegrations[parsed.hospitalId];
+      const invite = rec?.guestInvites?.find((i) => i.id === parsed.inviteId);
+      if (!invite || new Date(invite.expiresAt).getTime() < Date.now()) {
+        res.status(410).json({ code: 'LINK_EXPIRED', message: 'Guest consultation invite has expired.' });
+        return null;
+      }
+      return { invite, hospitalId: parsed.hospitalId };
+    };
+
+    // Guest-token-only: live waiting room state (NO medical records, Meet link revealed ONLY when doctor approved!)
+    app.get('/api/v1/public/guest/session', (req, res) => {
+      const ctx = extractGuestClaims(req, res);
+      if (!ctx) return;
+      const { invite, hospitalId } = ctx;
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId);
+      const apt = (serverDb.appointments || []).find((a) => a.id === invite.appointmentId && a.deletedAt === null);
+      const tc = invite.teleconsultId
+        ? (serverDb.teleconsultSessions || []).find((t) => t.id === invite.teleconsultId && t.deletedAt === null)
+        : undefined;
+      const docAvail = (serverDb.doctorAvailability || []).find(
+        (d) => d.tenantId === invite.tenantId && d.doctorId === invite.doctorId
+      );
+      const sameDocQueue = (serverDb.appointments || []).filter(
+        (a) =>
+          a.tenantId === invite.tenantId &&
+          a.doctorId === invite.doctorId &&
+          a.appointmentDate === invite.appointmentDate &&
+          a.deletedAt === null &&
+          (a.status === 'booked' || a.status === 'arrived' || a.status === 'in_consultation')
+      );
+      const queueIdx = sameDocQueue.findIndex((a) => a.id === invite.appointmentId);
+
+      // Gate genuine Google Meet URL behind explicit doctor approval!
+      const isApproved = invite.doctorApprovalStatus === 'approved';
+      const safeMeetUrl =
+        isApproved && tc?.meetingUrl && /^https:\/\//i.test(tc.meetingUrl) ? tc.meetingUrl : undefined;
+
+      res.json({
+        appointmentCode: invite.appointmentId.slice(-8).toUpperCase(),
+        guestName: invite.verifiedName || invite.guestName,
+        doctorName: invite.doctorName,
+        departmentName: invite.departmentName,
+        appointmentDate: invite.appointmentDate,
+        slotTime: invite.slotTime,
+        appointmentType: invite.appointmentType,
+        appointmentStatus: apt?.status || 'booked',
+        teleconsultStatus: tc?.status || null,
+        doctorAvailability: docAvail?.status || 'available',
+        doctorApprovalStatus: invite.doctorApprovalStatus,
+        approvedAt: invite.approvedAt,
+        queuePosition: queueIdx >= 0 ? queueIdx + 1 : null,
+        estimatedWaitMinutes: queueIdx >= 0 ? queueIdx * 10 : 0,
+        meetingUrl: safeMeetUrl,
+        meetingProviderStatus: tc?.meetingProviderStatus || 'not_configured',
+        hospital: hosp
+          ? {
+              id: hosp.id,
+              name: hosp.name,
+              phone: hosp.phone,
+              logoDataUrl:
+                hosp.letterhead?.logoDataUrl &&
+                (hosp.letterhead.logoDataUrl.startsWith('data:image/') || hosp.letterhead.logoDataUrl.startsWith('https://'))
+                  ? hosp.letterhead.logoDataUrl
+                  : undefined,
+            }
+          : null,
+      });
+    });
+
+    // Guest-token-only: re-ping check-in in waiting room
+    app.post('/api/v1/public/guest/check-in', (req, res) => {
+      const ctx = extractGuestClaims(req, res);
+      if (!ctx) return;
+      const { invite } = ctx;
+      const ts = new Date().toISOString();
+      invite.checkedInAt = invite.checkedInAt || ts;
+      if (invite.doctorApprovalStatus === 'pending_verification') {
+        invite.doctorApprovalStatus = 'waiting_approval';
+      }
+      invite.updatedAt = ts;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      res.json({ ok: true, doctorApprovalStatus: invite.doctorApprovalStatus });
+    });
+
+    // Authenticated staff: list active guest invites for hospital waiting room
+    app.get('/api/v1/telemedicine/guest-invites', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.query.hospitalId || claims.hospitalId || '').trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId || !isHospitalStaffClaims(claims, hospitalId)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Only authorized hospital staff can view guest invites.' });
+        return;
+      }
+      const list = (serverIntegrations[hospitalId]?.guestInvites || []).map((inv) => ({
+        id: inv.id,
+        appointmentId: inv.appointmentId,
+        teleconsultId: inv.teleconsultId,
+        guestName: inv.verifiedName || inv.guestName,
+        guestPhoneE164: inv.guestPhoneE164,
+        guestWhatsAppE164: inv.guestWhatsAppE164,
+        doctorId: inv.doctorId,
+        doctorName: inv.doctorName,
+        departmentName: inv.departmentName,
+        appointmentDate: inv.appointmentDate,
+        slotTime: inv.slotTime,
+        appointmentType: inv.appointmentType,
+        expiresAt: inv.expiresAt,
+        verifiedAt: inv.verifiedAt,
+        checkedInAt: inv.checkedInAt,
+        doctorApprovalStatus: inv.doctorApprovalStatus,
+        approvedByDoctorName: inv.approvedByDoctorName,
+        approvedAt: inv.approvedAt,
+        staffHandoffCode: inv.staffHandoffCode,
+      }));
+      res.json({ invites: list.slice(0, 150) });
+    });
+
+    // Authenticated staff: create/refresh secure guest consultation invite for any appointment & send on WhatsApp
+    app.post('/api/v1/telemedicine/guest-invite', async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const appointmentId = String(req.body?.appointmentId || '').trim();
+      const recipientPhoneOverride = String(req.body?.whatsappNumber || '').trim();
+      const sendWhatsApp = req.body?.sendWhatsApp !== false;
+
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId || !isHospitalStaffClaims(claims, hospitalId)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Only authorized hospital staff can issue guest consultation invites.' });
+        return;
+      }
+      const apt = (serverDb.appointments || []).find(
+        (a) => a.id === appointmentId && a.tenantId === access.tenantId && a.deletedAt === null
+      );
+      if (!apt) {
+        res.status(404).json({ code: 'NOT_FOUND', message: 'Appointment not found.' });
+        return;
+      }
+      const pat = (serverDb.patients || []).find((p) => p.id === apt.patientId);
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId);
+      const tc = (serverDb.teleconsultSessions || []).find((t) => t.appointmentId === apt.id && t.deletedAt === null);
+
+      const rawInviteToken = crypto.randomBytes(24).toString('base64url');
+      const rawTrackingToken = crypto.randomBytes(24).toString('base64url');
+      const handoffCode = String(crypto.randomInt(100000, 999999));
+      const ts = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24 * 7).toISOString();
+      const waPhone = normalizePhoneE164(recipientPhoneOverride || pat?.mobile || '');
+
+      const intRec = serverIntegrations[hospitalId] || { hospitalId, tenantId: access.tenantId };
+      if (!intRec.guestInvites) intRec.guestInvites = [];
+      let invite = intRec.guestInvites.find((i) => i.appointmentId === apt.id);
+      if (invite) {
+        invite.tokenHash = sha256Hex(rawInviteToken);
+        invite.trackingTokenHash = sha256Hex(rawTrackingToken);
+        invite.staffHandoffCode = handoffCode;
+        invite.expiresAt = expiresAt;
+        if (isValidWhatsAppE164(waPhone)) invite.guestWhatsAppE164 = `+${waPhone}`;
+        invite.updatedAt = ts;
+      } else {
+        invite = {
+          id: `ginv-${crypto.randomUUID().slice(0, 8)}`,
+          tenantId: access.tenantId,
+          hospitalId,
+          branchId: apt.branchId,
+          appointmentId: apt.id,
+          teleconsultId: tc?.id,
+          tokenHash: sha256Hex(rawInviteToken),
+          trackingTokenHash: sha256Hex(rawTrackingToken),
+          guestName: apt.patientName,
+          guestPhoneE164: isValidWhatsAppE164(waPhone) ? `+${waPhone}` : pat?.mobile || '',
+          guestWhatsAppE164: isValidWhatsAppE164(waPhone) ? `+${waPhone}` : pat?.mobile || '',
+          guestEmail: pat?.email,
+          doctorId: apt.doctorId,
+          doctorName: apt.doctorName,
+          departmentName: apt.departmentName,
+          appointmentDate: apt.appointmentDate,
+          slotTime: apt.slotTime,
+          appointmentType: apt.appointmentType || (tc ? 'teleconsultation' : 'in_person'),
+          reason: apt.chiefComplaint,
+          whatsappConsent: true,
+          consentCapturedAt: ts,
+          expiresAt,
+          otpAttempts: 0,
+          staffHandoffCode: handoffCode,
+          doctorApprovalStatus: 'pending_verification',
+          createdAt: ts,
+          updatedAt: ts,
+        };
+        intRec.guestInvites.unshift(invite);
+      }
+      serverIntegrations[hospitalId] = intRec;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+
+      const origin = getOriginForLinks(req);
+      const consultPath = `/guest-consult/${rawInviteToken}`;
+      const trackingPath = `/track/${rawTrackingToken}`;
+      const consultUrl = origin ? `${origin}${consultPath}` : consultPath;
+      const trackingUrl = origin ? `${origin}${trackingPath}` : trackingPath;
+
+      let waDelivered = false;
+      let waError: string | undefined;
+      if (sendWhatsApp && isValidWhatsAppE164(waPhone)) {
+        const waOut = await logAndSendUniversalWhatsApp({
+          hospitalId,
+          tenantId: access.tenantId,
+          branchId: apt.branchId,
+          templateKey: 'guest_invite',
+          recipientRole: 'guest',
+          recipientName: apt.patientName,
+          recipientPhone: `+${waPhone}`,
+          appointmentId: apt.id,
+          teleconsultId: tc?.id,
+          variables: {
+            hospitalName: hosp?.name || 'Hospital',
+            patientName: apt.patientName,
+            doctorName: apt.doctorName,
+            date: apt.appointmentDate,
+            time: apt.slotTime,
+            appointmentId: apt.id.slice(-8).toUpperCase(),
+            meetingUrl: consultUrl,
+          },
+          actorId: claims.sub,
+          forceSend: true,
+        });
+        waDelivered = waOut.delivered;
+        waError = waOut.log.lastError;
+      }
+
+      res.json({
+        inviteId: invite.id,
+        consultPath,
+        consultUrl,
+        trackingPath,
+        trackingUrl,
+        staffHandoffCode: handoffCode,
+        expiresAt,
+        whatsappDelivered: waDelivered,
+        whatsappError: waError,
+      });
+    });
+
+    // Authenticated doctor/staff: approve/admit or deny a guest in the digital waiting room
+    app.post('/api/v1/telemedicine/guest-approve', async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const inviteId = String(req.body?.inviteId || '').trim();
+      const decision = req.body?.decision === 'denied' ? 'denied' : 'approved';
+
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId || !isHospitalStaffClaims(claims, hospitalId)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Only authorized doctors or hospital staff can approve guest entry.' });
+        return;
+      }
+      const invite = (serverIntegrations[hospitalId]?.guestInvites || []).find((i) => i.id === inviteId);
+      if (!invite) {
+        res.status(404).json({ code: 'NOT_FOUND', message: 'Guest invite not found.' });
+        return;
+      }
+
+      const actorUser = (serverDb.users || []).find((u) => u.id === claims.sub);
+      const ts = new Date().toISOString();
+      invite.doctorApprovalStatus = decision;
+      invite.approvedByDoctorId = claims.sub;
+      invite.approvedByDoctorName = actorUser?.fullName || claims.email;
+      invite.approvedAt = ts;
+      invite.updatedAt = ts;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+
+      if (decision === 'approved') {
+        const apt = (serverDb.appointments || []).find((a) => a.id === invite.appointmentId && a.deletedAt === null);
+        if (apt && (apt.status === 'booked' || apt.status === 'arrived')) {
+          apt.status = 'in_consultation';
+          apt.consultStartedAt = apt.consultStartedAt || ts;
+          apt.updatedAt = ts;
+        }
+        const tc = invite.teleconsultId
+          ? (serverDb.teleconsultSessions || []).find((t) => t.id === invite.teleconsultId && t.deletedAt === null)
+          : undefined;
+        if (tc) {
+          tc.status = 'in_consultation';
+          tc.doctorJoinedAt = tc.doctorJoinedAt || ts;
+          tc.updatedAt = ts;
+        }
+        persistServerState('guest-approve', new Set([access.tenantId]), false);
+
+        // If a genuine Meet link exists, alert guest via WhatsApp
+        if (tc?.meetingUrl && invite.whatsappConsent && invite.guestWhatsAppE164) {
+          const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId);
+          void logAndSendUniversalWhatsApp({
+            hospitalId,
+            tenantId: access.tenantId,
+            branchId: invite.branchId,
+            templateKey: 'doctor_ready',
+            recipientRole: 'guest',
+            recipientName: invite.guestName,
+            recipientPhone: invite.guestWhatsAppE164,
+            appointmentId: invite.appointmentId,
+            teleconsultId: tc.id,
+            variables: {
+              hospitalName: hosp?.name || 'Hospital',
+              patientName: invite.guestName,
+              doctorName: invite.doctorName,
+              appointmentId: invite.appointmentId.slice(-8).toUpperCase(),
+              meetingUrl: tc.meetingUrl,
+            },
+            actorId: claims.sub,
+          });
+        }
+      }
+
+      res.json({
+        ok: true,
+        inviteId: invite.id,
+        doctorApprovalStatus: invite.doctorApprovalStatus,
+        approvedByDoctorName: invite.approvedByDoctorName,
+        approvedAt: invite.approvedAt,
       });
     });
   }

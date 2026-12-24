@@ -34,6 +34,7 @@ export { analyticsApi } from './analytics';
 export { dataQualityApi } from './dataQuality';
 export { aiAssistant } from '../ai';
 export { telemedicineApi } from './telemedicine';
+export { waitingRoomApi, type WaitingRoomEntry, type WaitingRoomDoctorCard, type WaitingRoomDisplayStatus } from './waitingRoom';
 export { complianceApi } from './compliance';
 export { hasPermission } from './guard';
 export {
@@ -83,6 +84,7 @@ import { analyticsApi } from './analytics';
 import { dataQualityApi } from './dataQuality';
 import { aiAssistant } from '../ai';
 import { telemedicineApi } from './telemedicine';
+import { waitingRoomApi } from './waitingRoom';
 import { complianceApi } from './compliance';
 
 export const api = {
@@ -125,5 +127,6 @@ export const api = {
   dataQuality: dataQualityApi,
   ai: aiAssistant,
   telemedicine: telemedicineApi,
+  waitingRoom: waitingRoomApi,
   compliance: complianceApi,
 };

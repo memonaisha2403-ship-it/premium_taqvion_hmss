@@ -5,6 +5,7 @@ import {
   CalendarPlus,
   CheckCircle2,
   CreditCard,
+  ExternalLink,
   FileCheck2,
   HeartHandshake,
   MessageSquarePlus,
@@ -19,7 +20,9 @@ import {
   WifiOff,
   XCircle,
 } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import { api } from '../../api';
+import { integrationsClient } from '../../api/integrationsClient';
 import { DPDP_STANDALONE_NOTICES } from '../../api/seedStep10';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
@@ -28,6 +31,7 @@ import type { DpdpRequestType } from '../../types/compliance';
 import type { ConsentType } from '../../types/patient';
 import { formatINR, formatISTDateTime } from '../../utils/format';
 import { Button, ErrorState, Input, Modal, Select, StatusChip, Textarea } from '../../components/ui';
+import { HospitalBrandMark } from '../../components/common/HospitalBrandMark';
 import { PWAInstallButton } from '../../components/layout/PWAInstallButton';
 import { OfflineIndicator } from '../../components/layout/OfflineIndicator';
 import { TelemedicineRoomModal } from '../telemedicine/TelemedicineRoomModal';
@@ -92,6 +96,7 @@ const PORTAL_COPY: Record<
 };
 
 export function PatientPortalPage() {
+  const navigate = useNavigate();
   const { session, setLanguage } = useAuthStore();
   const pushToast = useToastStore((s) => s.push);
 
@@ -200,13 +205,27 @@ export function PatientPortalPage() {
           chiefComplaint: complaint || 'Video Teleconsultation from Portal',
         });
         setComplaint('');
+        void integrationsClient.notifyAppointmentEvent(session, {
+          templateKey: 'appointment_confirmation',
+          hospitalId: tc.hospitalId,
+          branchId: tc.branchId,
+          appointmentId: tc.appointmentId,
+          teleconsultId: tc.id,
+          patientName: dash.activePatient.fullName,
+          patientPhone: dash.activePatient.mobile,
+          doctorName: tc.doctorName,
+          appointmentDate: aptDate,
+          slotTime: activeTeleSlot,
+          appointmentType: 'teleconsultation',
+          notifyDoctor: true,
+        });
         pushToast({
           variant: 'success',
           title: `Video Teleconsult Booked (${tc.roomCode})`,
           message: `Complete pre-visit UPI payment (${formatINR(tc.feePaise)}) & consent before joining.`,
         });
       } else {
-        api.patientPortal.bookAppointment(session, {
+        const apt = api.patientPortal.bookAppointment(session, {
           patientId: dash.activePatient.id,
           doctorId: activeDocId,
           appointmentDate: aptDate,
@@ -214,6 +233,19 @@ export function PatientPortalPage() {
           chiefComplaint: complaint,
         });
         setComplaint('');
+        void integrationsClient.notifyAppointmentEvent(session, {
+          templateKey: 'appointment_confirmation',
+          hospitalId: apt.hospitalId,
+          branchId: apt.branchId,
+          appointmentId: apt.id,
+          patientName: dash.activePatient.fullName,
+          patientPhone: dash.activePatient.mobile,
+          doctorName: apt.doctorName,
+          appointmentDate: aptDate,
+          slotTime,
+          appointmentType: 'in_person',
+          notifyDoctor: true,
+        });
         pushToast({ variant: 'success', title: 'Appointment booked', message: `${aptDate} at ${slotTime}` });
       }
       refresh();
@@ -237,7 +269,20 @@ export function PatientPortalPage() {
 
   const handleCancelApt = (aptId: string) => {
     try {
-      api.patientPortal.cancelAppointment(session, aptId);
+      const cancelled = api.patientPortal.cancelAppointment(session, aptId);
+      void integrationsClient.notifyAppointmentEvent(session, {
+        templateKey: 'appointment_cancelled',
+        hospitalId: cancelled.hospitalId,
+        branchId: cancelled.branchId,
+        appointmentId: cancelled.id,
+        patientName: dash.activePatient.fullName,
+        patientPhone: dash.activePatient.mobile,
+        doctorName: cancelled.doctorName,
+        appointmentDate: cancelled.appointmentDate,
+        slotTime: cancelled.slotTime,
+        appointmentType: cancelled.appointmentType ?? 'in_person',
+        notifyDoctor: true,
+      });
       pushToast({ variant: 'info', title: 'Appointment cancelled' });
       refresh();
     } catch (err) {
@@ -321,11 +366,14 @@ export function PatientPortalPage() {
       {/* Mobile-First PWA Header */}
       <div className="rounded-xl bg-[#020B2D] text-white p-4 space-y-3">
         <div className="flex flex-wrap items-start justify-between gap-2">
-          <div>
-            <div className="text-[11px] font-medium text-[#12D9FF]">
-              {dash.hospitalName} · {dash.branchName}
+          <div className="flex items-center gap-3 min-w-0">
+            <HospitalBrandMark size="md" dark showName={false} />
+            <div className="min-w-0">
+              <div className="text-[11px] font-medium text-[#12D9FF] truncate">
+                {dash.hospitalName} · {dash.branchName}
+              </div>
+              <h1 className="text-lg font-bold tracking-tight">{copy.title}</h1>
             </div>
-            <h1 className="text-lg font-bold tracking-tight">{copy.title}</h1>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
             {(['en', 'hi', 'gu'] as LanguageCode[]).map((lng) => (
@@ -476,6 +524,11 @@ export function PatientPortalPage() {
             ) : (
               <p className="text-slate-600">{copy.noQueue}</p>
             )}
+            <div className="mt-3 pt-2 border-t border-slate-100 flex justify-end">
+              <Button variant="outline" size="sm" onClick={() => navigate('/waiting-room')}>
+                Open Digital Waiting Room
+              </Button>
+            </div>
           </div>
 
           <div className="grid grid-cols-2 gap-3">
@@ -556,6 +609,17 @@ export function PatientPortalPage() {
                         tone={tc.status === 'completed' ? 'green' : tc.status === 'patient_waiting' || tc.status === 'in_consultation' ? 'blue' : 'amber'}
                         label={tc.status.replace('_', ' ')}
                       />
+                      {tc.meetingUrl && tc.status !== 'completed' && tc.status !== 'cancelled' && (
+                        <a
+                          href={tc.meetingUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 rounded-lg bg-[#020B2D] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0F1D4A]"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          Join Video Consultation
+                        </a>
+                      )}
                       {tc.paymentStatus === 'pending' && (
                         <Button variant="outline" size="sm" onClick={() => handlePayTeleUpi(tc.id)}>
                           Pay {formatINR(tc.feePaise)} (UPI)

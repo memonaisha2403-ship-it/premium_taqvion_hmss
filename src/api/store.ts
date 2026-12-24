@@ -144,6 +144,12 @@ import type {
   DpdpRetentionRule,
   OfflineQueueItem,
 } from '../types/compliance';
+import type {
+  DoctorAvailabilityState,
+  NursingNoteEntry,
+  NursingTaskEntry,
+  WhatsAppNotificationLog,
+} from '../types/integrations';
 import { getStorageAdapter } from './storage';
 import { buildSeedDatabase } from './seed';
 
@@ -283,6 +289,10 @@ export interface HmsDatabase {
   offlineSyncQueue: OfflineQueueItem[];
   breakGlassEvents: BreakGlassEvent[];
   auditEvents: AuditEvent[];
+  nursingNotes?: NursingNoteEntry[];
+  nursingTasks?: NursingTaskEntry[];
+  whatsappLogs?: WhatsAppNotificationLog[];
+  doctorAvailability?: DoctorAvailabilityState[];
 }
 
 let cachedDb: HmsDatabase | null = null;
@@ -376,9 +386,27 @@ export function broadcastOpdSync(): void {
   }
 }
 
+export function normalizeDbShape(db: HmsDatabase): HmsDatabase {
+  if (!Array.isArray(db.nursingNotes)) db.nursingNotes = [];
+  if (!Array.isArray(db.nursingTasks)) db.nursingTasks = [];
+  if (!Array.isArray(db.whatsappLogs)) db.whatsappLogs = [];
+  if (!Array.isArray(db.doctorAvailability)) db.doctorAvailability = [];
+  if (!Array.isArray(db.ipdAdmissions)) db.ipdAdmissions = [];
+  if (!Array.isArray(db.beds)) db.beds = [];
+  if (!Array.isArray(db.marSchedules)) db.marSchedules = [];
+  if (!Array.isArray(db.marAdminRecords)) db.marAdminRecords = [];
+  if (!Array.isArray(db.sbarHandovers)) db.sbarHandovers = [];
+  if (!Array.isArray(db.ipdVitalsIo)) db.ipdVitalsIo = [];
+  if (!Array.isArray(db.nursingCarePlans)) db.nursingCarePlans = [];
+  if (!Array.isArray(db.nursingRiskAssessments)) db.nursingRiskAssessments = [];
+  if (!Array.isArray(db.dischargeClearances)) db.dischargeClearances = [];
+  if (!Array.isArray(db.bedTransfers)) db.bedTransfers = [];
+  return db;
+}
+
 export function getDb(): HmsDatabase {
   if (cachedDb) {
-    return cachedDb;
+    return normalizeDbShape(cachedDb);
   }
   const storage = getStorageAdapter();
   const raw = storage.getItem(DB_STORAGE_KEY);
@@ -386,14 +414,14 @@ export function getDb(): HmsDatabase {
     try {
       const parsed = JSON.parse(raw) as HmsDatabase;
       if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
-        cachedDb = parsed;
+        cachedDb = normalizeDbShape(parsed);
         return cachedDb;
       }
     } catch {
       // Fall back to fresh seed if corrupted
     }
   }
-  cachedDb = buildSeedDatabase();
+  cachedDb = normalizeDbShape(buildSeedDatabase());
   persistDb(cachedDb);
   return cachedDb;
 }
@@ -410,8 +438,8 @@ export function persistDb(db: HmsDatabase): void {
 
 /** Hydrate state from authoritative server snapshot without triggering an echo upload. */
 export function replaceDbFromServer(db: HmsDatabase): void {
-  cachedDb = db;
-  getStorageAdapter().setItem(DB_STORAGE_KEY, JSON.stringify(db));
+  cachedDb = normalizeDbShape(db);
+  getStorageAdapter().setItem(DB_STORAGE_KEY, JSON.stringify(cachedDb));
   broadcastOpdSync();
   notifyDbListeners();
   notifyRemoteSyncListeners();

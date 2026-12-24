@@ -30,6 +30,7 @@ type TranslationKeys =
   | 'navOpdAppointments'
   | 'navDoctorSchedules'
   | 'navWaitingBoard'
+  | 'navDigitalWaitingRoom'
   | 'navOpdReports'
   | 'navDoctorHome'
   | 'navResultsInbox'
@@ -62,6 +63,7 @@ type TranslationKeys =
   | 'navAiAssistant'
   | 'navTelemedicine'
   | 'navCompliance'
+  | 'navHospitalBranding'
   | 'signOut'
   | 'switchRole'
   | 'branch'
@@ -95,6 +97,7 @@ export const TRANSLATIONS: Record<LanguageCode, Record<TranslationKeys, string>>
     navOpdAppointments: 'OPD & Appointments',
     navDoctorSchedules: 'Doctor Schedules',
     navWaitingBoard: 'Waiting-Room TV Board',
+    navDigitalWaitingRoom: 'Digital Waiting Room',
     navOpdReports: 'OPD Reports',
     navDoctorHome: 'Doctor Workbench',
     navResultsInbox: 'Results Inbox',
@@ -127,6 +130,7 @@ export const TRANSLATIONS: Record<LanguageCode, Record<TranslationKeys, string>>
     navAiAssistant: 'Assistive AI Workbench',
     navTelemedicine: 'Telemedicine (Video)',
     navCompliance: 'Compliance & DPDP',
+    navHospitalBranding: 'Branding & Integrations',
     signOut: 'Sign out',
     switchRole: 'Switch role',
     branch: 'Branch',
@@ -159,6 +163,7 @@ export const TRANSLATIONS: Record<LanguageCode, Record<TranslationKeys, string>>
     navOpdAppointments: 'ओपीडी और अपॉइंटमेंट',
     navDoctorSchedules: 'डॉक्टर शेड्यूल',
     navWaitingBoard: 'वेटिंग रूम टीवी बोर्ड',
+    navDigitalWaitingRoom: 'डिजिटल वेटिंग रूम',
     navOpdReports: 'ओपीडी रिपोर्ट',
     navDoctorHome: 'डॉक्टर क्लिनिकल डेस्क',
     navResultsInbox: 'रिजल्ट इनबॉक्स',
@@ -191,6 +196,7 @@ export const TRANSLATIONS: Record<LanguageCode, Record<TranslationKeys, string>>
     navAiAssistant: 'सहायक AI डेस्क',
     navTelemedicine: 'टेलीमेडिसिन (वीडियो)',
     navCompliance: 'अनुपालन और DPDP',
+    navHospitalBranding: 'ब्रांडिंग व इंटीग्रेशन',
     signOut: 'लॉग आउट',
     switchRole: 'भूमिका बदलें',
     branch: 'शाखा',
@@ -223,6 +229,7 @@ export const TRANSLATIONS: Record<LanguageCode, Record<TranslationKeys, string>>
     navOpdAppointments: 'ઓપીડી અને એપોઇન્ટમેન્ટ',
     navDoctorSchedules: 'ડૉક્ટર શેડ્યૂલ',
     navWaitingBoard: 'વેઇટિંગ રૂમ ટીવી બોર્ડ',
+    navDigitalWaitingRoom: 'ડિજિટલ વેઇટિંગ રૂમ',
     navOpdReports: 'ઓપીડી રિપોર્ટ્સ',
     navDoctorHome: 'ડૉક્ટર ક્લિનિકલ ડેસ્ક',
     navResultsInbox: 'રિઝલ્ટ ઇનબોક્સ',
@@ -255,6 +262,7 @@ export const TRANSLATIONS: Record<LanguageCode, Record<TranslationKeys, string>>
     navAiAssistant: 'સહાયક AI ડેસ્ક',
     navTelemedicine: 'ટેલિમેડિસિન (વિડિયો)',
     navCompliance: 'નિયમન અને DPDP',
+    navHospitalBranding: 'બ્રાન્ડિંગ અને ઇન્ટિગ્રેશન',
     signOut: 'લોગ આઉટ',
     switchRole: 'ભૂમિકા બદલો',
     branch: 'શાખા',

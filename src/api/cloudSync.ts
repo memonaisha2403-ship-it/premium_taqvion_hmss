@@ -128,6 +128,10 @@ function getClientId(): string {
   return id;
 }
 
+export function getAuthToken(): string | null {
+  return getCurrentToken();
+}
+
 function getCurrentToken(): string | null {
   if (activeAuthToken) return activeAuthToken;
   const stored = getStoredSession();

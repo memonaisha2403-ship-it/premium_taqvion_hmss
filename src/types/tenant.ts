@@ -35,6 +35,10 @@ export interface LetterheadConfig {
   headerSubtitle: string;
   registrationLine: string;
   footerLine: string;
+  website?: string;
+  primaryColor?: string;
+  accentColor?: string;
+  showLogoOnPortals?: boolean;
 }
 
 export interface Hospital extends BaseEntity {
@@ -44,6 +48,7 @@ export interface Hospital extends BaseEntity {
   gstin: string;
   phone: string;
   email: string;
+  website?: string;
   address: Address;
   letterhead: LetterheadConfig;
 }

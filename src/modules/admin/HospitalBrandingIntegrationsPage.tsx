@@ -1,0 +1,804 @@
+import { useEffect, useMemo, useState, type ChangeEvent } from 'react';
+import {
+  Building2,
+  CheckCircle2,
+  Copy,
+  Image as ImageIcon,
+  MessageSquare,
+  RefreshCw,
+  Save,
+  ShieldCheck,
+  Trash2,
+  Upload,
+  Video,
+} from 'lucide-react';
+import { api } from '../../api';
+import { integrationsClient } from '../../api/integrationsClient';
+import { useAuthStore } from '../../store/useAuthStore';
+import { useToastStore } from '../../store/useToastStore';
+import type {
+  HospitalIntegrationPublicConfig,
+  WhatsAppNotificationLog,
+  WhatsAppRecipientRole,
+  WhatsAppTemplateKey,
+} from '../../types/integrations';
+import type { LetterheadConfig } from '../../types/tenant';
+import { isSafeImageUrl } from '../../components/common/HospitalBrandMark';
+import { Button, EmptyState, Input, Select, StatusChip } from '../../components/ui';
+
+type SettingsTab = 'branding' | 'whatsapp' | 'google';
+
+const WA_TEMPLATE_LABELS: { key: WhatsAppTemplateKey; label: string; desc: string }[] = [
+  { key: 'appointment_confirmation', label: 'Appointment Confirmation', desc: 'Sent to patient & doctor on booking' },
+  { key: 'appointment_rescheduled', label: 'Appointment Rescheduled', desc: 'Sent when appointment slot changes' },
+  { key: 'appointment_cancelled', label: 'Appointment Cancellation', desc: 'Sent when appointment is cancelled' },
+  { key: 'appointment_reminder', label: 'Appointment Reminder', desc: 'Pre-visit reminder notification' },
+  { key: 'doctor_ready', label: 'Doctor is Ready', desc: 'Sent when doctor calls next patient' },
+  { key: 'join_teleconsultation', label: 'Join Teleconsultation', desc: 'Includes verified Google Meet link' },
+  { key: 'consultation_completed', label: 'Consultation Completed', desc: 'Post-visit summary & Rx link' },
+  { key: 'guest_invite', label: 'Guest Consultation Invite', desc: 'Secure link for unregistered patients/guests' },
+  { key: 'guest_otp', label: 'Guest OTP Verification', desc: 'One-time 6-digit code for waiting room access' },
+];
+
+export function HospitalBrandingIntegrationsPage() {
+  const { session, can } = useAuthStore();
+  const pushToast = useToastStore((s) => s.push);
+
+  const [tab, setTab] = useState<SettingsTab>('branding');
+  const [tick, setTick] = useState(0);
+  const [loadingCfg, setLoadingCfg] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [integrationCfg, setIntegrationCfg] = useState<HospitalIntegrationPublicConfig | null>(null);
+  const [waLogs, setWaLogs] = useState<WhatsAppNotificationLog[]>([]);
+
+  const hospital = useMemo(() => {
+    void tick;
+    if (!session) return undefined;
+    const list = api.admin.getHospitals(session);
+    return list.find((h) => h.id === session.hospitalId) ?? list[0];
+  }, [session, tick]);
+
+  // Branding state (strictly scoped to active hospital)
+  const [hospName, setHospName] = useState('');
+  const [hospPhone, setHospPhone] = useState('');
+  const [hospEmail, setHospEmail] = useState('');
+  const [hospWebsite, setHospWebsite] = useState('');
+  const [hospLine1, setHospLine1] = useState('');
+  const [hospCity, setHospCity] = useState('');
+  const [hospState, setHospState] = useState('');
+  const [hospPin, setHospPin] = useState('');
+  const [letterhead, setLetterhead] = useState<LetterheadConfig>({
+    headerTitle: '',
+    headerSubtitle: '',
+    registrationLine: '',
+    footerLine: '',
+    primaryColor: '#020B2D',
+    accentColor: '#12D9FF',
+    showLogoOnPortals: true,
+  });
+
+  // WhatsApp state
+  const [waEnabled, setWaEnabled] = useState(false);
+  const [waPhoneNumberId, setWaPhoneNumberId] = useState('');
+  const [waBusinessId, setWaBusinessId] = useState('');
+  const [waApiVersion, setWaApiVersion] = useState('v21.0');
+  const [waSenderName, setWaSenderName] = useState('');
+  const [waReceptionPhone, setWaReceptionPhone] = useState('');
+  const [waAccessToken, setWaAccessToken] = useState('');
+  const [waVerifyToken, setWaVerifyToken] = useState('');
+  const [waTemplates, setWaTemplates] = useState<Record<WhatsAppTemplateKey, string>>({
+    appointment_confirmation: 'hms_appointment_confirmation',
+    appointment_rescheduled: 'hms_appointment_rescheduled',
+    appointment_cancelled: 'hms_appointment_cancelled',
+    appointment_reminder: 'hms_appointment_reminder',
+    doctor_ready: 'hms_doctor_ready',
+    join_teleconsultation: 'hms_join_teleconsultation',
+    consultation_completed: 'hms_consultation_completed',
+    guest_invite: 'hms_guest_teleconsult_invite',
+    guest_otp: 'hms_guest_otp_code',
+  });
+
+  // Universal Send-to-Any-Number state
+  const [anyPhone, setAnyPhone] = useState('');
+  const [anyName, setAnyName] = useState('');
+  const [anyRole, setAnyRole] = useState<WhatsAppRecipientRole>('external');
+  const [anyTemplate, setAnyTemplate] = useState<WhatsAppTemplateKey>('appointment_confirmation');
+  const [anyConsent, setAnyConsent] = useState(false);
+  const [sendingAny, setSendingAny] = useState(false);
+
+  // Google Meet state
+  const [gEmail, setGEmail] = useState('');
+  const [gCalendarId, setGCalendarId] = useState('primary');
+  const [gClientId, setGClientId] = useState('');
+  const [gClientSecret, setGClientSecret] = useState('');
+  const [gRefreshToken, setGRefreshToken] = useState('');
+  const [gMode, setGMode] = useState<'google_meet' | 'webrtc_ready'>('google_meet');
+
+  // Sync branding fields whenever active hospital switches
+  useEffect(() => {
+    if (!hospital) return;
+    setHospName(hospital.name || '');
+    setHospPhone(hospital.phone || '');
+    setHospEmail(hospital.email || '');
+    setHospWebsite(hospital.website || hospital.letterhead?.website || '');
+    setHospLine1(hospital.address?.line1 || '');
+    setHospCity(hospital.address?.city || '');
+    setHospState(hospital.address?.state || '');
+    setHospPin(hospital.address?.pinCode || '');
+    setLetterhead({
+      headerTitle: hospital.letterhead?.headerTitle || hospital.name || '',
+      headerSubtitle: hospital.letterhead?.headerSubtitle || '',
+      registrationLine: hospital.letterhead?.registrationLine || '',
+      footerLine: hospital.letterhead?.footerLine || '',
+      logoDataUrl: hospital.letterhead?.logoDataUrl,
+      website: hospital.letterhead?.website || hospital.website || '',
+      primaryColor: hospital.letterhead?.primaryColor || '#020B2D',
+      accentColor: hospital.letterhead?.accentColor || '#12D9FF',
+      showLogoOnPortals: hospital.letterhead?.showLogoOnPortals !== false,
+    });
+  }, [hospital?.id, hospital?.updatedAt]);
+
+  const loadIntegrations = async () => {
+    if (!hospital) return;
+    setLoadingCfg(true);
+    try {
+      const [cfg, logs] = await Promise.all([
+        integrationsClient.getConfig(hospital.id),
+        integrationsClient.listWhatsAppLogs(hospital.id).catch(() => []),
+      ]);
+      setIntegrationCfg(cfg);
+      setWaEnabled(cfg.whatsapp.enabled);
+      setWaPhoneNumberId(cfg.whatsapp.phoneNumberId);
+      setWaBusinessId(cfg.whatsapp.businessAccountId);
+      setWaApiVersion(cfg.whatsapp.apiVersion);
+      setWaSenderName(cfg.whatsapp.senderName);
+      setWaReceptionPhone(cfg.whatsapp.receptionWhatsAppNumber || '');
+      setWaTemplates(cfg.whatsapp.templates);
+      setGEmail(cfg.google.accountEmail);
+      setGCalendarId(cfg.google.calendarId);
+      setGMode(cfg.google.videoProviderMode);
+      setWaLogs(logs);
+    } catch {
+      // Backend might be unreachable in offline mode
+    } finally {
+      setLoadingCfg(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadIntegrations();
+  }, [hospital?.id]);
+
+  if (!session || !hospital) return null;
+
+  const canEditBranding = can('letterhead.update') || can('hospitals.update');
+  const webhookUrl = `${typeof window !== 'undefined' ? window.location.origin : ''}/api/v1/webhooks/whatsapp`;
+
+  const handleLogoUpload = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!['image/png', 'image/jpeg', 'image/svg+xml', 'image/webp'].includes(file.type)) {
+      pushToast({ variant: 'error', title: 'Invalid logo format', message: 'Upload PNG, JPG, SVG, or WebP.' });
+      return;
+    }
+    if (file.size > 512 * 1024) {
+      pushToast({ variant: 'error', title: 'Logo too large', message: 'Please keep the logo under 512 KB.' });
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string' && isSafeImageUrl(reader.result)) {
+        setLetterhead((prev) => ({ ...prev, logoDataUrl: reader.result as string }));
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleSaveBranding = () => {
+    if (!hospName.trim()) {
+      pushToast({ variant: 'error', title: 'Hospital name is required' });
+      return;
+    }
+    try {
+      api.admin.updateHospital(session, hospital.id, {
+        name: hospName.trim(),
+        phone: hospPhone.trim(),
+        email: hospEmail.trim(),
+        website: hospWebsite.trim(),
+        address: {
+          line1: hospLine1.trim(),
+          city: hospCity.trim(),
+          state: hospState.trim(),
+          pinCode: hospPin.trim(),
+        },
+      });
+      api.admin.updateLetterhead(session, hospital.id, {
+        ...letterhead,
+        headerTitle: letterhead.headerTitle.trim() || hospName.trim(),
+        website: hospWebsite.trim(),
+      });
+      setTick((x) => x + 1);
+      pushToast({
+        variant: 'success',
+        title: 'Hospital branding saved',
+        message: `Logo & profile updated exclusively for ${hospName.trim()}.`,
+      });
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Save failed', message: err instanceof Error ? err.message : '' });
+    }
+  };
+
+  const handleSaveWhatsApp = async () => {
+    setSaving(true);
+    try {
+      const cfg = await integrationsClient.saveWhatsAppConfig({
+        hospitalId: hospital.id,
+        enabled: waEnabled,
+        phoneNumberId: waPhoneNumberId,
+        businessAccountId: waBusinessId,
+        apiVersion: waApiVersion,
+        senderName: waSenderName || hospital.name,
+        receptionWhatsAppNumber: waReceptionPhone.trim(),
+        accessToken: waAccessToken || undefined,
+        webhookVerifyToken: waVerifyToken || undefined,
+        templates: waTemplates,
+      });
+      setIntegrationCfg(cfg);
+      setWaAccessToken('');
+      setWaVerifyToken('');
+      pushToast({
+        variant: 'success',
+        title: 'WhatsApp Cloud API settings saved',
+        message: 'Tokens are stored securely on the backend server only.',
+      });
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Save failed', message: err instanceof Error ? err.message : '' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSendAnyWhatsApp = async () => {
+    if (!anyPhone.trim()) {
+      pushToast({ variant: 'error', title: 'Enter a valid WhatsApp number with country code' });
+      return;
+    }
+    if (!anyConsent) {
+      pushToast({ variant: 'error', title: 'Confirm recipient WhatsApp consent before sending' });
+      return;
+    }
+    setSendingAny(true);
+    try {
+      const res = await integrationsClient.sendWhatsAppToAnyNumber({
+        hospitalId: hospital.id,
+        templateKey: anyTemplate,
+        recipientRole: anyRole,
+        recipientName: anyName.trim() || 'Guest',
+        recipientPhone: anyPhone.trim(),
+        consentConfirmed: true,
+        variables: {
+          hospitalName: hospital.name,
+          patientName: anyName.trim() || 'Guest',
+          doctorName: 'Care Team',
+          date: new Date().toISOString().slice(0, 10),
+          time: '10:00',
+        },
+      });
+      pushToast({
+        variant: res.delivered ? 'success' : 'warning',
+        title: res.delivered ? 'WhatsApp message sent' : 'Delivery not completed',
+        message: res.log.lastError || `Status: ${res.log.status}`,
+      });
+      void loadIntegrations();
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Send failed', message: err instanceof Error ? err.message : '' });
+    } finally {
+      setSendingAny(false);
+    }
+  };
+
+  const handleRetryLog = async (logId: string) => {
+    try {
+      const res = await integrationsClient.retryWhatsAppLog(logId);
+      pushToast({
+        variant: res.delivered ? 'success' : 'warning',
+        title: res.delivered ? 'Message sent on retry' : 'Retry attempted',
+        message: res.log.lastError || `Status: ${res.log.status}`,
+      });
+      void loadIntegrations();
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Retry failed', message: err instanceof Error ? err.message : '' });
+    }
+  };
+
+  const handleSaveGoogle = async () => {
+    setSaving(true);
+    try {
+      const cfg = await integrationsClient.saveGoogleConfig({
+        hospitalId: hospital.id,
+        accountEmail: gEmail,
+        calendarId: gCalendarId || 'primary',
+        clientId: gClientId || undefined,
+        clientSecret: gClientSecret || undefined,
+        refreshToken: gRefreshToken || undefined,
+        videoProviderMode: gMode,
+      });
+      setIntegrationCfg(cfg);
+      setGClientSecret('');
+      setGRefreshToken('');
+      pushToast({
+        variant: 'success',
+        title: 'Google Calendar & Meet settings saved',
+        message: cfg.google.connected
+          ? 'Ready to generate real Google Meet links for teleconsultations.'
+          : 'Saved. Add Client ID, Client Secret, and Refresh Token to enable live Meet link creation.',
+      });
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Save failed', message: err instanceof Error ? err.message : '' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDisconnectGoogle = async () => {
+    setSaving(true);
+    try {
+      const cfg = await integrationsClient.saveGoogleConfig({ hospitalId: hospital.id, disconnect: true });
+      setIntegrationCfg(cfg);
+      pushToast({ variant: 'info', title: 'Google Calendar & Meet disconnected' });
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Disconnect failed', message: err instanceof Error ? err.message : '' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-bold text-[#020B2D]">Hospital Branding &amp; Integrations</h1>
+          <p className="text-xs text-slate-600">
+            Strictly isolated configuration for <strong>{hospital.name}</strong> — logo, branding, WhatsApp Cloud API, and Google Meet.
+          </p>
+        </div>
+        <Button variant="outline" size="sm" leftIcon={<RefreshCw className="h-3.5 w-3.5" />} onClick={loadIntegrations} isLoading={loadingCfg}>
+          Refresh Status
+        </Button>
+      </div>
+
+      {/* Tabs */}
+      <div className="inline-flex flex-wrap rounded-xl border border-slate-200 bg-white p-1 gap-1">
+        {[
+          { id: 'branding' as SettingsTab, label: 'Logo & Branding', icon: Building2 },
+          { id: 'whatsapp' as SettingsTab, label: 'WhatsApp Business API', icon: MessageSquare },
+          { id: 'google' as SettingsTab, label: 'Google Calendar & Meet', icon: Video },
+        ].map((t) => {
+          const Icon = t.icon;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setTab(t.id)}
+              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold cursor-pointer ${
+                tab === t.id ? 'bg-[#020B2D] text-white' : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              {t.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* BRANDING TAB */}
+      {tab === 'branding' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-8 rounded-xl border border-slate-200 bg-white p-5 space-y-5">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-bold text-[#020B2D]">Hospital Identity &amp; Logo</h2>
+              {canEditBranding && (
+                <Button variant="primary" size="sm" leftIcon={<Save className="h-4 w-4" />} onClick={handleSaveBranding}>
+                  Save Branding
+                </Button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-center rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4">
+              <div className="sm:col-span-3 flex justify-center">
+                {letterhead.logoDataUrl && isSafeImageUrl(letterhead.logoDataUrl) ? (
+                  <img
+                    src={letterhead.logoDataUrl}
+                    alt={`${hospName} logo`}
+                    className="h-24 w-24 rounded-xl border border-slate-200 bg-white object-contain p-1.5"
+                  />
+                ) : (
+                  <div className="flex h-24 w-24 items-center justify-center rounded-xl bg-[#020B2D] text-[#12D9FF]">
+                    <ImageIcon className="h-8 w-8" />
+                  </div>
+                )}
+              </div>
+              <div className="sm:col-span-9 space-y-2">
+                <div className="text-xs font-bold text-[#020B2D]">Upload Hospital Logo</div>
+                <p className="text-[11px] text-slate-600">
+                  Appears exclusively inside <strong>{hospName}</strong> across dashboard, appointment confirmations, Patient &amp; Doctor portals, Digital Waiting Room, Telemedicine, and PDF prescriptions/reports. Max 512 KB.
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-[#020B2D] hover:bg-slate-100 cursor-pointer">
+                    <Upload className="h-3.5 w-3.5" />
+                    Choose Logo File
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/svg+xml,image/webp"
+                      onChange={handleLogoUpload}
+                      className="hidden"
+                      disabled={!canEditBranding}
+                    />
+                  </label>
+                  {letterhead.logoDataUrl && canEditBranding && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      leftIcon={<Trash2 className="h-3.5 w-3.5 text-red-600" />}
+                      onClick={() => setLetterhead((l) => ({ ...l, logoDataUrl: undefined }))}
+                    >
+                      Remove
+                    </Button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Input label="Hospital Name" value={hospName} onChange={(e) => setHospName(e.target.value)} disabled={!canEditBranding} />
+              <Input label="Contact Number" value={hospPhone} onChange={(e) => setHospPhone(e.target.value)} disabled={!canEditBranding} />
+              <Input label="Official Email" value={hospEmail} onChange={(e) => setHospEmail(e.target.value)} disabled={!canEditBranding} />
+              <Input label="Website URL" value={hospWebsite} onChange={(e) => setHospWebsite(e.target.value)} placeholder="https://yourhospital.com" disabled={!canEditBranding} />
+              <div className="sm:col-span-2">
+                <Input label="Street Address" value={hospLine1} onChange={(e) => setHospLine1(e.target.value)} disabled={!canEditBranding} />
+              </div>
+              <Input label="City" value={hospCity} onChange={(e) => setHospCity(e.target.value)} disabled={!canEditBranding} />
+              <div className="grid grid-cols-2 gap-2">
+                <Input label="State" value={hospState} onChange={(e) => setHospState(e.target.value)} disabled={!canEditBranding} />
+                <Input label="PIN Code" value={hospPin} onChange={(e) => setHospPin(e.target.value)} disabled={!canEditBranding} />
+              </div>
+              <Input label="Letterhead Title" value={letterhead.headerTitle} onChange={(e) => setLetterhead((l) => ({ ...l, headerTitle: e.target.value }))} disabled={!canEditBranding} />
+              <Input label="Tagline / Subtitle" value={letterhead.headerSubtitle} onChange={(e) => setLetterhead((l) => ({ ...l, headerSubtitle: e.target.value }))} disabled={!canEditBranding} />
+              <Input label="Registration & GSTIN Line" value={letterhead.registrationLine} onChange={(e) => setLetterhead((l) => ({ ...l, registrationLine: e.target.value }))} disabled={!canEditBranding} />
+              <Input label="Footer Helpline / Address" value={letterhead.footerLine} onChange={(e) => setLetterhead((l) => ({ ...l, footerLine: e.target.value }))} disabled={!canEditBranding} />
+            </div>
+
+            <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#020B2D] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={letterhead.showLogoOnPortals !== false}
+                onChange={(e) => setLetterhead((l) => ({ ...l, showLogoOnPortals: e.target.checked }))}
+                disabled={!canEditBranding}
+                className="accent-[#020B2D]"
+              />
+              Display uploaded logo on Patient Portal, Doctor Portal, Waiting Room &amp; Telemedicine screens
+            </label>
+          </div>
+
+          {/* Live Brand Isolation Preview */}
+          <div className="lg:col-span-4 space-y-4">
+            <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+              <div className="text-xs font-bold text-[#020B2D] flex items-center gap-1.5">
+                <ShieldCheck className="h-4 w-4 text-emerald-700" />
+                Live Portal &amp; Letterhead Preview
+              </div>
+              <div className="rounded-xl border border-slate-200 p-4 space-y-2 bg-slate-50">
+                <div className="flex items-center gap-3">
+                  {letterhead.logoDataUrl && isSafeImageUrl(letterhead.logoDataUrl) ? (
+                    <img src={letterhead.logoDataUrl} alt="Preview logo" className="h-12 w-12 rounded-lg bg-white border border-slate-200 object-contain p-1" />
+                  ) : (
+                    <div className="h-12 w-12 rounded-lg bg-[#020B2D] text-[#12D9FF] flex items-center justify-center font-bold">
+                      {(hospName || 'H')[0]}
+                    </div>
+                  )}
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold text-[#020B2D] truncate">{letterhead.headerTitle || hospName}</div>
+                    <div className="text-[11px] text-slate-500 truncate">{letterhead.headerSubtitle || 'Multi-Specialty Care'}</div>
+                  </div>
+                </div>
+                <div className="border-t border-slate-200 pt-2 text-[11px] text-slate-600 space-y-0.5">
+                  <div>{[hospLine1, hospCity, hospState, hospPin].filter(Boolean).join(', ')}</div>
+                  <div>{hospPhone} · {hospEmail}</div>
+                  {hospWebsite && <div className="text-cyan-800">{hospWebsite}</div>}
+                </div>
+              </div>
+              <div className="text-[11px] text-slate-500">
+                Tenant ID: <span className="font-mono">{hospital.tenantId}</span> · Hospital ID: <span className="font-mono">{hospital.id}</span>. Strictly isolated from all other hospitals.
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* WHATSAPP TAB */}
+      {tab === 'whatsapp' && (
+        <div className="space-y-6">
+          <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-bold text-[#020B2D]">Official WhatsApp Business Cloud API</h2>
+                <p className="text-xs text-slate-600">
+                  API tokens are stored strictly on the backend server and never exposed to browsers.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <StatusChip
+                  tone={integrationCfg?.whatsapp.hasAccessToken && waEnabled ? 'green' : 'amber'}
+                  label={
+                    integrationCfg?.whatsapp.hasAccessToken && waEnabled
+                      ? `Connected (••••${integrationCfg.whatsapp.tokenLast4})`
+                      : 'Setup Required'
+                  }
+                />
+                <Button variant="primary" size="sm" leftIcon={<Save className="h-4 w-4" />} isLoading={saving} onClick={handleSaveWhatsApp}>
+                  Save Settings
+                </Button>
+              </div>
+            </div>
+
+            <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#020B2D] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={waEnabled}
+                onChange={(e) => setWaEnabled(e.target.checked)}
+                className="accent-[#020B2D]"
+              />
+              Enable automated WhatsApp notifications for appointments, waiting room &amp; teleconsultations
+            </label>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              <Input label="Phone Number ID" value={waPhoneNumberId} onChange={(e) => setWaPhoneNumberId(e.target.value)} placeholder="e.g., 102938475612345" />
+              <Input label="WhatsApp Business Account ID" value={waBusinessId} onChange={(e) => setWaBusinessId(e.target.value)} placeholder="e.g., 192837465019283" />
+              <Input label="Graph API Version" value={waApiVersion} onChange={(e) => setWaApiVersion(e.target.value)} placeholder="v21.0" />
+              <Input label="Display Sender Name" value={waSenderName} onChange={(e) => setWaSenderName(e.target.value)} placeholder={hospital.name} />
+              <Input
+                label="Reception WhatsApp Number (E.164)"
+                value={waReceptionPhone}
+                onChange={(e) => setWaReceptionPhone(e.target.value)}
+                placeholder="+919876543210"
+              />
+              <Input
+                label={`Permanent Access Token ${integrationCfg?.whatsapp.hasAccessToken ? '(leave blank to keep)' : ''}`}
+                type="password"
+                value={waAccessToken}
+                onChange={(e) => setWaAccessToken(e.target.value)}
+                placeholder={integrationCfg?.whatsapp.hasAccessToken ? `Saved (••••${integrationCfg.whatsapp.tokenLast4})` : 'EAAG...'}
+              />
+              <Input
+                label={`Webhook Verify Token ${integrationCfg?.whatsapp.webhookVerifyTokenSet ? '(configured)' : ''}`}
+                type="password"
+                value={waVerifyToken}
+                onChange={(e) => setWaVerifyToken(e.target.value)}
+                placeholder="Custom verify string"
+              />
+            </div>
+
+            {/* Webhook callback URL */}
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div>
+                <span className="font-semibold text-[#020B2D]">Meta Webhook Callback URL: </span>
+                <span className="font-mono text-slate-700">{webhookUrl}</span>
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                leftIcon={<Copy className="h-3.5 w-3.5" />}
+                onClick={() => {
+                  void navigator.clipboard?.writeText(webhookUrl);
+                  pushToast({ variant: 'info', title: 'Webhook URL copied' });
+                }}
+              >
+                Copy URL
+              </Button>
+            </div>
+
+            {/* Approved Template Mappings */}
+            <div className="pt-2 space-y-2">
+              <h3 className="text-xs font-bold text-[#020B2D] uppercase tracking-wider">Approved Meta Template Names</h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {WA_TEMPLATE_LABELS.map((tpl) => (
+                  <div key={tpl.key} className="rounded-lg border border-slate-200 p-3 space-y-1">
+                    <div className="text-xs font-bold text-[#020B2D]">{tpl.label}</div>
+                    <div className="text-[11px] text-slate-500">{tpl.desc}</div>
+                    <input
+                      value={waTemplates[tpl.key] || ''}
+                      onChange={(e) => setWaTemplates((prev) => ({ ...prev, [tpl.key]: e.target.value }))}
+                      className="hms-focus mt-1 h-8 w-full rounded border border-slate-300 px-2 font-mono text-xs"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Universal Send WhatsApp to ANY Valid Number */}
+          <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+            <div>
+              <h3 className="text-sm font-bold text-[#020B2D]">Send Template Message to Any WhatsApp Number</h3>
+              <p className="text-xs text-slate-600">
+                Works with any valid international WhatsApp number (registered or unregistered patients, doctors, reception, staff, external clients, or guests) with recipient consent.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <Input label="WhatsApp Number (with country code)" value={anyPhone} onChange={(e) => setAnyPhone(e.target.value)} placeholder="+919876543210" />
+              <Input label="Recipient Name" value={anyName} onChange={(e) => setAnyName(e.target.value)} placeholder="e.g. Guest / Client" />
+              <Select
+                label="Recipient Type"
+                value={anyRole}
+                onChange={(e) => setAnyRole(e.target.value as WhatsAppRecipientRole)}
+                options={[
+                  { value: 'patient', label: 'Patient (New / Registered)' },
+                  { value: 'guest', label: 'Guest' },
+                  { value: 'external', label: 'External Client' },
+                  { value: 'doctor', label: 'Doctor' },
+                  { value: 'reception', label: 'Reception' },
+                  { value: 'admin', label: 'Hospital Admin' },
+                  { value: 'staff', label: 'Staff' },
+                ]}
+              />
+              <Select
+                label="Template"
+                value={anyTemplate}
+                onChange={(e) => setAnyTemplate(e.target.value as WhatsAppTemplateKey)}
+                options={WA_TEMPLATE_LABELS.map((t) => ({ value: t.key, label: t.label }))}
+              />
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={anyConsent}
+                  onChange={(e) => setAnyConsent(e.target.checked)}
+                  className="accent-[#020B2D]"
+                />
+                I confirm the recipient has opted in to WhatsApp notifications per Meta messaging rules.
+              </label>
+              <Button variant="primary" size="sm" leftIcon={<MessageSquare className="h-3.5 w-3.5" />} isLoading={sendingAny} onClick={handleSendAnyWhatsApp}>
+                Send WhatsApp Template
+              </Button>
+            </div>
+          </div>
+
+          {/* Delivery Logs Table */}
+          <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+            <div className="p-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="text-sm font-bold text-[#020B2D]">Notification Delivery Logs ({waLogs.length})</h3>
+              <Button variant="outline" size="sm" onClick={loadIntegrations}>Refresh</Button>
+            </div>
+            {waLogs.length === 0 ? (
+              <div className="p-8">
+                <EmptyState title="No WhatsApp logs yet" description="Delivery statuses (sent, delivered, read, failed) appear here when appointments or teleconsultations trigger notifications." />
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase text-[10px]">
+                    <tr>
+                      <th className="px-4 py-2.5">Recipient</th>
+                      <th className="px-4 py-2.5">Template</th>
+                      <th className="px-4 py-2.5">Message Preview</th>
+                      <th className="px-4 py-2.5">Status</th>
+                      <th className="px-4 py-2.5">Attempts</th>
+                      <th className="px-4 py-2.5 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {waLogs.map((log) => (
+                      <tr key={log.id}>
+                        <td className="px-4 py-2.5">
+                          <div className="font-bold text-[#020B2D]">{log.recipientName}</div>
+                          <div className="text-[11px] font-mono text-slate-500">{log.recipientPhone} · {log.recipientRole}</div>
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-[11px]">{log.templateName}</td>
+                        <td className="px-4 py-2.5 max-w-xs">
+                          <div className="truncate" title={log.messagePreview}>{log.messagePreview}</div>
+                          {log.lastError && <div className="text-[10px] text-red-600 mt-0.5">{log.lastError}</div>}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <StatusChip
+                            tone={
+                              log.status === 'read' || log.status === 'delivered'
+                                ? 'green'
+                                : log.status === 'sent'
+                                  ? 'blue'
+                                  : log.status === 'failed'
+                                    ? 'red'
+                                    : 'amber'
+                            }
+                            label={log.status}
+                          />
+                        </td>
+                        <td className="px-4 py-2.5 tabular-nums">{log.attempts}/3</td>
+                        <td className="px-4 py-2.5 text-right">
+                          {log.status === 'failed' && log.attempts < 3 && (
+                            <Button variant="outline" size="sm" onClick={() => handleRetryLog(log.id)}>
+                              Retry
+                            </Button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* GOOGLE MEET TAB */}
+      {tab === 'google' && (
+        <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-[#020B2D]">Google Calendar &amp; Google Meet Integration</h2>
+              <p className="text-xs text-slate-600">
+                Creates authentic Google Meet links via the official Google Calendar API (`hangoutsMeet`). No fake URLs are ever generated.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <StatusChip
+                tone={integrationCfg?.google.connected ? 'green' : 'amber'}
+                label={integrationCfg?.google.connected ? 'Google Meet Connected' : 'Not Connected'}
+              />
+              {integrationCfg?.google.connected && (
+                <Button variant="outline" size="sm" onClick={handleDisconnectGoogle} disabled={saving}>
+                  Disconnect
+                </Button>
+              )}
+              <Button variant="primary" size="sm" leftIcon={<Save className="h-4 w-4" />} isLoading={saving} onClick={handleSaveGoogle}>
+                Save Google Settings
+              </Button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Input label="Connected Google Account Email" value={gEmail} onChange={(e) => setGEmail(e.target.value)} placeholder="teleconsult@hospital.com" />
+            <Input label="Google Calendar ID" value={gCalendarId} onChange={(e) => setGCalendarId(e.target.value)} placeholder="primary" />
+            <Input
+              label={`OAuth Client ID ${integrationCfg?.google.hasClientId ? '(configured)' : ''}`}
+              value={gClientId}
+              onChange={(e) => setGClientId(e.target.value)}
+              placeholder={integrationCfg?.google.hasClientId ? 'Saved — leave blank to keep' : 'xxxx.apps.googleusercontent.com'}
+            />
+            <Input
+              label={`OAuth Client Secret ${integrationCfg?.google.hasClientSecret ? '(configured)' : ''}`}
+              type="password"
+              value={gClientSecret}
+              onChange={(e) => setGClientSecret(e.target.value)}
+              placeholder={integrationCfg?.google.hasClientSecret ? 'Saved — leave blank to keep' : 'GOCSPX-...'}
+            />
+            <Input
+              label={`OAuth Refresh Token ${integrationCfg?.google.hasRefreshToken ? '(configured)' : ''}`}
+              type="password"
+              value={gRefreshToken}
+              onChange={(e) => setGRefreshToken(e.target.value)}
+              placeholder={integrationCfg?.google.hasRefreshToken ? 'Saved — leave blank to keep' : '1//0g...'}
+            />
+            <Select
+              label="Video Provider Architecture"
+              value={gMode}
+              onChange={(e) => setGMode(e.target.value as 'google_meet' | 'webrtc_ready')}
+              options={[
+                { value: 'google_meet', label: 'Google Meet (Calendar API)' },
+                { value: 'webrtc_ready', label: 'WebRTC Ready (Future SFU Adapter)' },
+              ]}
+            />
+          </div>
+
+          <div className="rounded-lg border border-blue-200 bg-blue-50/70 p-3.5 text-xs text-blue-950 flex items-start gap-2">
+            <CheckCircle2 className="h-4 w-4 text-blue-700 shrink-0 mt-0.5" />
+            <div>
+              <strong>Security Guarantee:</strong> OAuth secrets and refresh tokens are stored exclusively on the backend (or server environment variables <code className="font-mono">GOOGLE_CLIENT_ID</code>, <code className="font-mono">GOOGLE_CLIENT_SECRET</code>, <code className="font-mono">GOOGLE_REFRESH_TOKEN</code>) and are never sent to the browser.
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

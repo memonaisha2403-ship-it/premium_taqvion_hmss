@@ -1,47 +1,183 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { AlertTriangle, CheckCircle2, ClipboardList, FileSignature, FlaskConical, Stethoscope } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ClipboardList,
+  ExternalLink,
+  FileSignature,
+  FlaskConical,
+  Megaphone,
+  Stethoscope,
+  Video,
+} from 'lucide-react';
 import { api } from '../../api';
+import { integrationsClient } from '../../api/integrationsClient';
 import { useAuthStore } from '../../store/useAuthStore';
+import { useToastStore } from '../../store/useToastStore';
 import { formatISTDateTime } from '../../utils/format';
 import { Button, StatusChip } from '../../components/ui';
+import { HospitalBrandMark } from '../../components/common/HospitalBrandMark';
 
 export function DoctorHomePage() {
   const navigate = useNavigate();
   const { session, can } = useAuthStore();
+  const pushToast = useToastStore((s) => s.push);
+  const [tick, setTick] = useState(0);
 
   const data = useMemo(() => {
+    void tick;
     if (!session) return null;
     return api.emr.getDoctorDashboard(session);
-  }, [session]);
+  }, [session, tick]);
+
+  const waitingOverview = useMemo(() => {
+    void tick;
+    if (!session) return null;
+    try {
+      return api.waitingRoom.getOverview(session);
+    } catch {
+      return null;
+    }
+  }, [session, tick]);
 
   if (!session || !data) return null;
 
+  const myDocCard = waitingOverview?.doctors.find((d) => d.doctorId === session.userId);
   const criticalPending = data.pendingResults.filter((r) => r.isCritical);
   const totalUnsigned =
     data.unsignedEncounters.length + data.unsignedRx.length + data.unsignedDocs.length;
 
+  const handleCallNext = () => {
+    try {
+      const called = api.waitingRoom.callNextPatient(session, session.userId);
+      pushToast({
+        variant: 'success',
+        title: `Now Calling ${called.tokenNumber}`,
+        message: called.patientName,
+      });
+      void integrationsClient.notifyAppointmentEvent(session, {
+        templateKey: 'doctor_ready',
+        hospitalId: session.hospitalId,
+        branchId: session.branchId,
+        appointmentId: called.appointmentId,
+        teleconsultId: called.teleconsultId,
+        patientName: called.patientName,
+        patientPhone: called.patientMobile,
+        doctorName: called.doctorName,
+        appointmentDate: called.appointmentDate,
+        slotTime: called.slotTime,
+        appointmentType: called.appointmentType,
+        meetingUrl: called.meetingUrl,
+      });
+      setTick((x) => x + 1);
+    } catch (err) {
+      pushToast({ variant: 'warning', title: 'Waiting Room', message: err instanceof Error ? err.message : '' });
+    }
+  };
+
+  const handleCompleteCurrent = (appointmentId: string, teleconsultId?: string, patientName?: string, patientPhone?: string, aptDate?: string, slotTime?: string, aptType?: 'in_person' | 'teleconsultation') => {
+    try {
+      api.waitingRoom.updateQueueStatus(session, appointmentId, 'completed');
+      void integrationsClient.notifyAppointmentEvent(session, {
+        templateKey: 'consultation_completed',
+        hospitalId: session.hospitalId,
+        branchId: session.branchId,
+        appointmentId,
+        teleconsultId,
+        patientName: patientName || 'Patient',
+        patientPhone,
+        doctorName: session.userName,
+        appointmentDate: aptDate || new Date().toISOString().slice(0, 10),
+        slotTime: slotTime || '',
+        appointmentType: aptType || 'in_person',
+      });
+      pushToast({ variant: 'success', title: 'Consultation completed' });
+      setTick((x) => x + 1);
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Update failed', message: err instanceof Error ? err.message : '' });
+    }
+  };
+
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-bold text-[#020B2D]">Doctor Clinical Workbench</h1>
-          <p className="text-xs text-slate-600">
-            {session.userName} · {session.activeRoleName} · My OPD Queue, Pending Results &amp; Unsigned Documents
-          </p>
+      <div className="rounded-xl border border-slate-200 bg-white p-4 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5 min-w-0">
+          <HospitalBrandMark size="md" showName={false} />
+          <div>
+            <h1 className="text-xl font-bold text-[#020B2D]">Doctor Clinical Workbench</h1>
+            <p className="text-xs text-slate-600">
+              {session.userName} · {session.activeRoleName} · My OPD Queue, Waiting Room &amp; Telemedicine
+            </p>
+          </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" onClick={() => navigate('/telemedicine')}>
-            Video Telemedicine Queue
+          <Button variant="outline" size="sm" leftIcon={<Megaphone className="h-3.5 w-3.5" />} onClick={handleCallNext}>
+            Call Next Patient
           </Button>
-          <Button variant="outline" onClick={() => navigate('/emr/results')}>
-            Results Inbox ({data.pendingResults.length})
+          <Button variant="outline" size="sm" onClick={() => navigate('/waiting-room')}>
+            Waiting Room
           </Button>
-          <Button variant="primary" onClick={() => navigate('/opd/appointments')}>
+          <Button variant="outline" size="sm" leftIcon={<Video className="h-3.5 w-3.5" />} onClick={() => navigate('/telemedicine')}>
+            Video Consults
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => navigate('/emr/results')}>
+            Results ({data.pendingResults.length})
+          </Button>
+          <Button variant="primary" size="sm" onClick={() => navigate('/opd/appointments')}>
             Full OPD Queue
           </Button>
         </div>
       </div>
+
+      {myDocCard?.nowServing && (
+        <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-4 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="text-[11px] font-bold uppercase tracking-wider text-blue-800">Now In Consultation</div>
+            <div className="text-sm font-bold text-[#020B2D]">
+              {myDocCard.nowServing.tokenNumber} · {myDocCard.nowServing.patientName}{' '}
+              <span className="font-mono text-xs text-slate-500">({myDocCard.nowServing.patientUhid})</span>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {myDocCard.nowServing.meetingUrl && (
+              <a
+                href={myDocCard.nowServing.meetingUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#020B2D] px-3 py-1.5 text-xs font-semibold text-white"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                Join Meet
+              </a>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => navigate(`/emr/encounter/${myDocCard.nowServing!.appointmentId}`)}
+            >
+              Open Chart
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() =>
+                handleCompleteCurrent(
+                  myDocCard.nowServing!.appointmentId,
+                  myDocCard.nowServing!.teleconsultId,
+                  myDocCard.nowServing!.patientName,
+                  myDocCard.nowServing!.patientMobile,
+                  myDocCard.nowServing!.appointmentDate,
+                  myDocCard.nowServing!.slotTime,
+                  myDocCard.nowServing!.appointmentType
+                )
+              }
+            >
+              Complete
+            </Button>
+          </div>
+        </div>
+      )}
 
       {/* KPI Summary */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">

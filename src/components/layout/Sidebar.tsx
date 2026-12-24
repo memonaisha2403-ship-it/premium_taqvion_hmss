@@ -49,6 +49,7 @@ import {
 import { useAuthStore } from '../../store/useAuthStore';
 import type { PermissionCode } from '../../types/auth';
 import { t } from '../../i18n/translations';
+import { HospitalBrandMark } from '../common/HospitalBrandMark';
 
 interface NavItem {
   to: string;
@@ -71,6 +72,7 @@ const NAV_GROUPS: NavGroup[] = [
       { to: '/patients', labelKey: 'navPatientSearch', icon: UserSearch, permission: 'patients.view' },
       { to: '/opd/appointments', labelKey: 'navOpdAppointments', icon: CalendarDays, permission: 'appointments.view' },
       { to: '/opd/schedules', labelKey: 'navDoctorSchedules', icon: CalendarClock, permission: 'appointments.view' },
+      { to: '/waiting-room', labelKey: 'navDigitalWaitingRoom', icon: MonitorPlay },
       { to: '/opd/waiting-board', labelKey: 'navWaitingBoard', icon: MonitorPlay, permission: 'appointments.view' },
       { to: '/opd/reports', labelKey: 'navOpdReports', icon: BarChart3, permission: 'opd_reports.view' },
       { to: '/emr/home', labelKey: 'navDoctorHome', icon: Stethoscope, permission: 'clinical_notes.view' },
@@ -123,6 +125,7 @@ const NAV_GROUPS: NavGroup[] = [
       { to: '/admin/users-roles', labelKey: 'navUsersRoles', icon: Users, permission: 'users.view' },
       { to: '/admin/services', labelKey: 'navServicesPricing', icon: IndianRupee, permission: 'services.view' },
       { to: '/admin/numbering', labelKey: 'navNumberingLetterhead', icon: FileText, permission: 'numbering.view' },
+      { to: '/admin/branding', labelKey: 'navHospitalBranding', icon: Sparkles, permission: 'hospitals.view' },
       { to: '/admin/emr-templates', labelKey: 'navEmrTemplates', icon: FileCog, permission: 'emr_templates.update' },
       { to: '/admin/checklist', labelKey: 'navSetupChecklist', icon: CheckSquare, permission: 'hospitals.view' },
     ],
@@ -157,17 +160,23 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
   const navContent = (
     <div className="flex h-full flex-col bg-[#020B2D] text-white">
       <div className="flex h-14 items-center justify-between border-b border-white/10 px-4">
-        <div className="flex items-center gap-2.5 overflow-hidden">
-          <svg className="h-7 w-7 shrink-0" viewBox="0 0 64 64" fill="none" aria-hidden="true">
-            <rect width="64" height="64" rx="14" fill="#0F1D4A" />
-            <path d="M27 15H37V27H49V37H37V49H27V37H15V27H27V15Z" fill="#12D9FF" />
-          </svg>
-          {!sidebarCollapsed && (
-            <span className="text-sm font-bold tracking-tight whitespace-nowrap text-white">
-              TAQVION HMS
-            </span>
-          )}
-        </div>
+        {session && !session.isSuperAdmin ? (
+          <div className="overflow-hidden min-w-0">
+            <HospitalBrandMark size="sm" showName={!sidebarCollapsed} nameClassName="text-white text-xs sm:text-sm" />
+          </div>
+        ) : (
+          <div className="flex items-center gap-2.5 overflow-hidden">
+            <svg className="h-7 w-7 shrink-0" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+              <rect width="64" height="64" rx="14" fill="#0F1D4A" />
+              <path d="M27 15H37V27H49V37H37V49H27V37H15V27H27V15Z" fill="#12D9FF" />
+            </svg>
+            {!sidebarCollapsed && (
+              <span className="text-sm font-bold tracking-tight whitespace-nowrap text-white">
+                TAQVION HMS
+              </span>
+            )}
+          </div>
+        )}
 
         <button
           type="button"

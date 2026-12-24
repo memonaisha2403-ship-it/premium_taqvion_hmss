@@ -35,6 +35,8 @@ const Patient360Page = lazyNamed(() => import('./modules/patients/Patient360Page
 const AppointmentsOpdPage = lazyNamed(() => import('./modules/opd/AppointmentsOpdPage'), 'AppointmentsOpdPage');
 const DoctorSchedulesPage = lazyNamed(() => import('./modules/opd/DoctorSchedulesPage'), 'DoctorSchedulesPage');
 const WaitingRoomBoardPage = lazyNamed(() => import('./modules/opd/WaitingRoomBoardPage'), 'WaitingRoomBoardPage');
+const DigitalWaitingRoomPage = lazyNamed(() => import('./modules/opd/DigitalWaitingRoomPage'), 'DigitalWaitingRoomPage');
+const HospitalBrandingIntegrationsPage = lazyNamed(() => import('./modules/admin/HospitalBrandingIntegrationsPage'), 'HospitalBrandingIntegrationsPage');
 const OpdReportsPage = lazyNamed(() => import('./modules/opd/OpdReportsPage'), 'OpdReportsPage');
 const DoctorHomePage = lazyNamed(() => import('./modules/emr/DoctorHomePage'), 'DoctorHomePage');
 const EncounterWorkspacePage = lazyNamed(() => import('./modules/emr/EncounterWorkspacePage'), 'EncounterWorkspacePage');
@@ -68,6 +70,9 @@ const OwnerAnalyticsPage = lazyNamed(() => import('./modules/analytics/OwnerAnal
 const DataQualityPage = lazyNamed(() => import('./modules/analytics/DataQualityPage'), 'DataQualityPage');
 const AiAssistantPage = lazyNamed(() => import('./modules/ai/AiAssistantPage'), 'AiAssistantPage');
 const TelemedicinePage = lazyNamed(() => import('./modules/telemedicine/TelemedicinePage'), 'TelemedicinePage');
+const PublicBookingPage = lazyNamed(() => import('./modules/public/PublicBookingPage'), 'PublicBookingPage');
+const PublicAppointmentTrackPage = lazyNamed(() => import('./modules/public/PublicAppointmentTrackPage'), 'PublicAppointmentTrackPage');
+const GuestConsultRoomPage = lazyNamed(() => import('./modules/public/GuestConsultRoomPage'), 'GuestConsultRoomPage');
 
 function ProtectedRoute({
   permission,
@@ -109,6 +114,10 @@ export default function App() {
           <Routes>
             <Route path="/verify/rx/:token" element={<PublicRxVerifyPage />} />
             <Route path="/verify/lab/:token" element={<PublicLabVerifyPage />} />
+            <Route path="/book" element={<PublicBookingPage />} />
+            <Route path="/book/:hospitalId" element={<PublicBookingPage />} />
+            <Route path="/track/:token" element={<PublicAppointmentTrackPage />} />
+            <Route path="/guest-consult/:token" element={<GuestConsultRoomPage />} />
             <Route path="*" element={<LoginPage />} />
           </Routes>
         </Suspense>
@@ -127,6 +136,10 @@ export default function App() {
           {/* Public zero-PHI QR verification route */}
           <Route path="/verify/rx/:token" element={<PublicRxVerifyPage />} />
           <Route path="/verify/lab/:token" element={<PublicLabVerifyPage />} />
+          <Route path="/book" element={<PublicBookingPage />} />
+          <Route path="/book/:hospitalId" element={<PublicBookingPage />} />
+          <Route path="/track/:token" element={<PublicAppointmentTrackPage />} />
+          <Route path="/guest-consult/:token" element={<GuestConsultRoomPage />} />
 
           {/* Full-screen TV route outside AppShell */}
           <Route
@@ -172,6 +185,14 @@ export default function App() {
               element={
                 <ProtectedRoute permission="appointments.view">
                   <DoctorSchedulesPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/waiting-room"
+              element={
+                <ProtectedRoute>
+                  <DigitalWaitingRoomPage />
                 </ProtectedRoute>
               }
             />
@@ -370,6 +391,14 @@ export default function App() {
               element={
                 <ProtectedRoute permission="numbering.view">
                   <NumberingLetterheadPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/admin/branding"
+              element={
+                <ProtectedRoute permission="hospitals.view">
+                  <HospitalBrandingIntegrationsPage />
                 </ProtectedRoute>
               }
             />

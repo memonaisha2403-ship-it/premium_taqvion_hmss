@@ -4,6 +4,7 @@ import { ArrowLeft, Maximize2 } from 'lucide-react';
 import { api, clearDbCache, DB_STORAGE_KEY, OPD_BROADCAST_CHANNEL } from '../../api';
 import { useAuthStore } from '../../store/useAuthStore';
 import { Button, StatusChip } from '../../components/ui';
+import { HospitalBrandMark } from '../../components/common/HospitalBrandMark';
 
 export function WaitingRoomBoardPage() {
   const navigate = useNavigate();
@@ -90,16 +91,17 @@ export function WaitingRoomBoardPage() {
             variant="outline"
             size="sm"
             leftIcon={<ArrowLeft className="h-4 w-4" />}
-            onClick={() => navigate('/opd/appointments')}
+            onClick={() => navigate('/waiting-room')}
           >
             Back to Desk
           </Button>
+          <HospitalBrandMark size="md" showName={false} />
           <div>
             <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-white">
-              TAQVION HMS — Live OPD Waiting-Room Display
+              Live Digital Waiting-Room Display
             </h1>
             <p className="text-xs text-[#12D9FF]">
-              Priority order: Emergency → Senior Citizen (60+) → Follow-up → Routine · Auto-updates across tabs
+              Priority order: Emergency → Senior Citizen (60+) → Follow-up → Routine · Auto-updates live
             </p>
           </div>
         </div>

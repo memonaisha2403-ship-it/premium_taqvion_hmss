@@ -8,6 +8,7 @@ import { Sidebar } from './Sidebar';
 import { TopBar } from './TopBar';
 import { ToastContainer } from '../ui/ToastContainer';
 import { OfflineIndicator } from './OfflineIndicator';
+import { ErrorBoundary } from './ErrorBoundary';
 
 export function AppShell({ children }: { children: ReactNode }) {
   const { session, logout } = useAuthStore();
@@ -100,7 +101,9 @@ export function AppShell({ children }: { children: ReactNode }) {
           data-sync-tick={syncRenderTick}
           className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto outline-none"
         >
-          <div key={remoteRefreshKey}>{children}</div>
+          <ErrorBoundary>
+            <div key={remoteRefreshKey}>{children}</div>
+          </ErrorBoundary>
         </main>
       </div>
       <ToastContainer />

@@ -1,12 +1,25 @@
 import { useMemo, useState } from 'react';
-import { ArrowRightLeft, BedDouble, ClipboardCheck, Pill, Plus, ShieldAlert } from 'lucide-react';
+import {
+  Activity,
+  ArrowRightLeft,
+  BedDouble,
+  CalendarClock,
+  CheckCircle2,
+  ClipboardCheck,
+  FileText,
+  Pill,
+  Plus,
+  ShieldAlert,
+  Users,
+} from 'lucide-react';
 import { api } from '../../api';
 import { useAuthStore } from '../../store/useAuthStore';
 import { toast } from '../../store/useToastStore';
 import type { BedStatus } from '../../types/tenant';
 import type { IpdAdmission } from '../../types/ipd';
+import type { NursingNoteCategory, NursingTaskPriority, NursingTaskStatus } from '../../types/integrations';
 import { formatINR, formatISTDateTime } from '../../utils/format';
-import { Button, Input, Modal, Select, StatusChip, type StatusTone } from '../../components/ui';
+import { Button, ErrorState, Input, Modal, Select, StatusChip, Textarea, type StatusTone } from '../../components/ui';
 import { AdmitPatientModal } from './AdmitPatientModal';
 import { InpatientChartModal, type ChartTab } from './InpatientChartModal';
 import { DischargeReadinessModal, formatElapsedTimer } from './DischargeReadinessModal';
@@ -38,27 +51,77 @@ export function IpdWardPage() {
   const [transferToBedId, setTransferToBedId] = useState('');
   const [transferReason, setTransferReason] = useState('');
 
-  const data = useMemo(() => {
-    if (!session) return null;
-    const board = api.ipd.getBedBoard(session, session.branchId);
-    const admissions = api.ipd.listAdmissions(session);
-    const wardDash = api.nursing.getWardDashboard(session);
-    const activeAdmissions = admissions.filter((a) => a.status !== 'discharged');
-    const clearancesMap = new Map(
-      activeAdmissions.map((a) => [a.id, api.ipd.getAdmissionDetail(session, a.id).clearances])
-    );
-    const sbarFeed = activeAdmissions
-      .flatMap((a) => api.ipd.getAdmissionDetail(session, a.id).sbarHandovers)
-      .sort((a, b) => b.handedOverAt.localeCompare(a.handedOverAt));
-    return { board, admissions, activeAdmissions, wardDash, clearancesMap, sbarFeed };
-  }, [session, tick]);
+  // Nursing Note & Task state
+  const [noteAdmId, setNoteAdmId] = useState('');
+  const [noteCat, setNoteCat] = useState<NursingNoteCategory>('care');
+  const [noteText, setNoteText] = useState('');
+  const [taskAdmId, setTaskAdmId] = useState('');
+  const [taskTitle, setTaskTitle] = useState('');
+  const [taskDetails, setTaskDetails] = useState('');
+  const [taskPriority, setTaskPriority] = useState<NursingTaskPriority>('routine');
+  const [taskAssigneeId, setTaskAssigneeId] = useState('');
+  const [taskStatusFilter, setTaskStatusFilter] = useState<'all' | NursingTaskStatus>('all');
 
-  if (!session || !data) return null;
+  const result = useMemo(() => {
+    void tick;
+    if (!session) return { data: null, error: null };
+    try {
+      const canBeds = can('beds.view');
+      const board = canBeds
+        ? api.ipd.getBedBoard(session, session.branchId)
+        : { beds: [], wardCensus: [], transfers: [] };
+      const admissions = api.ipd.listAdmissions(session);
+      const wardDash = api.nursing.getWardDashboard(session);
+      const activeAdmissions = admissions.filter((a) => a.status !== 'discharged');
+      const clearancesMap = new Map(
+        activeAdmissions.map((a) => {
+          try {
+            return [a.id, api.ipd.getAdmissionDetail(session, a.id).clearances];
+          } catch {
+            return [a.id, []];
+          }
+        })
+      );
+      const sbarFeed = activeAdmissions
+        .flatMap((a) => {
+          try {
+            return api.ipd.getAdmissionDetail(session, a.id).sbarHandovers || [];
+          } catch {
+            return [];
+          }
+        })
+        .sort((a, b) => (b.handedOverAt || '').localeCompare(a.handedOverAt || ''));
+      return {
+        data: { board, admissions, activeAdmissions, wardDash, clearancesMap, sbarFeed, canBeds },
+        error: null,
+      };
+    } catch (err) {
+      return {
+        data: null,
+        error: err instanceof Error ? err.message : 'Unable to load IPD & Nursing dashboard.',
+      };
+    }
+  }, [session, can, tick]);
+
+  if (!session) return null;
+  if (result.error || !result.data) {
+    return (
+      <ErrorState
+        title="IPD & Nursing Module Unavailable"
+        message={result.error ?? 'Unable to load ward and nursing data.'}
+      />
+    );
+  }
+  const data = result.data;
   const refresh = () => setTick((t) => t + 1);
 
   const availableBeds = data.board.beds.filter((x) => !x.occupant && x.bed.status === 'available').map((x) => x.bed);
   const pendingTransfers = data.board.transfers.filter((t) => t.status === 'pending_approval');
   const wards = Array.from(new Set(data.board.beds.map((x) => x.bed.wardName)));
+  const pendingTasks = (data.wardDash.nursingTasks || []).filter((t) => t.status !== 'completed');
+  const visibleTasks = (data.wardDash.nursingTasks || []).filter((t) =>
+    taskStatusFilter === 'all' ? true : t.status === taskStatusFilter
+  );
 
   const filteredBeds = data.board.beds.filter((x) => (wardFilter ? x.bed.wardName === wardFilter : true));
   const filteredAdmissions = data.admissions.filter((a) => {
@@ -121,6 +184,61 @@ export function IpdWardPage() {
     }
   };
 
+  const handleAddNursingNote = (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetAdmId = noteAdmId || data.activeAdmissions[0]?.id;
+    if (!targetAdmId) {
+      toast.error('Select an active admitted patient first.');
+      return;
+    }
+    try {
+      api.nursing.addNursingNote(session, {
+        admissionId: targetAdmId,
+        category: noteCat,
+        note: noteText,
+      });
+      toast.success('Nursing care note recorded.');
+      setNoteText('');
+      refresh();
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  };
+
+  const handleCreateTask = (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetAdmId = taskAdmId || data.activeAdmissions[0]?.id;
+    if (!targetAdmId) {
+      toast.error('Select an active admitted patient first.');
+      return;
+    }
+    try {
+      api.nursing.createNursingTask(session, {
+        admissionId: targetAdmId,
+        title: taskTitle,
+        details: taskDetails,
+        priority: taskPriority,
+        assignedToUserId: taskAssigneeId || data.wardDash.nursingStaff[0]?.userId,
+      });
+      toast.success('Nursing task assigned.');
+      setTaskTitle('');
+      setTaskDetails('');
+      refresh();
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  };
+
+  const handleUpdateTaskStatus = (taskId: string, status: NursingTaskStatus) => {
+    try {
+      api.nursing.updateNursingTaskStatus(session, taskId, status);
+      toast.success(`Task marked ${status.replace('_', ' ')}.`);
+      refresh();
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -145,35 +263,45 @@ export function IpdWardPage() {
       </div>
 
       {/* Ward Census & KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+      <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
         <div className="rounded-xl border border-slate-200 bg-white p-3.5">
-          <div className="text-xs text-slate-500">Active Inpatients</div>
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>Nursing Staff</span>
+            <Users className="h-3.5 w-3.5 text-slate-400" />
+          </div>
+          <div className="mt-1 text-2xl font-bold tabular-nums text-[#020B2D]">
+            {data.wardDash.nursingStaff.length}
+          </div>
+          <div className="text-[11px] text-slate-500">Active nurses</div>
+        </div>
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+          <div className="text-xs text-slate-500">Assigned Patients</div>
           <div className="mt-1 text-2xl font-bold tabular-nums text-[#020B2D]">{data.activeAdmissions.length}</div>
-          <div className="text-[11px] text-slate-500">Branch admissions</div>
+          <div className="text-[11px] text-slate-500">Active inpatients</div>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-3.5">
           <div className="text-xs text-slate-500">Available / Total Beds</div>
           <div className="mt-1 text-2xl font-bold tabular-nums text-[#020B2D]">
             {availableBeds.length} / {data.board.beds.length}
           </div>
-          <div className="text-[11px] text-slate-500">Live branch capacity</div>
+          <div className="text-[11px] text-slate-500">Live capacity</div>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-3.5">
-          <div className="text-xs text-slate-500">Due MAR Doses Today</div>
+          <div className="text-xs text-slate-500">Pending Tasks</div>
+          <div className="mt-1 text-2xl font-bold tabular-nums text-amber-700">{pendingTasks.length}</div>
+          <div className="text-[11px] text-slate-500">Care actions open</div>
+        </div>
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+          <div className="text-xs text-slate-500">Due MAR Doses</div>
           <div className="mt-1 text-2xl font-bold tabular-nums text-amber-700">{data.wardDash.dueMedications.length}</div>
-          <div className="text-[11px] text-slate-500 tabular-nums">{data.wardDash.completedDosesToday} administered today</div>
+          <div className="text-[11px] text-slate-500 tabular-nums">{data.wardDash.completedDosesToday} given today</div>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-3.5">
-          <div className="text-xs text-slate-500">Pending Transfers</div>
-          <div className="mt-1 text-2xl font-bold tabular-nums text-[#020B2D]">{pendingTransfers.length}</div>
-          <div className="text-[11px] text-slate-500">Awaiting approval</div>
-        </div>
-        <div className="rounded-xl border border-slate-200 bg-white p-3.5">
-          <div className="text-xs text-slate-500">Discharge Clearances</div>
+          <div className="text-xs text-slate-500">Discharge Queue</div>
           <div className="mt-1 text-2xl font-bold tabular-nums text-[#020B2D]">
             {data.activeAdmissions.filter((a) => a.status === 'discharge_planned' || a.status === 'clearances_pending').length}
           </div>
-          <div className="text-[11px] text-slate-500">Patients in discharge workflow</div>
+          <div className="text-[11px] text-slate-500">{pendingTransfers.length} transfers pending</div>
         </div>
       </div>
 
@@ -442,45 +570,336 @@ export function IpdWardPage() {
       )}
 
       {tab === 'nursing' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
-            <h2 className="text-sm font-bold text-[#020B2D]">All Due MAR Doses ({data.wardDash.dueMedications.length})</h2>
-            <div className="divide-y divide-slate-100 max-h-96 overflow-y-auto text-xs">
-              {data.wardDash.dueMedications.map((d) => (
-                <div key={d.doseKey} className="py-2 flex items-center justify-between gap-2">
-                  <div>
-                    <div className="font-semibold text-[#020B2D]">
-                      <span className="font-mono mr-1.5">{d.scheduledTime}</span> · {d.schedule.drugName} {d.schedule.isHighRisk ? '(HIGH RISK)' : ''}
+        <div className="space-y-4">
+          {/* Row 1: Nursing Staff Roster & Duty Schedules */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold text-[#020B2D] flex items-center gap-2">
+                  <Users className="h-4 w-4 text-slate-500" />
+                  Nursing Staff Directory ({data.wardDash.nursingStaff.length})
+                </h2>
+                <StatusChip tone="green" label="Live DB" />
+              </div>
+              {data.wardDash.nursingStaff.length === 0 ? (
+                <p className="text-xs text-slate-500 py-4">
+                  No active nurse accounts registered yet. Add nurses in Users &amp; Role Matrix.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-100 max-h-60 overflow-y-auto text-xs">
+                  {data.wardDash.nursingStaff.map((n) => (
+                    <div key={n.userId} className="py-2 flex items-center justify-between gap-2">
+                      <div>
+                        <div className="font-semibold text-[#020B2D]">{n.fullName}</div>
+                        <div className="text-[11px] text-slate-500">
+                          {n.designation} · {n.departmentName}
+                          {n.employeeCode ? ` · ${n.employeeCode}` : ''}
+                        </div>
+                      </div>
+                      <div className="text-right text-[11px] text-slate-500">
+                        <div>{n.mobile}</div>
+                        <div className="truncate max-w-[160px]">{n.email}</div>
+                      </div>
                     </div>
-                    <div className="text-[11px] text-slate-500">{d.patientName} · Bed {d.bedCode} · {d.schedule.dose} {d.schedule.route}</div>
-                  </div>
-                  <Button size="sm" variant="primary" onClick={() => setChartTarget({ admissionId: d.admissionId, tab: 'mar' })}>
-                    Administer
-                  </Button>
+                  ))}
                 </div>
-              ))}
+              )}
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold text-[#020B2D] flex items-center gap-2">
+                  <CalendarClock className="h-4 w-4 text-slate-500" />
+                  Nursing Duty Schedules ({data.wardDash.nursingRosterShifts.length})
+                </h2>
+                <span className="text-[11px] text-slate-500">From HR Roster</span>
+              </div>
+              {data.wardDash.nursingRosterShifts.length === 0 ? (
+                <p className="text-xs text-slate-500 py-4">
+                  No nursing shifts scheduled yet. Assign shifts in HR &amp; Payroll → Roster.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-100 max-h-60 overflow-y-auto text-xs">
+                  {data.wardDash.nursingRosterShifts.map((sh) => (
+                    <div key={sh.id} className="py-2 flex items-center justify-between gap-2">
+                      <div>
+                        <div className="font-semibold text-[#020B2D]">{sh.employeeName}</div>
+                        <div className="text-[11px] text-slate-500">
+                          {sh.shiftDate} · {sh.shiftCode} · {sh.department}
+                        </div>
+                      </div>
+                      <StatusChip
+                        tone={sh.shiftCode === 'Night' ? 'blue' : sh.shiftCode === 'Evening' ? 'amber' : 'green'}
+                        label={`${sh.shiftCode} · ${sh.status}`}
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 
-          <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
-            <h2 className="text-sm font-bold text-[#020B2D]">Recent SBAR Shift Handovers ({data.sbarFeed.length})</h2>
-            <div className="space-y-2.5 max-h-96 overflow-y-auto text-xs">
-              {data.sbarFeed.map((s) => (
-                <div key={s.id} className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-bold text-[#020B2D]">{s.patientName} ({s.bedCode}) · {s.shiftLabel} Shift</span>
-                    {s.acknowledgedAt ? (
-                      <StatusChip tone="green" label={`Ack: ${s.receivedByName}`} />
-                    ) : (
-                      <Button size="sm" variant="primary" onClick={() => handleAckSbar(s.id)} disabled={s.handedOverBy === session.userId}>
-                        Acknowledge
-                      </Button>
-                    )}
+          {/* Row 2: Pending Nursing Tasks + Nursing Care Notes */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-bold text-[#020B2D] flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 text-slate-500" />
+                  Nursing Care Tasks ({visibleTasks.length})
+                </h2>
+                <select
+                  value={taskStatusFilter}
+                  onChange={(e) => setTaskStatusFilter(e.target.value as 'all' | NursingTaskStatus)}
+                  className="rounded-lg border border-slate-300 px-2 py-1 text-xs text-[#020B2D]"
+                >
+                  <option value="all">All Statuses</option>
+                  <option value="pending">Pending</option>
+                  <option value="in_progress">In Progress</option>
+                  <option value="completed">Completed</option>
+                </select>
+              </div>
+              {can('ipd.update') && data.activeAdmissions.length > 0 && (
+                <form onSubmit={handleCreateTask} className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <Select
+                      label="Patient / Bed"
+                      value={taskAdmId || data.activeAdmissions[0]?.id || ''}
+                      onChange={(e) => setTaskAdmId(e.target.value)}
+                      options={data.activeAdmissions.map((a) => ({
+                        value: a.id,
+                        label: `${a.patientName} (${a.bedCode})`,
+                      }))}
+                    />
+                    <Select
+                      label="Priority"
+                      value={taskPriority}
+                      onChange={(e) => setTaskPriority(e.target.value as NursingTaskPriority)}
+                      options={[
+                        { value: 'stat', label: 'STAT' },
+                        { value: 'high', label: 'High' },
+                        { value: 'routine', label: 'Routine' },
+                        { value: 'low', label: 'Low' },
+                      ]}
+                    />
                   </div>
-                  <div><strong>S:</strong> {s.situation}</div>
-                  <div><strong>R:</strong> {s.recommendation}</div>
+                  <Input
+                    label="Task Title"
+                    required
+                    value={taskTitle}
+                    onChange={(e) => setTaskTitle(e.target.value)}
+                    placeholder="e.g., Check SpO2 & IV cannula patency"
+                  />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-end">
+                    <Select
+                      label="Assign Nurse"
+                      value={taskAssigneeId || data.wardDash.nursingStaff[0]?.userId || ''}
+                      onChange={(e) => setTaskAssigneeId(e.target.value)}
+                      placeholderOption="Unassigned"
+                      options={data.wardDash.nursingStaff.map((n) => ({
+                        value: n.userId,
+                        label: n.fullName,
+                      }))}
+                    />
+                    <Button type="submit" size="sm" variant="primary" leftIcon={<Plus className="h-3.5 w-3.5" />}>
+                      Add Task
+                    </Button>
+                  </div>
+                </form>
+              )}
+              {visibleTasks.length === 0 ? (
+                <p className="text-xs text-slate-500 py-3">No nursing tasks recorded for this filter.</p>
+              ) : (
+                <div className="space-y-2 max-h-72 overflow-y-auto text-xs">
+                  {visibleTasks.map((t) => (
+                    <div key={t.id} className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="font-semibold text-[#020B2D]">
+                          {t.title}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <StatusChip
+                            tone={t.priority === 'stat' ? 'red' : t.priority === 'high' ? 'amber' : 'neutral'}
+                            label={t.priority.toUpperCase()}
+                          />
+                          <StatusChip
+                            tone={t.status === 'completed' ? 'green' : t.status === 'in_progress' ? 'blue' : 'amber'}
+                            label={t.status.replace('_', ' ')}
+                          />
+                        </div>
+                      </div>
+                      <div className="text-[11px] text-slate-600">
+                        {t.patientName} · Bed {t.bedCode} ({t.wardName})
+                        {t.assignedToName ? ` · Assigned: ${t.assignedToName}` : ''}
+                      </div>
+                      {can('ipd.update') && t.status !== 'completed' && (
+                        <div className="flex gap-1.5 pt-1">
+                          {t.status === 'pending' && (
+                            <Button size="sm" variant="outline" onClick={() => handleUpdateTaskStatus(t.id, 'in_progress')}>
+                              Start
+                            </Button>
+                          )}
+                          <Button size="sm" variant="primary" onClick={() => handleUpdateTaskStatus(t.id, 'completed')}>
+                            Mark Done
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
                 </div>
-              ))}
+              )}
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+              <h2 className="text-sm font-bold text-[#020B2D] flex items-center gap-2">
+                <FileText className="h-4 w-4 text-slate-500" />
+                Nursing Care Notes ({(data.wardDash.nursingNotes || []).length})
+              </h2>
+              {can('ipd.update') && data.activeAdmissions.length > 0 && (
+                <form onSubmit={handleAddNursingNote} className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <Select
+                      label="Patient / Bed"
+                      value={noteAdmId || data.activeAdmissions[0]?.id || ''}
+                      onChange={(e) => setNoteAdmId(e.target.value)}
+                      options={data.activeAdmissions.map((a) => ({
+                        value: a.id,
+                        label: `${a.patientName} (${a.bedCode})`,
+                      }))}
+                    />
+                    <Select
+                      label="Category"
+                      value={noteCat}
+                      onChange={(e) => setNoteCat(e.target.value as NursingNoteCategory)}
+                      options={[
+                        { value: 'care', label: 'Patient Care' },
+                        { value: 'assessment', label: 'Assessment' },
+                        { value: 'medication', label: 'Medication' },
+                        { value: 'shift_note', label: 'Shift Note' },
+                        { value: 'escalation', label: 'Escalation' },
+                      ]}
+                    />
+                  </div>
+                  <Textarea
+                    label="Nursing Note"
+                    required
+                    rows={2}
+                    value={noteText}
+                    onChange={(e) => setNoteText(e.target.value)}
+                    placeholder="Document patient observations, interventions, response..."
+                  />
+                  <Button type="submit" size="sm" variant="primary">Save Nursing Note</Button>
+                </form>
+              )}
+              {(data.wardDash.nursingNotes || []).length === 0 ? (
+                <p className="text-xs text-slate-500 py-3">No nursing care notes recorded yet.</p>
+              ) : (
+                <div className="space-y-2 max-h-72 overflow-y-auto text-xs">
+                  {(data.wardDash.nursingNotes || []).map((n) => (
+                    <div key={n.id} className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[#020B2D]">{n.patientName} · Bed {n.bedCode}</span>
+                        <StatusChip
+                          tone={n.category === 'escalation' ? 'red' : n.category === 'medication' ? 'amber' : 'blue'}
+                          label={n.category.replace('_', ' ')}
+                        />
+                      </div>
+                      <p className="text-slate-700">{n.note}</p>
+                      <div className="text-[10px] text-slate-500">
+                        {n.authorName} · {formatISTDateTime(n.recordedAt)}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Row 3: Due MAR + SBAR + Recent Vitals */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+              <h2 className="text-sm font-bold text-[#020B2D] flex items-center gap-2">
+                <Pill className="h-4 w-4 text-amber-600" />
+                Due MAR Doses ({data.wardDash.dueMedications.length})
+              </h2>
+              {data.wardDash.dueMedications.length === 0 ? (
+                <p className="text-xs text-slate-500">All scheduled MAR doses recorded for today.</p>
+              ) : (
+                <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto text-xs">
+                  {data.wardDash.dueMedications.map((d) => (
+                    <div key={d.doseKey} className="py-2 flex items-center justify-between gap-2">
+                      <div>
+                        <div className="font-semibold text-[#020B2D]">
+                          <span className="font-mono mr-1.5">{d.scheduledTime}</span> · {d.schedule.drugName} {d.schedule.isHighRisk ? '(HIGH RISK)' : ''}
+                        </div>
+                        <div className="text-[11px] text-slate-500">{d.patientName} · Bed {d.bedCode} · {d.schedule.dose} {d.schedule.route}</div>
+                      </div>
+                      <Button size="sm" variant="primary" onClick={() => setChartTarget({ admissionId: d.admissionId, tab: 'mar' })}>
+                        Administer
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+              <h2 className="text-sm font-bold text-[#020B2D] flex items-center gap-2">
+                <Activity className="h-4 w-4 text-cyan-700" />
+                Recent Vitals &amp; I/O ({(data.wardDash.recentVitals || []).length})
+              </h2>
+              {(data.wardDash.recentVitals || []).length === 0 ? (
+                <p className="text-xs text-slate-500">No inpatient vitals logged yet.</p>
+              ) : (
+                <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto text-xs">
+                  {(data.wardDash.recentVitals || []).slice(0, 8).map((v) => {
+                    const adm = data.activeAdmissions.find((a) => a.id === v.admissionId);
+                    return (
+                      <div key={v.id} className="py-2 flex items-center justify-between gap-2">
+                        <div>
+                          <div className="font-semibold text-[#020B2D]">
+                            {adm?.patientName || 'Inpatient'} ({adm?.bedCode || '—'})
+                          </div>
+                          <div className="text-[11px] text-slate-600 tabular-nums">
+                            BP {v.bpSystolic}/{v.bpDiastolic} · HR {v.pulse} · SpO2 {v.spo2}% · T {v.tempCelsius}°C
+                          </div>
+                          <div className="text-[10px] text-slate-500">
+                            Net fluid: {v.netFluidBalanceMl >= 0 ? '+' : ''}{v.netFluidBalanceMl}ml · {v.recordedByName}
+                          </div>
+                        </div>
+                        <Button size="sm" variant="outline" onClick={() => setChartTarget({ admissionId: v.admissionId, tab: 'vitals' })}>
+                          Chart
+                        </Button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+              <h2 className="text-sm font-bold text-[#020B2D]">SBAR Shift Handovers ({data.sbarFeed.length})</h2>
+              {data.sbarFeed.length === 0 ? (
+                <p className="text-xs text-slate-500">No shift handovers recorded yet.</p>
+              ) : (
+                <div className="space-y-2.5 max-h-72 overflow-y-auto text-xs">
+                  {data.sbarFeed.map((s) => (
+                    <div key={s.id} className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-[#020B2D]">{s.patientName} ({s.bedCode}) · {s.shiftLabel}</span>
+                        {s.acknowledgedAt ? (
+                          <StatusChip tone="green" label={`Ack: ${s.receivedByName}`} />
+                        ) : (
+                          <Button size="sm" variant="primary" onClick={() => handleAckSbar(s.id)} disabled={s.handedOverBy === session.userId}>
+                            Ack
+                          </Button>
+                        )}
+                      </div>
+                      <div><strong>S:</strong> {s.situation}</div>
+                      <div><strong>R:</strong> {s.recommendation}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </div>

@@ -2,10 +2,15 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Clock,
+  Copy,
+  ExternalLink,
   FileText,
   Lock,
+  MessageSquare,
   Mic,
   MicOff,
+  MonitorUp,
   Paperclip,
   PhoneOff,
   Radio,
@@ -17,6 +22,7 @@ import {
   VideoOff,
 } from 'lucide-react';
 import { api } from '../../api';
+import { integrationsClient } from '../../api/integrationsClient';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import type { LanguageCode } from '../../types/auth';
@@ -27,6 +33,7 @@ import {
 } from '../../telemedicine';
 import { formatINR, formatISTDateTime } from '../../utils/format';
 import { Button, Input, Modal, Select, StatusChip } from '../../components/ui';
+import { HospitalBrandMark } from '../../components/common/HospitalBrandMark';
 import { PatientBanner } from '../../components/clinical/PatientBanner';
 import { SoapNotesSection } from '../emr/SoapNotesSection';
 import { EPrescriptionPanel } from '../emr/EPrescriptionPanel';
@@ -66,6 +73,9 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
   // Video Provider instance (no media stored in HmsDatabase)
   const providerRef = useRef<TelemedicineVideoProvider | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
+  const [meetBusy, setMeetBusy] = useState(false);
+  const [meetError, setMeetError] = useState<string | null>(null);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [roomState, setRoomState] = useState<RoomRuntimeState>({
     connected: false,
     roomCode: '',
@@ -73,6 +83,7 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
     participantName: '',
     audioMuted: false,
     cameraOff: false,
+    screenSharing: false,
     remotePeerOnline: false,
     recordingActive: false,
     localStreamActive: false,
@@ -158,6 +169,18 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
       setActiveEncounterId(ctxResult.ctx.teleconsult.encounterId);
     }
   }, [ctxResult.ctx?.teleconsult.encounterId]);
+
+  // Live consultation timer
+  useEffect(() => {
+    if (!open || ctxResult.ctx?.teleconsult.status !== 'in_consultation') {
+      setElapsedSeconds(0);
+      return;
+    }
+    const timer = window.setInterval(() => setElapsedSeconds((s) => s + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [open, ctxResult.ctx?.teleconsult.status]);
+
+  const formattedTimer = `${String(Math.floor(elapsedSeconds / 60)).padStart(2, '0')}:${String(elapsedSeconds % 60).padStart(2, '0')}`;
 
   const localRefresh = () => {
     setTick((t) => t + 1);
@@ -374,6 +397,62 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
     }
   };
 
+  const handleGenerateGoogleMeet = async () => {
+    setMeetBusy(true);
+    setMeetError(null);
+    try {
+      const startIso = `${tc.scheduledDate}T${tc.slotTime}:00+05:30`;
+      const res = await integrationsClient.createGoogleMeetLink({
+        hospitalId: tc.hospitalId,
+        teleconsultId: tc.id,
+        summary: `Video Consultation: ${tc.doctorName} & ${tc.patientName}`,
+        description: `TAQVION HMS Teleconsultation (${tc.roomCode}) · UHID ${tc.patientUhid}`,
+        startIso,
+        durationMinutes: 20,
+      });
+      pushToast({
+        variant: 'success',
+        title: 'Google Meet link generated',
+        message: 'Saved to HMS and available to both doctor & patient.',
+      });
+      void integrationsClient.notifyAppointmentEvent(session, {
+        templateKey: 'join_teleconsultation',
+        hospitalId: tc.hospitalId,
+        branchId: tc.branchId,
+        appointmentId: tc.appointmentId,
+        teleconsultId: tc.id,
+        patientName: tc.patientName,
+        patientPhone: tc.patientMobile,
+        doctorName: tc.doctorName,
+        appointmentDate: tc.scheduledDate,
+        slotTime: tc.slotTime,
+        appointmentType: 'teleconsultation',
+        meetingUrl: res.meetingUrl,
+        notifyDoctor: true,
+      });
+      localRefresh();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to generate Google Meet link.';
+      setMeetError(msg);
+      pushToast({ variant: 'error', title: 'Google Meet Not Connected', message: msg });
+    } finally {
+      setMeetBusy(false);
+    }
+  };
+
+  const handleToggleScreenShare = async () => {
+    if (!providerRef.current) return;
+    if (roomState.screenSharing) {
+      setRoomState(providerRef.current.stopScreenShare());
+    } else {
+      const next = await providerRef.current.startScreenShare();
+      setRoomState(next);
+      if (next.mediaError) {
+        pushToast({ variant: 'warning', title: 'Screen Share', message: next.mediaError });
+      }
+    }
+  };
+
   const handleOutcome = (outcome: 'completed' | 'no_show' | 'technical_failure') => {
     try {
       api.telemedicine.completeOrCloseSession(session, tc.id, {
@@ -385,6 +464,26 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
             ? 'Patient did not join slot within waiting grace period'
             : 'Network / AV link disconnected mid-call',
       });
+      if (outcome === 'completed') {
+        try {
+          api.waitingRoom.updateQueueStatus(session, tc.appointmentId, 'completed');
+        } catch {
+          // ignore if appointment status already synced
+        }
+        void integrationsClient.notifyAppointmentEvent(session, {
+          templateKey: 'consultation_completed',
+          hospitalId: tc.hospitalId,
+          branchId: tc.branchId,
+          appointmentId: tc.appointmentId,
+          teleconsultId: tc.id,
+          patientName: tc.patientName,
+          patientPhone: tc.patientMobile,
+          doctorName: tc.doctorName,
+          appointmentDate: tc.scheduledDate,
+          slotTime: tc.slotTime,
+          appointmentType: 'teleconsultation',
+        });
+      }
       pushToast({ variant: 'info', title: `Session marked ${outcome.replace('_', ' ')}` });
       localRefresh();
     } catch (err) {
@@ -414,15 +513,18 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
       maxWidthClass="max-w-7xl"
     >
       <div className="space-y-4">
-        {/* Mandatory Mock Room Disclosure Banner */}
-        <div className="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-start gap-2">
-            <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
-            <div>
-              <span className="font-bold">{providerInfo.providerName}</span> — {providerInfo.notice}
-            </div>
+        {/* Hospital-Branded Consultation Header + Google Meet Bar */}
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <HospitalBrandMark size="sm" showName={true} subtitle={`${tc.doctorName} · ${tc.departmentName}`} />
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {tc.status === 'in_consultation' && (
+              <span className="inline-flex items-center gap-1 rounded-lg bg-blue-50 border border-blue-200 px-2.5 py-1 font-mono text-xs font-bold text-blue-800">
+                <Clock className="h-3.5 w-3.5" />
+                {formattedTimer}
+              </span>
+            )}
             <StatusChip
               tone={tc.status === 'in_consultation' ? 'blue' : tc.status === 'completed' ? 'green' : 'amber'}
               label={tc.status.replace('_', ' ')}
@@ -432,6 +534,88 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
               label={`Fee ${formatINR(tc.feePaise)} (${tc.paymentStatus})`}
             />
           </div>
+        </div>
+
+        {/* Verified Google Meet Action Bar */}
+        <div className="rounded-lg border border-blue-200 bg-blue-50/70 px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+          {tc.meetingUrl ? (
+            <>
+              <div className="min-w-0">
+                <div className="font-bold text-blue-950">Google Meet Link Ready</div>
+                <div className="font-mono text-[11px] text-blue-800 truncate max-w-md">{tc.meetingUrl}</div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href={tc.meetingUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#020B2D] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0F1D4A]"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  Join Google Meet
+                </a>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  leftIcon={<Copy className="h-3.5 w-3.5" />}
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(tc.meetingUrl!);
+                    pushToast({ variant: 'info', title: 'Google Meet link copied' });
+                  }}
+                >
+                  Copy
+                </Button>
+                {participantRole === 'doctor' && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    leftIcon={<MessageSquare className="h-3.5 w-3.5" />}
+                    onClick={() => {
+                      void integrationsClient.notifyAppointmentEvent(session, {
+                        templateKey: 'join_teleconsultation',
+                        hospitalId: tc.hospitalId,
+                        branchId: tc.branchId,
+                        appointmentId: tc.appointmentId,
+                        teleconsultId: tc.id,
+                        patientName: tc.patientName,
+                        patientPhone: tc.patientMobile,
+                        doctorName: tc.doctorName,
+                        appointmentDate: tc.scheduledDate,
+                        slotTime: tc.slotTime,
+                        appointmentType: 'teleconsultation',
+                        meetingUrl: tc.meetingUrl,
+                        notifyDoctor: true,
+                      });
+                      pushToast({ variant: 'info', title: 'WhatsApp notification triggered' });
+                    }}
+                  >
+                    Send on WhatsApp
+                  </Button>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex items-start gap-2 text-amber-950">
+                <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-bold">{providerInfo.providerName}</span> —{' '}
+                  {meetError || 'No Google Meet link generated yet. Connect Google Calendar in Admin → Branding & Integrations for authentic HD meeting links.'}
+                </div>
+              </div>
+              {participantRole === 'doctor' && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  isLoading={meetBusy}
+                  leftIcon={<Video className="h-3.5 w-3.5" />}
+                  onClick={handleGenerateGoogleMeet}
+                >
+                  Generate Google Meet Link
+                </Button>
+              )}
+            </>
+          )}
         </div>
 
         {/* PATIENT PRE-CONSULT CONSENT SCREEN */}
@@ -691,6 +875,15 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
                       Test Local Cam
                     </Button>
                   )}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={handleToggleScreenShare}
+                    leftIcon={<MonitorUp className="h-3.5 w-3.5" />}
+                    className={`border-white/20 text-white ${roomState.screenSharing ? 'bg-cyan-600' : 'bg-white/10 hover:bg-white/20'}`}
+                  >
+                    {roomState.screenSharing ? 'Stop Share' : 'Share Screen'}
+                  </Button>
                 </div>
 
                 {/* Recording Dual-Consent Gate */}

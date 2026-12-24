@@ -1,4 +1,4 @@
-import { useMemo, useState, type ChangeEvent } from 'react';
+import { useEffect, useMemo, useState, type ChangeEvent } from 'react';
 import { Hash, Printer, Save, Upload } from 'lucide-react';
 import { api } from '../../api';
 import { useAuthStore } from '../../store/useAuthStore';
@@ -22,7 +22,9 @@ export function NumberingLetterheadPage() {
       : brs[0]?.id ?? '';
     return {
       branches: brs,
-      hospital: api.admin.getHospitals(session)[0],
+      hospital:
+        api.admin.getHospitals(session).find((h) => h.id === session.hospitalId) ??
+        api.admin.getHospitals(session)[0],
       configs: api.admin.getNumberingConfigs(session, activeBr),
     };
   }, [session, tick, selectedBranchId]);
@@ -35,6 +37,12 @@ export function NumberingLetterheadPage() {
       footerLine: '',
     }
   );
+
+  useEffect(() => {
+    if (hospital?.letterhead) {
+      setLetterhead({ ...hospital.letterhead });
+    }
+  }, [hospital?.id, hospital?.updatedAt]);
 
   if (!session) return null;
 

@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { Building2, KeyRound, Lock, ShieldCheck } from 'lucide-react';
 import { api } from '../../api';
+import { integrationsClient, type PublicHospitalSummary } from '../../api/integrationsClient';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import { Button, Input } from '../../components/ui';
@@ -37,9 +39,20 @@ export function LoginPage() {
   const loginPatientOtp = useAuthStore((s) => s.loginPatientOtp);
   const pushToast = useToastStore((s) => s.push);
 
-  const [authMode, setAuthMode] = useState<'staff' | 'patient_otp' | 'founder_setup'>('staff');
+  const [authMode, setAuthMode] = useState<'staff' | 'patient_otp' | 'patient_register' | 'founder_setup'>('staff');
   const [authError, setAuthError] = useState<string | null>(null);
   const [demoLoadingEmail, setDemoLoadingEmail] = useState<string | null>(null);
+
+  // Patient self-registration state
+  const [publicHospitals, setPublicHospitals] = useState<PublicHospitalSummary[]>([]);
+  const [regHospitalId, setRegHospitalId] = useState('');
+  const [regName, setRegName] = useState('');
+  const [regMobile, setRegMobile] = useState('');
+  const [regEmail, setRegEmail] = useState('');
+  const [regPassword, setRegPassword] = useState('');
+  const [regAge, setRegAge] = useState('30');
+  const [regGender, setRegGender] = useState<'male' | 'female' | 'other'>('male');
+  const [regBusy, setRegBusy] = useState(false);
 
   // First-run founder setup status (only active when backend reports FOUNDER_INITIAL_PASSWORD is unset and unclaimed)
   const [founderStatus, setFounderStatus] = useState<FounderStatus | null>(null);
@@ -127,6 +140,15 @@ export function LoginPage() {
         }));
         setDemoAccounts(fallback);
       });
+
+    integrationsClient
+      .listPublicHospitals()
+      .then((list) => {
+        if (!active) return;
+        setPublicHospitals(list);
+        if (list[0]?.id) setRegHospitalId((prev) => prev || list[0].id);
+      })
+      .catch(() => undefined);
 
     return () => {
       active = false;
@@ -257,18 +279,18 @@ export function LoginPage() {
             </div>
           </div>
 
-          <div className="flex rounded-lg bg-slate-100 p-1 mb-5">
+          <div className="flex rounded-lg bg-slate-100 p-1 mb-5 gap-1">
             <button
               type="button"
               onClick={() => {
                 setAuthMode('staff');
                 setAuthError(null);
               }}
-              className={`flex-1 rounded-md py-1.5 text-xs font-bold cursor-pointer transition-colors ${
+              className={`flex-1 rounded-md py-1.5 text-[11px] font-bold cursor-pointer transition-colors ${
                 authMode === 'staff' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
               }`}
             >
-              Staff &amp; Admin Login
+              Staff / Doctor
             </button>
             <button
               type="button"
@@ -276,27 +298,50 @@ export function LoginPage() {
                 setAuthMode('patient_otp');
                 setAuthError(null);
               }}
-              className={`flex-1 rounded-md py-1.5 text-xs font-bold cursor-pointer transition-colors ${
+              className={`flex-1 rounded-md py-1.5 text-[11px] font-bold cursor-pointer transition-colors ${
                 authMode === 'patient_otp' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
               }`}
             >
-              Patient Portal
+              Patient OTP
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAuthMode('patient_register');
+                setAuthError(null);
+              }}
+              className={`flex-1 rounded-md py-1.5 text-[11px] font-bold cursor-pointer transition-colors ${
+                authMode === 'patient_register' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
+              }`}
+            >
+              Patient Register
             </button>
           </div>
+
+          <Link
+            to="/book"
+            className="mb-4 flex items-center justify-center gap-2 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100 transition-colors"
+          >
+            Book Appointment (No Account Required) →
+          </Link>
 
           <h2 className="text-base font-bold text-[#020B2D]">
             {authMode === 'staff'
               ? 'Sign in to your workspace'
               : authMode === 'founder_setup'
                 ? 'First-Time Founder Security Setup'
-                : 'Patient Portal OTP Login'}
+                : authMode === 'patient_register'
+                  ? 'Create Patient Portal Account'
+                  : 'Patient Portal OTP Login'}
           </h2>
           <p className="mt-1 text-xs text-slate-600">
             {authMode === 'staff'
               ? 'Enter your authorized email or username and password. Data syncs securely across all your devices.'
               : authMode === 'founder_setup'
                 ? `No initial founder password is configured on the server yet. Set a strong password (min 10 characters) for ${founderStatus?.founderEmail}. This setup locks immediately after completion.`
-                : 'Enter your registered 10-digit mobile number to receive a one-time verification code.'}
+                : authMode === 'patient_register'
+                  ? 'Register under your hospital to book consultations, track the live waiting room, join Google Meet calls, and view prescriptions.'
+                  : 'Enter your registered 10-digit mobile number to receive a one-time verification code.'}
           </p>
 
           {backendOffline && (
@@ -457,6 +502,79 @@ export function LoginPage() {
                 </div>
               )}
             </div>
+          )}
+
+          {authMode === 'patient_register' && (
+            <form
+              className="mt-5 space-y-3"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setAuthError(null);
+                setRegBusy(true);
+                try {
+                  await integrationsClient.registerPatientAccount({
+                    hospitalId: regHospitalId,
+                    fullName: regName.trim(),
+                    mobile: regMobile.trim(),
+                    email: regEmail.trim(),
+                    password: regPassword,
+                    gender: regGender,
+                    ageYears: Number(regAge) || 30,
+                  });
+                  const session = await loginAsync(regEmail.trim(), regPassword);
+                  pushToast({
+                    variant: 'success',
+                    title: `Welcome, ${session.userName}`,
+                    message: 'Patient Portal account created successfully.',
+                  });
+                } catch (err) {
+                  setAuthError(err instanceof Error ? err.message : 'Registration failed');
+                } finally {
+                  setRegBusy(false);
+                }
+              }}
+            >
+              <div>
+                <label className="block text-xs font-semibold text-[#020B2D] mb-1">Select Hospital</label>
+                <select
+                  value={regHospitalId}
+                  onChange={(e) => setRegHospitalId(e.target.value)}
+                  className="hms-focus h-9 w-full rounded-lg border border-slate-300 bg-white px-2.5 text-xs"
+                  required
+                >
+                  {publicHospitals.length === 0 && <option value="">Loading hospitals...</option>}
+                  {publicHospitals.map((h) => (
+                    <option key={h.id} value={h.id}>
+                      {h.name} {h.city ? `(${h.city})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <Input label="Full Name" value={regName} onChange={(e) => setRegName(e.target.value)} required />
+              <div className="grid grid-cols-2 gap-2.5">
+                <Input label="10-Digit Mobile" value={regMobile} onChange={(e) => setRegMobile(e.target.value)} inputMode="numeric" maxLength={10} required />
+                <Input label="Age (Years)" type="number" min={0} max={125} value={regAge} onChange={(e) => setRegAge(e.target.value)} required />
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs font-semibold text-[#020B2D] mb-1">Gender</label>
+                  <select
+                    value={regGender}
+                    onChange={(e) => setRegGender(e.target.value as 'male' | 'female' | 'other')}
+                    className="hms-focus h-9 w-full rounded-lg border border-slate-300 bg-white px-2.5 text-xs"
+                  >
+                    <option value="male">Male</option>
+                    <option value="female">Female</option>
+                    <option value="other">Other</option>
+                  </select>
+                </div>
+                <Input label="Email Address" type="email" value={regEmail} onChange={(e) => setRegEmail(e.target.value)} required />
+              </div>
+              <Input label="Password (min 8 chars)" type="password" value={regPassword} onChange={(e) => setRegPassword(e.target.value)} required />
+              <Button type="submit" variant="primary" className="w-full" isLoading={regBusy}>
+                Register &amp; Open Patient Portal
+              </Button>
+            </form>
           )}
 
           <div className="mt-5">
