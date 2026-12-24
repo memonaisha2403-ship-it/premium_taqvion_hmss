@@ -1,0 +1,12476 @@
+// server-api.ts
+import "dotenv/config";
+import crypto2 from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import express from "express";
+
+// server/pgStore.ts
+import pg from "pg";
+var { Pool } = pg;
+function getConnectionString() {
+  return (process.env.DATABASE_URL || process.env.POSTGRES_URL || process.env.POSTGRES_PRISMA_URL || process.env.NEON_DATABASE_URL || "").trim();
+}
+var pool = null;
+var poolConnStr = "";
+var schemaReady = false;
+function isPgEnabled() {
+  return Boolean(getConnectionString());
+}
+function getPool() {
+  const conn = getConnectionString();
+  if (!pool || poolConnStr !== conn) {
+    poolConnStr = conn;
+    schemaReady = false;
+    const isLocal = conn.includes("localhost") || conn.includes("127.0.0.1") || conn.includes("sslmode=disable");
+    pool = new Pool({
+      connectionString: conn,
+      max: 3,
+      idleTimeoutMillis: 1e4,
+      connectionTimeoutMillis: 1e4,
+      ssl: isLocal ? false : { rejectUnauthorized: false }
+    });
+  }
+  return pool;
+}
+async function ensureSchema() {
+  if (schemaReady) return;
+  const p = getPool();
+  await p.query(`
+    CREATE TABLE IF NOT EXISTS taqvion_hms_kv (
+      key TEXT PRIMARY KEY,
+      value JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  schemaReady = true;
+}
+async function getPgMetaRevision() {
+  if (!isPgEnabled()) return null;
+  await ensureSchema();
+  const res = await getPool().query(
+    `SELECT key, (value->>'revision')::int AS revision, updated_at::text AS updated_at
+     FROM taqvion_hms_kv
+     WHERE key IN ('meta', 'creds')`
+  );
+  if (res.rows.length === 0) return null;
+  let revision = 0;
+  let credsUpdatedAt = null;
+  for (const row of res.rows) {
+    if (row.key === "meta" && typeof row.revision === "number") {
+      revision = row.revision;
+    }
+    if (row.key === "creds") {
+      credsUpdatedAt = row.updated_at;
+    }
+  }
+  return { revision, credsUpdatedAt };
+}
+async function loadPgBundle() {
+  if (!isPgEnabled()) return null;
+  await ensureSchema();
+  const res = await getPool().query(
+    `SELECT key, value FROM taqvion_hms_kv WHERE key IN ('db', 'creds', 'meta', 'integrations', 'otp_state')`
+  );
+  if (res.rows.length === 0) return null;
+  let db = null;
+  let creds = {};
+  let meta = {};
+  let integrations = {};
+  let otp_state = {};
+  for (const row of res.rows) {
+    if (row.key === "db") db = row.value;
+    if (row.key === "creds" && row.value && typeof row.value === "object") {
+      creds = row.value;
+    }
+    if (row.key === "meta" && row.value && typeof row.value === "object") {
+      meta = row.value;
+    }
+    if (row.key === "integrations" && row.value && typeof row.value === "object") {
+      integrations = row.value;
+    }
+    if (row.key === "otp_state" && row.value && typeof row.value === "object") {
+      otp_state = row.value;
+    }
+  }
+  if (!db) return null;
+  return { db, creds, meta, integrations, otp_state };
+}
+async function loadOrCreatePgSecret(key, generatedValue) {
+  if (!isPgEnabled()) return generatedValue;
+  await ensureSchema();
+  const p = getPool();
+  await p.query(
+    `INSERT INTO taqvion_hms_kv (key, value, updated_at)
+     VALUES ($1, $2::jsonb, NOW())
+     ON CONFLICT (key) DO NOTHING`,
+    [key, JSON.stringify({ secret: generatedValue })]
+  );
+  const res = await p.query(
+    `SELECT value FROM taqvion_hms_kv WHERE key = $1`,
+    [key]
+  );
+  return res.rows[0]?.value?.secret || generatedValue;
+}
+async function savePgEntries(entries) {
+  if (!isPgEnabled() || entries.length === 0) return;
+  await ensureSchema();
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    for (const entry of entries) {
+      await client.query(
+        `INSERT INTO taqvion_hms_kv (key, value, updated_at)
+         VALUES ($1, $2::jsonb, NOW())
+         ON CONFLICT (key)
+         DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+        [entry.key, JSON.stringify(entry.value)]
+      );
+    }
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+// server/smsOtp.ts
+import crypto from "node:crypto";
+var MAX_STORED_CHALLENGES = 1e3;
+var ALLOWED_LOG_META_KEYS = /* @__PURE__ */ new Set([
+  "provider",
+  "challengeId",
+  "mobileLast4",
+  "tenantId",
+  "hospitalId",
+  "deliveryStatus",
+  "errorCode",
+  "statusCode",
+  "attempts",
+  "resendCount",
+  "expirySeconds",
+  "reason",
+  "matchedCount",
+  "isDecoy",
+  "dailyCount"
+]);
+function createEmptyOtpState() {
+  return {
+    version: 1,
+    challenges: [],
+    mobileLimits: {},
+    ipLimits: {},
+    dailyCounter: { dateKey: todayDateKey(), count: 0 }
+  };
+}
+function todayDateKey() {
+  return (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+}
+function normalizeEnv(raw) {
+  if (typeof raw !== "string") return "";
+  let v = raw.trim();
+  if (v.length >= 2 && (v.startsWith('"') && v.endsWith('"') || v.startsWith("'") && v.endsWith("'"))) {
+    v = v.slice(1, -1).trim();
+  }
+  return v;
+}
+function clampInt(raw, fallback, min, max) {
+  const cleaned = normalizeEnv(raw);
+  if (!cleaned) return fallback;
+  const n = Number(cleaned);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+function isProductionRuntime() {
+  const nodeEnv = normalizeEnv(process.env.NODE_ENV).toLowerCase();
+  const vercelEnv = normalizeEnv(process.env.VERCEL_ENV).toLowerCase();
+  if (vercelEnv === "production") return true;
+  if (nodeEnv === "production") return true;
+  return false;
+}
+function loadOtpConfig() {
+  const isProd = isProductionRuntime();
+  const rawProvider = normalizeEnv(process.env.SMS_PROVIDER).toLowerCase();
+  let providerName = "none";
+  if (rawProvider === "twilio") {
+    providerName = "twilio_verify";
+  } else if (rawProvider === "msg91" || rawProvider === "fast2sms" || rawProvider === "twilio_verify" || rawProvider === "mock") {
+    providerName = rawProvider;
+  } else if (!rawProvider) {
+    if (normalizeEnv(process.env.MSG91_AUTH_KEY) && normalizeEnv(process.env.MSG91_TEMPLATE_ID)) {
+      providerName = "msg91";
+    } else if (normalizeEnv(process.env.TWILIO_ACCOUNT_SID) && normalizeEnv(process.env.TWILIO_AUTH_TOKEN) && normalizeEnv(process.env.TWILIO_VERIFY_SERVICE_SID)) {
+      providerName = "twilio_verify";
+    } else if (normalizeEnv(process.env.FAST2SMS_API_KEY)) {
+      providerName = "fast2sms";
+    }
+  }
+  const allowMockInDev = !isProd && providerName === "mock";
+  if (isProd && providerName === "mock") {
+    providerName = "none";
+  }
+  return {
+    providerName,
+    expirySeconds: clampInt(process.env.OTP_EXPIRY_SECONDS, 300, 60, 300),
+    resendCooldownSeconds: clampInt(process.env.OTP_RESEND_COOLDOWN_SECONDS, 60, 30, 300),
+    maxAttempts: clampInt(process.env.OTP_MAX_ATTEMPTS, 5, 1, 10),
+    lockoutSeconds: clampInt(process.env.OTP_LOCKOUT_MINUTES, 15, 1, 120) * 60,
+    dailySmsLimit: clampInt(process.env.OTP_DAILY_SMS_LIMIT, 200, 1, 1e5),
+    perMobileWindowSeconds: 15 * 60,
+    perMobileWindowMax: clampInt(process.env.OTP_PER_MOBILE_LIMIT, 5, 1, 20),
+    perIpWindowSeconds: 15 * 60,
+    perIpWindowMax: clampInt(process.env.OTP_PER_IP_LIMIT, 12, 1, 100),
+    webhookSecret: normalizeEnv(process.env.SMS_WEBHOOK_SECRET),
+    isProduction: isProd,
+    allowMockInDev,
+    timeoutMs: 1e4
+  };
+}
+function normalizeIndianMobile(raw) {
+  if (typeof raw !== "string") {
+    return { valid: false, mobile10: "", mobileE164: "" };
+  }
+  const cleaned = raw.trim().replace(/[\s\-().]/g, "");
+  let digits = cleaned;
+  if (digits.startsWith("+91")) digits = digits.slice(3);
+  else if (digits.startsWith("0091")) digits = digits.slice(4);
+  else if (digits.length === 12 && digits.startsWith("91")) digits = digits.slice(2);
+  else if (digits.length === 11 && digits.startsWith("0")) digits = digits.slice(1);
+  if (!/^[6-9]\d{9}$/.test(digits)) {
+    return { valid: false, mobile10: "", mobileE164: "" };
+  }
+  return {
+    valid: true,
+    mobile10: digits,
+    mobileE164: `+91${digits}`
+  };
+}
+function generateSecureOtp() {
+  return String(crypto.randomInt(1e5, 1e6));
+}
+function hashOtpValue(challengeId, mobileE164, otpCode, secret) {
+  return crypto.createHmac("sha256", secret).update(`${challengeId}:${mobileE164}:${otpCode}`).digest("hex");
+}
+function hashIdentifier(value, secret) {
+  return crypto.createHmac("sha256", secret).update(`id:${value}`).digest("hex").slice(0, 32);
+}
+function timingSafeEqualHex(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+  } catch {
+    return false;
+  }
+}
+function verifyWebhookSignature(rawBody, headerSig, secret) {
+  if (!secret || !headerSig) return false;
+  const cleanSig = headerSig.replace(/^sha256=/i, "").trim();
+  const expected = crypto.createHmac("sha256", secret).update(rawBody).digest("hex");
+  return timingSafeEqualHex(cleanSig, expected);
+}
+var customLogSink = null;
+function safeOtpLog(level, event, meta) {
+  const sanitizedMeta = {};
+  if (meta) {
+    for (const [k, v] of Object.entries(meta)) {
+      if (!ALLOWED_LOG_META_KEYS.has(k)) continue;
+      if (typeof v === "string") {
+        sanitizedMeta[k] = v.replace(/(?:\+?91[-\s]?)?[6-9]\d{9}/g, "[REDACTED_MOBILE]").slice(0, 120);
+      } else {
+        sanitizedMeta[k] = v;
+      }
+    }
+  }
+  const entry = {
+    ts: (/* @__PURE__ */ new Date()).toISOString(),
+    level,
+    event,
+    ...Object.keys(sanitizedMeta).length > 0 ? { meta: sanitizedMeta } : {}
+  };
+  if (customLogSink) {
+    customLogSink(entry);
+  } else {
+    const line = JSON.stringify(entry);
+    if (level === "error") console.error("[taqvion-otp]", line);
+    else if (level === "warn") console.warn("[taqvion-otp]", line);
+    else console.info("[taqvion-otp]", line);
+  }
+  return entry;
+}
+async function fetchWithTimeout(url, init, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+var MSG91Provider = class {
+  constructor(opts) {
+    this.name = "msg91";
+    this.mode = "server_generated";
+    this.authKey = normalizeEnv(opts?.authKey ?? process.env.MSG91_AUTH_KEY);
+    this.templateId = normalizeEnv(opts?.templateId ?? process.env.MSG91_TEMPLATE_ID);
+    this.senderId = normalizeEnv(opts?.senderId ?? process.env.MSG91_SENDER_ID);
+    this.timeoutMs = opts?.timeoutMs ?? 1e4;
+  }
+  isConfigured() {
+    return Boolean(this.authKey && this.templateId);
+  }
+  async sendOtp(params) {
+    if (!this.isConfigured() || !params.otpCode) {
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "failed",
+        errorCode: "NOT_CONFIGURED",
+        safeMessage: "MSG91 credentials or template ID missing."
+      };
+    }
+    const mobileDigits = `91${params.mobile10}`;
+    const otpExpiryMinutes = Math.max(1, Math.round(params.expirySeconds / 60));
+    const url = new URL("https://control.msg91.com/api/v5/otp");
+    url.searchParams.set("template_id", this.templateId);
+    url.searchParams.set("mobile", mobileDigits);
+    url.searchParams.set("otp", params.otpCode);
+    url.searchParams.set("otp_expiry", String(otpExpiryMinutes));
+    url.searchParams.set("otp_length", "6");
+    const payload = {};
+    if (this.senderId) {
+      payload.sender = this.senderId;
+    }
+    try {
+      const res = await fetchWithTimeout(
+        url.toString(),
+        {
+          method: "POST",
+          headers: {
+            authkey: this.authKey,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify(payload)
+        },
+        this.timeoutMs
+      );
+      const data = await res.json().catch(() => ({}));
+      const type = String(data.type || "").toLowerCase();
+      if (res.ok && type !== "error") {
+        const reqId = typeof data.request_id === "string" ? data.request_id : void 0;
+        return {
+          accepted: true,
+          provider: this.name,
+          providerRequestId: reqId,
+          deliveryStatus: "accepted_by_provider"
+        };
+      }
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "rejected",
+        errorCode: "PROVIDER_REJECTED",
+        safeMessage: `MSG91 rejected OTP request (HTTP ${res.status}).`
+      };
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "failed",
+        errorCode: isAbort ? "PROVIDER_TIMEOUT" : "NETWORK_ERROR",
+        safeMessage: isAbort ? "MSG91 request timed out." : "MSG91 network error."
+      };
+    }
+  }
+};
+var Fast2SMSProvider = class {
+  constructor(opts) {
+    this.name = "fast2sms";
+    this.mode = "server_generated";
+    this.apiKey = normalizeEnv(opts?.apiKey ?? process.env.FAST2SMS_API_KEY);
+    this.route = normalizeEnv(opts?.route ?? process.env.FAST2SMS_ROUTE) || "otp";
+    this.senderId = normalizeEnv(opts?.senderId ?? process.env.FAST2SMS_SENDER_ID);
+    this.templateId = normalizeEnv(opts?.templateId ?? process.env.FAST2SMS_TEMPLATE_ID);
+    this.timeoutMs = opts?.timeoutMs ?? 1e4;
+  }
+  isConfigured() {
+    if (!this.apiKey) return false;
+    if (this.route === "dlt") return Boolean(this.senderId && this.templateId);
+    return true;
+  }
+  async sendOtp(params) {
+    if (!this.isConfigured() || !params.otpCode) {
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "failed",
+        errorCode: "NOT_CONFIGURED",
+        safeMessage: "Fast2SMS credentials missing."
+      };
+    }
+    const body = this.route === "dlt" ? {
+      route: "dlt",
+      sender_id: this.senderId,
+      message: this.templateId,
+      variables_values: params.otpCode,
+      numbers: params.mobile10
+    } : {
+      route: "otp",
+      variables_values: params.otpCode,
+      numbers: params.mobile10
+    };
+    try {
+      const res = await fetchWithTimeout(
+        "https://www.fast2sms.com/dev/bulkV2",
+        {
+          method: "POST",
+          headers: {
+            authorization: this.apiKey,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify(body)
+        },
+        this.timeoutMs
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.return === true) {
+        const reqId = typeof data.request_id === "string" ? data.request_id : void 0;
+        return {
+          accepted: true,
+          provider: this.name,
+          providerRequestId: reqId,
+          deliveryStatus: "accepted_by_provider"
+        };
+      }
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "rejected",
+        errorCode: "PROVIDER_REJECTED",
+        safeMessage: `Fast2SMS rejected OTP request (HTTP ${res.status}).`
+      };
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "failed",
+        errorCode: isAbort ? "PROVIDER_TIMEOUT" : "NETWORK_ERROR",
+        safeMessage: isAbort ? "Fast2SMS request timed out." : "Fast2SMS network error."
+      };
+    }
+  }
+};
+var TwilioVerifyProvider = class {
+  constructor(opts) {
+    this.name = "twilio_verify";
+    this.mode = "provider_managed";
+    this.accountSid = normalizeEnv(opts?.accountSid ?? process.env.TWILIO_ACCOUNT_SID);
+    this.authToken = normalizeEnv(opts?.authToken ?? process.env.TWILIO_AUTH_TOKEN);
+    this.serviceSid = normalizeEnv(opts?.serviceSid ?? process.env.TWILIO_VERIFY_SERVICE_SID);
+    this.timeoutMs = opts?.timeoutMs ?? 1e4;
+  }
+  isConfigured() {
+    return Boolean(this.accountSid && this.authToken && this.serviceSid);
+  }
+  getAuthHeader() {
+    return `Basic ${Buffer.from(`${this.accountSid}:${this.authToken}`).toString("base64")}`;
+  }
+  async sendOtp(params) {
+    if (!this.isConfigured()) {
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "failed",
+        errorCode: "NOT_CONFIGURED",
+        safeMessage: "Twilio Verify credentials missing."
+      };
+    }
+    const url = `https://verify.twilio.com/v2/Services/${encodeURIComponent(this.serviceSid)}/Verifications`;
+    const form = new URLSearchParams({ To: params.mobileE164, Channel: "sms" });
+    try {
+      const res = await fetchWithTimeout(
+        url,
+        {
+          method: "POST",
+          headers: {
+            Authorization: this.getAuthHeader(),
+            "Content-Type": "application/x-www-form-urlencoded"
+          },
+          body: form.toString()
+        },
+        this.timeoutMs
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && (data.status === "pending" || data.status === "approved")) {
+        return {
+          accepted: true,
+          provider: this.name,
+          providerRequestId: typeof data.sid === "string" ? data.sid : void 0,
+          deliveryStatus: "accepted_by_provider"
+        };
+      }
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "rejected",
+        errorCode: "PROVIDER_REJECTED",
+        safeMessage: `Twilio Verify rejected OTP request (HTTP ${res.status}).`
+      };
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "failed",
+        errorCode: isAbort ? "PROVIDER_TIMEOUT" : "NETWORK_ERROR",
+        safeMessage: isAbort ? "Twilio Verify request timed out." : "Twilio Verify network error."
+      };
+    }
+  }
+  async verifyOtp(params) {
+    if (!this.isConfigured()) {
+      return { verified: false, reason: "unavailable", safeMessage: "Twilio Verify credentials missing." };
+    }
+    const url = `https://verify.twilio.com/v2/Services/${encodeURIComponent(this.serviceSid)}/VerificationCheck`;
+    const form = new URLSearchParams({ To: params.mobileE164, Code: params.otpCode });
+    try {
+      const res = await fetchWithTimeout(
+        url,
+        {
+          method: "POST",
+          headers: {
+            Authorization: this.getAuthHeader(),
+            "Content-Type": "application/x-www-form-urlencoded"
+          },
+          body: form.toString()
+        },
+        this.timeoutMs
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.status === "approved" && data.valid === true) {
+        return { verified: true };
+      }
+      if (res.status === 404) {
+        return { verified: false, reason: "expired" };
+      }
+      if (res.ok && data.status === "pending") {
+        return { verified: false, reason: "incorrect" };
+      }
+      return { verified: false, reason: "provider_error" };
+    } catch {
+      return { verified: false, reason: "provider_error" };
+    }
+  }
+};
+var DevelopmentMockProvider = class {
+  constructor(sink) {
+    this.name = "mock";
+    this.mode = "server_generated";
+    this.sink = sink;
+  }
+  isConfigured() {
+    return !isProductionRuntime();
+  }
+  async sendOtp(params) {
+    if (isProductionRuntime()) {
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "rejected",
+        errorCode: "NOT_CONFIGURED",
+        safeMessage: "Mock SMS provider is disabled in production."
+      };
+    }
+    if (this.sink && params.otpCode) {
+      this.sink({ mobileE164: params.mobileE164, otpCode: params.otpCode });
+    }
+    return {
+      accepted: true,
+      provider: this.name,
+      providerRequestId: `mock-${crypto.randomUUID().slice(0, 8)}`,
+      deliveryStatus: "accepted_by_provider"
+    };
+  }
+};
+var testProviderOverride = null;
+function createSmsProvider(config) {
+  if (!config.isProduction && testProviderOverride) {
+    return testProviderOverride;
+  }
+  switch (config.providerName) {
+    case "msg91":
+      return new MSG91Provider({ timeoutMs: config.timeoutMs });
+    case "fast2sms":
+      return new Fast2SMSProvider({ timeoutMs: config.timeoutMs });
+    case "twilio_verify":
+      return new TwilioVerifyProvider({ timeoutMs: config.timeoutMs });
+    case "mock":
+      if (!config.isProduction && config.allowMockInDev) {
+        return new DevelopmentMockProvider();
+      }
+      return null;
+    default:
+      return null;
+  }
+}
+function pruneOtpState(store, nowMs = Date.now()) {
+  const cutoff = nowMs - 24 * 60 * 60 * 1e3;
+  store.challenges = store.challenges.filter((c) => {
+    const created = Date.parse(c.createdAt) || 0;
+    if (created < cutoff) return false;
+    return true;
+  }).slice(0, MAX_STORED_CHALLENGES);
+  for (const map of [store.mobileLimits, store.ipLimits]) {
+    for (const [k, bucket] of Object.entries(map)) {
+      const recent = (bucket.timestamps || []).filter((ts) => ts >= nowMs - 36e5);
+      const locked = bucket.lockedUntil && bucket.lockedUntil > nowMs ? bucket.lockedUntil : void 0;
+      if (recent.length === 0 && !locked) {
+        delete map[k];
+      } else {
+        map[k] = { timestamps: recent, ...locked ? { lockedUntil: locked } : {} };
+      }
+    }
+  }
+  const today = todayDateKey();
+  if (!store.dailyCounter || store.dailyCounter.dateKey !== today) {
+    store.dailyCounter = { dateKey: today, count: 0 };
+  }
+}
+function checkAndRecordRateLimit(map, key, windowSeconds, maxRequests, nowMs = Date.now()) {
+  const bucket = map[key] || { timestamps: [] };
+  if (bucket.lockedUntil && bucket.lockedUntil > nowMs) {
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.max(1, Math.ceil((bucket.lockedUntil - nowMs) / 1e3))
+    };
+  }
+  const windowStart = nowMs - windowSeconds * 1e3;
+  const recent = (bucket.timestamps || []).filter((t) => t >= windowStart);
+  if (recent.length >= maxRequests) {
+    const oldest = recent[0] ?? nowMs;
+    const retry = Math.max(1, Math.ceil((oldest + windowSeconds * 1e3 - nowMs) / 1e3));
+    map[key] = { timestamps: recent };
+    return { allowed: false, retryAfterSeconds: retry };
+  }
+  recent.push(nowMs);
+  map[key] = { timestamps: recent };
+  return { allowed: true };
+}
+
+// src/api/permissions.ts
+var PERMISSION_RESOURCES = [
+  { resource: "platform_tenants", label: "Platform Tenants" },
+  { resource: "platform_isolation", label: "Tenant Isolation Self-Test" },
+  { resource: "hospitals", label: "Hospitals" },
+  { resource: "branches", label: "Branches" },
+  { resource: "departments", label: "Departments" },
+  { resource: "beds", label: "Wards & Beds" },
+  { resource: "users", label: "Users & Memberships" },
+  { resource: "roles", label: "Roles & Permissions" },
+  { resource: "services", label: "Service Catalogue & Pricing" },
+  { resource: "numbering", label: "Numbering Settings" },
+  { resource: "letterhead", label: "Letterhead & Logo" },
+  { resource: "audit", label: "Audit Logs" },
+  { resource: "break_glass", label: "Break-Glass Access & Review" },
+  { resource: "patients", label: "Patient Demographics" },
+  { resource: "appointments", label: "OPD Appointments & Queue" },
+  { resource: "opd_reports", label: "OPD Reports & Analytics" },
+  { resource: "clinical_notes", label: "Clinical Notes" },
+  { resource: "emr_templates", label: "EMR Specialty Templates" },
+  { resource: "prescriptions", label: "Prescriptions" },
+  { resource: "lab", label: "Laboratory" },
+  { resource: "pharmacy", label: "Pharmacy" },
+  { resource: "store", label: "Store & Inventory" },
+  { resource: "billing", label: "Billing & Accounts" },
+  { resource: "insurance", label: "TPA & Insurance" },
+  { resource: "ipd", label: "IPD, Bed Board & Nursing" },
+  { resource: "er", label: "Emergency (ER)" },
+  { resource: "icu", label: "ICU & NEWS2" },
+  { resource: "ot", label: "Operation Theatre (OT)" },
+  { resource: "radiology", label: "Radiology & Imaging" },
+  { resource: "blood_bank", label: "Blood Bank & Transfusion" },
+  { resource: "cssd", label: "CSSD Sterilisation" },
+  { resource: "dietary", label: "Dietary & Kitchen" },
+  { resource: "housekeeping", label: "Housekeeping & Facility" },
+  { resource: "biomedical", label: "Biomedical Equipment" },
+  { resource: "ambulance", label: "Ambulance & Fleet" },
+  { resource: "mortuary", label: "Mortuary & Release" },
+  { resource: "infection_control", label: "Infection Control (HAI)" },
+  { resource: "quality", label: "Quality Management (Support Tooling)" },
+  { resource: "grievance", label: "Grievance & Feedback" },
+  { resource: "hr_payroll", label: "HR, Rosters & Payroll" },
+  { resource: "patient_portal", label: "Patient Portal (PWA)" },
+  { resource: "owner_analytics", label: "Owner KPI Analytics" },
+  { resource: "data_quality", label: "Data Quality Governance" },
+  { resource: "ai_assistant", label: "Assistive AI Workspace" },
+  { resource: "telemedicine", label: "Telemedicine Video Consultation" },
+  { resource: "compliance_hardening", label: "ABDM Readiness, DPDP & Offline Sync" }
+];
+var PERMISSION_ACTIONS = [
+  "view",
+  "create",
+  "update",
+  "approve",
+  "sign",
+  "export",
+  "print"
+];
+var ALL_PERMISSIONS = PERMISSION_RESOURCES.flatMap(
+  (res) => PERMISSION_ACTIONS.map((action) => ({
+    code: `${res.resource}.${action}`,
+    resource: res.resource,
+    action,
+    label: `${res.label} \u2014 ${action}`
+  }))
+);
+var ROLE_TEMPLATES = {
+  super_admin: {
+    code: "super_admin",
+    name: "Platform Super Admin",
+    description: "Platform operator managing tenants, editions, modules, and isolation verification. No default patient-data access.",
+    permissions: [
+      "platform_tenants.view",
+      "platform_tenants.create",
+      "platform_tenants.update",
+      "platform_tenants.approve",
+      "platform_tenants.export",
+      "platform_isolation.view",
+      "platform_isolation.create",
+      "audit.view",
+      "audit.export"
+    ]
+  },
+  hospital_owner: {
+    code: "hospital_owner",
+    name: "Hospital Owner",
+    description: "Executive tenant owner with governance, approvals, pricing, and organization oversight.",
+    permissions: [
+      "hospitals.view",
+      "hospitals.update",
+      "branches.view",
+      "branches.create",
+      "branches.update",
+      "departments.view",
+      "departments.create",
+      "departments.update",
+      "beds.view",
+      "beds.create",
+      "beds.update",
+      "users.view",
+      "users.create",
+      "users.update",
+      "roles.view",
+      "roles.create",
+      "roles.update",
+      "services.view",
+      "services.create",
+      "services.update",
+      "services.approve",
+      "services.export",
+      "numbering.view",
+      "numbering.update",
+      "letterhead.view",
+      "letterhead.update",
+      "letterhead.print",
+      "audit.view",
+      "audit.export",
+      "break_glass.view",
+      "break_glass.approve",
+      "patients.view",
+      "patients.approve",
+      "appointments.view",
+      "appointments.create",
+      "appointments.update",
+      "appointments.approve",
+      "opd_reports.view",
+      "opd_reports.export",
+      "emr_templates.view",
+      "emr_templates.update",
+      "billing.view",
+      "billing.approve",
+      "billing.export",
+      "ipd.view",
+      "ipd.approve",
+      "ipd.export",
+      "er.view",
+      "er.approve",
+      "icu.view",
+      "ot.view",
+      "ot.approve",
+      "radiology.view",
+      "blood_bank.view",
+      "blood_bank.approve",
+      "cssd.view",
+      "cssd.approve",
+      "dietary.view",
+      "housekeeping.view",
+      "housekeeping.approve",
+      "biomedical.view",
+      "biomedical.approve",
+      "ambulance.view",
+      "ambulance.approve",
+      "mortuary.view",
+      "mortuary.approve",
+      "infection_control.view",
+      "infection_control.approve",
+      "quality.view",
+      "quality.approve",
+      "quality.export",
+      "grievance.view",
+      "grievance.approve",
+      "hr_payroll.view",
+      "hr_payroll.approve",
+      "hr_payroll.export",
+      "owner_analytics.view",
+      "owner_analytics.export",
+      "owner_analytics.print",
+      "data_quality.view",
+      "data_quality.export",
+      "ai_assistant.view",
+      "ai_assistant.create",
+      "ai_assistant.approve",
+      "telemedicine.view",
+      "telemedicine.approve",
+      "telemedicine.export",
+      "compliance_hardening.view",
+      "compliance_hardening.create",
+      "compliance_hardening.update",
+      "compliance_hardening.approve",
+      "compliance_hardening.export"
+    ]
+  },
+  hospital_admin: {
+    code: "hospital_admin",
+    name: "Hospital Admin",
+    description: "Manages hospitals, branches, departments, beds, users, roles, tariffs, numbering, letterhead, and break-glass reviews.",
+    permissions: [
+      "hospitals.view",
+      "hospitals.create",
+      "hospitals.update",
+      "branches.view",
+      "branches.create",
+      "branches.update",
+      "departments.view",
+      "departments.create",
+      "departments.update",
+      "beds.view",
+      "beds.create",
+      "beds.update",
+      "users.view",
+      "users.create",
+      "users.update",
+      "roles.view",
+      "roles.create",
+      "roles.update",
+      "services.view",
+      "services.create",
+      "services.update",
+      "services.export",
+      "numbering.view",
+      "numbering.update",
+      "letterhead.view",
+      "letterhead.update",
+      "letterhead.print",
+      "audit.view",
+      "audit.export",
+      "break_glass.view",
+      "break_glass.approve",
+      "patients.view",
+      "patients.approve",
+      "appointments.view",
+      "appointments.create",
+      "appointments.update",
+      "appointments.approve",
+      "opd_reports.view",
+      "opd_reports.export",
+      "emr_templates.view",
+      "emr_templates.create",
+      "emr_templates.update",
+      "lab.view",
+      "pharmacy.view",
+      "pharmacy.approve",
+      "store.view",
+      "store.approve",
+      "billing.view",
+      "billing.approve",
+      "billing.export",
+      "insurance.view",
+      "insurance.approve",
+      "ipd.view",
+      "ipd.create",
+      "ipd.update",
+      "ipd.approve",
+      "ipd.print",
+      "er.view",
+      "er.create",
+      "er.update",
+      "er.approve",
+      "er.print",
+      "icu.view",
+      "icu.create",
+      "icu.update",
+      "icu.approve",
+      "ot.view",
+      "ot.create",
+      "ot.update",
+      "ot.approve",
+      "ot.print",
+      "radiology.view",
+      "radiology.create",
+      "radiology.update",
+      "radiology.approve",
+      "radiology.print",
+      "blood_bank.view",
+      "blood_bank.create",
+      "blood_bank.update",
+      "blood_bank.approve",
+      "blood_bank.print",
+      "cssd.view",
+      "cssd.create",
+      "cssd.update",
+      "cssd.approve",
+      "cssd.print",
+      "dietary.view",
+      "dietary.create",
+      "dietary.update",
+      "dietary.approve",
+      "housekeeping.view",
+      "housekeeping.create",
+      "housekeeping.update",
+      "housekeeping.approve",
+      "biomedical.view",
+      "biomedical.create",
+      "biomedical.update",
+      "biomedical.approve",
+      "ambulance.view",
+      "ambulance.create",
+      "ambulance.update",
+      "ambulance.approve",
+      "mortuary.view",
+      "mortuary.create",
+      "mortuary.update",
+      "mortuary.approve",
+      "mortuary.print",
+      "infection_control.view",
+      "infection_control.create",
+      "infection_control.update",
+      "infection_control.approve",
+      "quality.view",
+      "quality.create",
+      "quality.update",
+      "quality.approve",
+      "quality.export",
+      "grievance.view",
+      "grievance.create",
+      "grievance.update",
+      "grievance.approve",
+      "hr_payroll.view",
+      "hr_payroll.create",
+      "hr_payroll.update",
+      "hr_payroll.approve",
+      "hr_payroll.export",
+      "hr_payroll.print",
+      "owner_analytics.view",
+      "owner_analytics.export",
+      "owner_analytics.print",
+      "data_quality.view",
+      "data_quality.update",
+      "data_quality.export",
+      "ai_assistant.view",
+      "ai_assistant.create",
+      "ai_assistant.update",
+      "ai_assistant.approve",
+      "telemedicine.view",
+      "telemedicine.create",
+      "telemedicine.update",
+      "telemedicine.approve",
+      "telemedicine.export",
+      "compliance_hardening.view",
+      "compliance_hardening.create",
+      "compliance_hardening.update",
+      "compliance_hardening.approve",
+      "compliance_hardening.export"
+    ]
+  },
+  reception: {
+    code: "reception",
+    name: "Reception",
+    description: "Patient demographics, queue management, and front-desk registration (no clinical notes).",
+    permissions: [
+      "patients.view",
+      "patients.create",
+      "patients.update",
+      "patients.print",
+      "appointments.view",
+      "appointments.create",
+      "appointments.update",
+      "appointments.print",
+      "opd_reports.view",
+      "services.view",
+      "beds.view",
+      "billing.view",
+      "billing.create",
+      "billing.print",
+      "ipd.view",
+      "ipd.create",
+      "ipd.print",
+      "er.view",
+      "er.create",
+      "er.print",
+      "ot.view",
+      "ot.create",
+      "ot.update",
+      "ot.print",
+      "radiology.view",
+      "dietary.view",
+      "ambulance.view",
+      "ambulance.create",
+      "ambulance.update",
+      "mortuary.view",
+      "grievance.view",
+      "grievance.create",
+      "grievance.update",
+      "ai_assistant.view",
+      "ai_assistant.create",
+      "telemedicine.view",
+      "telemedicine.create",
+      "telemedicine.update",
+      "compliance_hardening.view",
+      "compliance_hardening.create",
+      "compliance_hardening.update"
+    ]
+  },
+  doctor: {
+    code: "doctor",
+    name: "Doctor",
+    description: "Clinical care, patient records, e-prescriptions, and emergency break-glass access (no billing edits).",
+    permissions: [
+      "patients.view",
+      "appointments.view",
+      "appointments.update",
+      "opd_reports.view",
+      "clinical_notes.view",
+      "clinical_notes.create",
+      "clinical_notes.update",
+      "clinical_notes.sign",
+      "clinical_notes.print",
+      "prescriptions.view",
+      "prescriptions.create",
+      "prescriptions.sign",
+      "prescriptions.print",
+      "lab.view",
+      "lab.create",
+      "beds.view",
+      "break_glass.create",
+      "services.view",
+      "emr_templates.view",
+      "ipd.view",
+      "ipd.create",
+      "ipd.update",
+      "ipd.sign",
+      "ipd.print",
+      "er.view",
+      "er.create",
+      "er.update",
+      "er.approve",
+      "er.sign",
+      "er.print",
+      "icu.view",
+      "icu.create",
+      "icu.update",
+      "icu.approve",
+      "icu.sign",
+      "ot.view",
+      "ot.create",
+      "ot.update",
+      "ot.approve",
+      "ot.sign",
+      "ot.print",
+      "radiology.view",
+      "radiology.create",
+      "radiology.update",
+      "radiology.approve",
+      "radiology.sign",
+      "radiology.print",
+      "blood_bank.view",
+      "blood_bank.create",
+      "dietary.view",
+      "dietary.create",
+      "dietary.update",
+      "mortuary.view",
+      "mortuary.create",
+      "mortuary.update",
+      "mortuary.sign",
+      "infection_control.view",
+      "infection_control.create",
+      "infection_control.update",
+      "infection_control.approve",
+      "quality.view",
+      "quality.create",
+      "quality.update",
+      "grievance.view",
+      "grievance.update",
+      "ai_assistant.view",
+      "ai_assistant.create",
+      "ai_assistant.update",
+      "telemedicine.view",
+      "telemedicine.update",
+      "telemedicine.sign",
+      "telemedicine.print",
+      "compliance_hardening.view",
+      "compliance_hardening.export"
+    ]
+  },
+  resident: {
+    code: "resident",
+    name: "Resident Doctor",
+    description: "Drafts clinical notes, orders, and e-prescriptions; requires senior Doctor co-sign to sign documents.",
+    permissions: [
+      "patients.view",
+      "appointments.view",
+      "appointments.update",
+      "clinical_notes.view",
+      "clinical_notes.create",
+      "clinical_notes.update",
+      "clinical_notes.print",
+      "prescriptions.view",
+      "prescriptions.create",
+      "prescriptions.print",
+      "lab.view",
+      "lab.create",
+      "beds.view",
+      "services.view",
+      "emr_templates.view",
+      "ipd.view",
+      "ipd.create",
+      "ipd.update",
+      "ipd.print",
+      "er.view",
+      "er.create",
+      "er.update",
+      "er.print",
+      "icu.view",
+      "icu.create",
+      "icu.update",
+      "ot.view",
+      "ot.create",
+      "ot.update",
+      "ot.print",
+      "radiology.view",
+      "radiology.create",
+      "radiology.update",
+      "radiology.print",
+      "ai_assistant.view",
+      "ai_assistant.create",
+      "ai_assistant.update",
+      "telemedicine.view",
+      "telemedicine.update"
+    ]
+  },
+  nurse: {
+    code: "nurse",
+    name: "Nurse",
+    description: "Triage vitals, ward bed status, nursing charts, and MAR administration.",
+    permissions: [
+      "patients.view",
+      "appointments.view",
+      "appointments.update",
+      "clinical_notes.view",
+      "clinical_notes.create",
+      "beds.view",
+      "beds.update",
+      "prescriptions.view",
+      "lab.view",
+      "ipd.view",
+      "ipd.create",
+      "ipd.update",
+      "ipd.print",
+      "er.view",
+      "er.create",
+      "er.update",
+      "er.print",
+      "icu.view",
+      "icu.create",
+      "icu.update",
+      "ot.view",
+      "ot.update",
+      "ot.print",
+      "radiology.view",
+      "blood_bank.view",
+      "blood_bank.create",
+      "blood_bank.update",
+      "cssd.view",
+      "cssd.update",
+      "dietary.view",
+      "dietary.create",
+      "dietary.update",
+      "housekeeping.view",
+      "housekeeping.create",
+      "housekeeping.update",
+      "biomedical.view",
+      "biomedical.create",
+      "infection_control.view",
+      "infection_control.create",
+      "quality.view",
+      "quality.create",
+      "grievance.view",
+      "grievance.create"
+    ]
+  },
+  lab_tech: {
+    code: "lab_tech",
+    name: "Lab Technician",
+    description: "Sample collection, processing, and result entry (validation requires a Pathologist).",
+    permissions: [
+      "patients.view",
+      "lab.view",
+      "lab.create",
+      "lab.update",
+      "lab.print",
+      "ipd.view",
+      "ipd.update",
+      "beds.view",
+      "radiology.view",
+      "radiology.create",
+      "radiology.update",
+      "radiology.print",
+      "blood_bank.view",
+      "blood_bank.create",
+      "blood_bank.update",
+      "blood_bank.print",
+      "infection_control.view",
+      "infection_control.create"
+    ]
+  },
+  pathologist: {
+    code: "pathologist",
+    name: "Pathologist / Validator",
+    description: "Validates, signs, and releases laboratory diagnostic reports.",
+    permissions: [
+      "patients.view",
+      "lab.view",
+      "lab.approve",
+      "lab.sign",
+      "lab.print",
+      "lab.export",
+      "services.view",
+      "ipd.view",
+      "ipd.update",
+      "beds.view",
+      "radiology.view",
+      "radiology.approve",
+      "radiology.sign",
+      "radiology.print",
+      "blood_bank.view",
+      "blood_bank.create",
+      "blood_bank.update",
+      "blood_bank.approve",
+      "blood_bank.sign",
+      "blood_bank.print",
+      "infection_control.view",
+      "infection_control.create",
+      "infection_control.approve",
+      "quality.view",
+      "quality.create"
+    ]
+  },
+  pharmacist: {
+    code: "pharmacist",
+    name: "Pharmacist",
+    description: "FEFO dispensing against signed prescriptions (cannot alter doctor prescriptions).",
+    permissions: [
+      "patients.view",
+      "prescriptions.view",
+      "pharmacy.view",
+      "pharmacy.create",
+      "pharmacy.update",
+      "pharmacy.approve",
+      "pharmacy.print",
+      "store.view",
+      "store.create",
+      "ipd.view",
+      "ipd.update",
+      "beds.view",
+      "quality.view",
+      "quality.create"
+    ]
+  },
+  store_manager: {
+    code: "store_manager",
+    name: "Store Manager",
+    description: "Central medical store, purchase orders, GRNs, CSSD, biomedical & facility operations.",
+    permissions: [
+      "pharmacy.view",
+      "store.view",
+      "store.create",
+      "store.update",
+      "store.approve",
+      "store.export",
+      "cssd.view",
+      "cssd.create",
+      "cssd.update",
+      "cssd.approve",
+      "cssd.print",
+      "housekeeping.view",
+      "housekeeping.create",
+      "housekeeping.update",
+      "housekeeping.approve",
+      "biomedical.view",
+      "biomedical.create",
+      "biomedical.update",
+      "biomedical.approve",
+      "dietary.view",
+      "dietary.update"
+    ]
+  },
+  billing: {
+    code: "billing",
+    name: "Billing / Accounts",
+    description: "Invoices, receipts, deposits, cashier closing, payroll, and mortuary billing clearance.",
+    permissions: [
+      "patients.view",
+      "services.view",
+      "billing.view",
+      "billing.create",
+      "billing.update",
+      "billing.print",
+      "billing.export",
+      "ipd.view",
+      "ipd.update",
+      "beds.view",
+      "ambulance.view",
+      "mortuary.view",
+      "mortuary.approve",
+      "mortuary.print",
+      "grievance.view",
+      "grievance.update",
+      "hr_payroll.view",
+      "hr_payroll.create",
+      "hr_payroll.update",
+      "hr_payroll.export",
+      "hr_payroll.print",
+      "data_quality.view",
+      "ai_assistant.view",
+      "ai_assistant.create",
+      "compliance_hardening.view",
+      "compliance_hardening.create",
+      "compliance_hardening.update"
+    ]
+  },
+  tpa_desk: {
+    code: "tpa_desk",
+    name: "TPA / Insurance Desk",
+    description: "Pre-authorisation, claim packages, and insurer settlement reconciliation (claim-relevant documents only).",
+    permissions: [
+      "patients.view",
+      "insurance.view",
+      "insurance.create",
+      "insurance.update",
+      "insurance.approve",
+      "insurance.export",
+      "insurance.print",
+      "billing.view",
+      "ipd.view",
+      "ipd.update",
+      "beds.view",
+      "data_quality.view",
+      "ai_assistant.view",
+      "ai_assistant.create"
+    ]
+  },
+  patient_portal: {
+    code: "patient_portal",
+    name: "Patient Portal",
+    description: "Self-service access to own appointments, released reports, prescriptions, and bills.",
+    permissions: [
+      "patients.view",
+      "prescriptions.view",
+      "lab.view",
+      "billing.view",
+      "grievance.view",
+      "grievance.create",
+      "grievance.update",
+      "patient_portal.view",
+      "patient_portal.create",
+      "patient_portal.update",
+      "patient_portal.print",
+      "telemedicine.view",
+      "telemedicine.create",
+      "telemedicine.update",
+      "compliance_hardening.view",
+      "compliance_hardening.create"
+    ]
+  }
+};
+
+// src/utils/validation.ts
+function maskIdProof(raw) {
+  const clean = raw.trim();
+  if (!clean) return "";
+  if (clean.length <= 4) return "XXXX";
+  return `${"X".repeat(Math.max(4, clean.length - 4))}${clean.slice(-4)}`;
+}
+function calculateBmi(weightKg, heightCm) {
+  if (weightKg <= 0 || heightCm <= 0) return 0;
+  const hMeters = heightCm / 100;
+  return Number((weightKg / (hMeters * hMeters)).toFixed(1));
+}
+
+// src/api/seedOpd.ts
+var SEED_TS = "2026-04-01T09:00:00.000Z";
+function base(id, tenantId, createdBy = "system") {
+  return {
+    id,
+    tenantId,
+    createdAt: SEED_TS,
+    createdBy,
+    updatedAt: SEED_TS,
+    updatedBy: createdBy,
+    version: 1,
+    deletedAt: null
+  };
+}
+function buildStep2SeedData(patients, services, priceVersions) {
+  const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  const twoDaysAgo = new Date(Date.now() - 2 * 864e5).toISOString().slice(0, 10);
+  const patientIdentifiers = [];
+  const consents = [];
+  patients.forEach((p, idx) => {
+    p.idProofType = idx % 2 === 0 ? "aadhaar" : "pan";
+    p.idProofNumberMasked = idx % 2 === 0 ? maskIdProof(`42108899${String(1e3 + idx)}`) : maskIdProof(`ABCDE${String(1e3 + idx)}F`);
+    p.emergencyContactName = `Family of ${p.fullName.split(" ")[0]}`;
+    p.emergencyContactMobile = `98980${String(1e4 + idx).slice(-5)}`;
+    p.addressLine1 = `${12 + idx}, MG Road`;
+    p.state = p.tenantId === "ten-arogya" ? "Gujarat" : "Maharashtra";
+    p.mergedIntoPatientId = null;
+    patientIdentifiers.push({
+      ...base(`pid-${p.id}-uhid`, p.tenantId),
+      patientId: p.id,
+      identifierType: "uhid",
+      valueMasked: p.uhid
+    });
+    ["treatment", "data_sharing", "communication"].forEach((ctype) => {
+      consents.push({
+        ...base(`con-${p.id}-${ctype}`, p.tenantId),
+        patientId: p.id,
+        consentType: ctype,
+        consentVersion: "v1.0",
+        language: p.tenantId === "ten-arogya" ? "gu" : "en",
+        status: "active",
+        grantedAt: SEED_TS,
+        revokedAt: null,
+        capturedBy: p.tenantId === "ten-arogya" ? "Priya Solanki" : "Dr. Arvind Kulkarni"
+      });
+    });
+  });
+  const doctorSchedules = [
+    {
+      ...base("sch-ahm-doc1", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      departmentName: "General Medicine",
+      roomNumber: "OPD-101",
+      workingDays: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
+      sessions: [
+        { label: "Morning OPD", startTime: "09:00", endTime: "13:00" },
+        { label: "Evening OPD", startTime: "16:30", endTime: "19:30" }
+      ],
+      slotLengthMinutes: 15,
+      overbookLimit: 1,
+      followUpFreeDays: 7,
+      consultationServiceId: "srv-ten-arogya-1",
+      isActive: true
+    },
+    {
+      ...base("sch-ahm-doc2", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      doctorId: "usr-arogya-doc2",
+      doctorName: "Dr. Rohan Mehta",
+      departmentName: "Paediatrics",
+      roomNumber: "OPD-102",
+      workingDays: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
+      sessions: [{ label: "Morning OPD", startTime: "09:30", endTime: "13:30" }],
+      slotLengthMinutes: 15,
+      overbookLimit: 0,
+      followUpFreeDays: 5,
+      consultationServiceId: "srv-ten-arogya-4",
+      isActive: true
+    },
+    {
+      ...base("sch-ahm-doc3", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      doctorId: "usr-arogya-doc3",
+      doctorName: "Dr. Siddharth Nair",
+      departmentName: "Cardiology",
+      roomNumber: "OPD-201",
+      workingDays: ["Mon", "Tue", "Wed", "Thu", "Fri"],
+      sessions: [{ label: "Cardiology Clinic", startTime: "10:00", endTime: "14:00" }],
+      slotLengthMinutes: 20,
+      overbookLimit: 1,
+      followUpFreeDays: 7,
+      consultationServiceId: "srv-ten-arogya-3",
+      isActive: true
+    },
+    {
+      ...base("sch-ahm-doc4", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      doctorId: "usr-arogya-doc4",
+      doctorName: "Dr. Vikramjeet Gill",
+      departmentName: "Orthopaedics",
+      roomNumber: "OPD-204",
+      workingDays: ["Mon", "Wed", "Fri", "Sat"],
+      sessions: [{ label: "Ortho OPD", startTime: "10:00", endTime: "13:30" }],
+      slotLengthMinutes: 15,
+      overbookLimit: 1,
+      followUpFreeDays: 7,
+      consultationServiceId: "srv-ten-arogya-5",
+      isActive: true
+    },
+    {
+      ...base("sch-srt-doc5", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-srt",
+      doctorId: "usr-arogya-doc5",
+      doctorName: "Dr. Nidhi Desai",
+      departmentName: "Obstetrics & Gynaecology",
+      roomNumber: "SRT-OPD-1",
+      workingDays: ["Mon", "Tue", "Thu", "Fri", "Sat"],
+      sessions: [{ label: "OBG Clinic", startTime: "09:30", endTime: "13:30" }],
+      slotLengthMinutes: 15,
+      overbookLimit: 1,
+      followUpFreeDays: 7,
+      consultationServiceId: "srv-ten-arogya-6",
+      isActive: true
+    },
+    {
+      ...base("sch-pun-doc1", "ten-surya"),
+      hospitalId: "hosp-surya-1",
+      branchId: "br-pun",
+      doctorId: "usr-surya-owner",
+      doctorName: "Dr. Arvind Kulkarni",
+      departmentName: "Interventional Cardiology",
+      roomNumber: "CCU-OPD-1",
+      workingDays: ["Mon", "Tue", "Wed", "Thu", "Fri"],
+      sessions: [{ label: "Heart Clinic", startTime: "09:00", endTime: "13:00" }],
+      slotLengthMinutes: 20,
+      overbookLimit: 1,
+      followUpFreeDays: 7,
+      consultationServiceId: "srv-ten-surya-1",
+      isActive: true
+    },
+    {
+      ...base("sch-pun-doc2", "ten-surya"),
+      hospitalId: "hosp-surya-1",
+      branchId: "br-pun",
+      doctorId: "usr-surya-doc2",
+      doctorName: "Dr. Sameer Joshi",
+      departmentName: "Emergency & Trauma",
+      roomNumber: "ER-OPD-1",
+      workingDays: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+      sessions: [{ label: "Trauma Follow-up", startTime: "09:00", endTime: "17:00" }],
+      slotLengthMinutes: 15,
+      overbookLimit: 2,
+      followUpFreeDays: 7,
+      consultationServiceId: "srv-ten-surya-2",
+      isActive: true
+    }
+  ];
+  const doctorLeaves = [
+    {
+      ...base("lv-1", "ten-arogya"),
+      branchId: "br-ahm",
+      doctorId: "usr-arogya-doc2",
+      doctorName: "Dr. Rohan Mehta",
+      date: "2026-12-25",
+      kind: "holiday",
+      reason: "Christmas Public Holiday"
+    }
+  ];
+  const ahmPats = patients.filter((p) => p.tenantId === "ten-arogya" && p.branchId === "br-ahm");
+  const punPats = patients.filter((p) => p.tenantId === "ten-surya");
+  const gmSrv = services.find((s) => s.id === "srv-ten-arogya-1");
+  const gmCashPv = priceVersions.find((p) => p.serviceId === gmSrv.id && p.priceList === "cash");
+  const cardSrv = services.find((s) => s.id === "srv-ten-arogya-3");
+  const cardCashPv = priceVersions.find((p) => p.serviceId === cardSrv.id && p.priceList === "cash");
+  const appointments = [
+    // Completed 2 days ago for Aarav Vyas so follow-up free window can be tested immediately
+    {
+      ...base("apt-ahm-hist-1", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: ahmPats[0].id,
+      patientName: ahmPats[0].fullName,
+      patientUhid: ahmPats[0].uhid,
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      departmentName: "General Medicine",
+      appointmentDate: twoDaysAgo,
+      slotTime: "09:30",
+      source: "reception",
+      visitType: "new",
+      status: "completed",
+      chiefComplaint: "Fever & dry cough",
+      bookedAt: `${twoDaysAgo}T08:45:00.000Z`,
+      arrivedAt: `${twoDaysAgo}T09:15:00.000Z`,
+      triagedAt: `${twoDaysAgo}T09:22:00.000Z`,
+      consultStartedAt: `${twoDaysAgo}T09:32:00.000Z`,
+      completedAt: `${twoDaysAgo}T09:48:00.000Z`,
+      chargeId: "chg-seed-1"
+    },
+    {
+      ...base("apt-ahm-1", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: ahmPats[1].id,
+      patientName: ahmPats[1].fullName,
+      patientUhid: ahmPats[1].uhid,
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      departmentName: "General Medicine",
+      appointmentDate: today,
+      slotTime: "09:00",
+      source: "reception",
+      visitType: "new",
+      status: "in_consultation",
+      chiefComplaint: "Persistent migraine & dizziness",
+      bookedAt: `${today}T08:10:00.000Z`,
+      arrivedAt: `${today}T08:50:00.000Z`,
+      triagedAt: `${today}T08:56:00.000Z`,
+      consultStartedAt: `${today}T09:04:00.000Z`,
+      chargeId: "chg-seed-2"
+    },
+    {
+      ...base("apt-ahm-2", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: ahmPats[2].id,
+      patientName: ahmPats[2].fullName,
+      patientUhid: ahmPats[2].uhid,
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      departmentName: "General Medicine",
+      appointmentDate: today,
+      slotTime: "09:15",
+      source: "walk_in",
+      visitType: "emergency",
+      status: "triaged",
+      chiefComplaint: "Acute chest tightness",
+      bookedAt: `${today}T08:40:00.000Z`,
+      arrivedAt: `${today}T08:42:00.000Z`,
+      triagedAt: `${today}T08:48:00.000Z`,
+      chargeId: "chg-seed-3"
+    },
+    {
+      ...base("apt-ahm-3", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: ahmPats[3].id,
+      patientName: ahmPats[3].fullName,
+      patientUhid: ahmPats[3].uhid,
+      doctorId: "usr-arogya-doc3",
+      doctorName: "Dr. Siddharth Nair",
+      departmentName: "Cardiology",
+      appointmentDate: today,
+      slotTime: "10:00",
+      source: "phone",
+      visitType: "new",
+      status: "arrived",
+      chiefComplaint: "Annual cardiac check & BP review",
+      bookedAt: `${today}T08:00:00.000Z`,
+      arrivedAt: `${today}T09:40:00.000Z`,
+      chargeId: "chg-seed-4"
+    },
+    {
+      ...base("apt-ahm-4", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: ahmPats[4].id,
+      patientName: ahmPats[4].fullName,
+      patientUhid: ahmPats[4].uhid,
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      departmentName: "General Medicine",
+      appointmentDate: today,
+      slotTime: "09:45",
+      source: "portal",
+      visitType: "new",
+      status: "booked",
+      chiefComplaint: "Seasonal viral fever",
+      bookedAt: `${today}T07:30:00.000Z`
+    },
+    {
+      ...base("apt-ahm-5", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: ahmPats[5].id,
+      patientName: ahmPats[5].fullName,
+      patientUhid: ahmPats[5].uhid,
+      doctorId: "usr-arogya-doc2",
+      doctorName: "Dr. Rohan Mehta",
+      departmentName: "Paediatrics",
+      appointmentDate: today,
+      slotTime: "09:30",
+      source: "phone",
+      visitType: "new",
+      status: "no_show",
+      chiefComplaint: "Immunisation review",
+      bookedAt: `${twoDaysAgo}T11:00:00.000Z`
+    },
+    {
+      ...base("apt-pun-1", "ten-surya", "usr-surya-owner"),
+      hospitalId: "hosp-surya-1",
+      branchId: "br-pun",
+      patientId: punPats[0].id,
+      patientName: punPats[0].fullName,
+      patientUhid: punPats[0].uhid,
+      doctorId: "usr-surya-owner",
+      doctorName: "Dr. Arvind Kulkarni",
+      departmentName: "Interventional Cardiology",
+      appointmentDate: today,
+      slotTime: "09:00",
+      source: "reception",
+      visitType: "follow_up",
+      status: "triaged",
+      chiefComplaint: "Post-angioplasty echo review",
+      bookedAt: `${today}T08:15:00.000Z`,
+      arrivedAt: `${today}T08:45:00.000Z`,
+      triagedAt: `${today}T08:52:00.000Z`,
+      chargeId: "chg-seed-5"
+    }
+  ];
+  const queueTokens = [
+    {
+      ...base("tok-ahm-1", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      appointmentId: "apt-ahm-1",
+      patientId: ahmPats[1].id,
+      patientName: ahmPats[1].fullName,
+      patientUhid: ahmPats[1].uhid,
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      roomNumber: "OPD-101",
+      tokenNumber: "GM-01",
+      priority: "routine",
+      priorityRank: 4,
+      queueDate: today,
+      status: "in_consultation",
+      issuedAt: `${today}T08:50:00.000Z`
+    },
+    {
+      ...base("tok-ahm-2", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      appointmentId: "apt-ahm-2",
+      patientId: ahmPats[2].id,
+      patientName: ahmPats[2].fullName,
+      patientUhid: ahmPats[2].uhid,
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      roomNumber: "OPD-101",
+      tokenNumber: "E-01",
+      priority: "emergency",
+      priorityRank: 1,
+      queueDate: today,
+      status: "triaged",
+      issuedAt: `${today}T08:42:00.000Z`
+    },
+    {
+      ...base("tok-ahm-3", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      appointmentId: "apt-ahm-3",
+      patientId: ahmPats[3].id,
+      patientName: ahmPats[3].fullName,
+      patientUhid: ahmPats[3].uhid,
+      doctorId: "usr-arogya-doc3",
+      doctorName: "Dr. Siddharth Nair",
+      roomNumber: "OPD-201",
+      tokenNumber: "CARD-01",
+      priority: "routine",
+      priorityRank: 4,
+      queueDate: today,
+      status: "arrived",
+      issuedAt: `${today}T09:40:00.000Z`
+    },
+    {
+      ...base("tok-pun-1", "ten-surya", "usr-surya-owner"),
+      hospitalId: "hosp-surya-1",
+      branchId: "br-pun",
+      appointmentId: "apt-pun-1",
+      patientId: punPats[0].id,
+      patientName: punPats[0].fullName,
+      patientUhid: punPats[0].uhid,
+      doctorId: "usr-surya-owner",
+      doctorName: "Dr. Arvind Kulkarni",
+      roomNumber: "CCU-OPD-1",
+      tokenNumber: "IC-01",
+      priority: "follow_up",
+      priorityRank: 3,
+      queueDate: today,
+      status: "triaged",
+      issuedAt: `${today}T08:45:00.000Z`
+    }
+  ];
+  const vitals = [
+    {
+      ...base("vit-1", "ten-arogya", "usr-arogya-nurse"),
+      branchId: "br-ahm",
+      patientId: ahmPats[1].id,
+      appointmentId: "apt-ahm-1",
+      recordedAt: `${today}T08:56:00.000Z`,
+      recordedByName: "Sister Lincy Thomas",
+      bpSystolic: 124,
+      bpDiastolic: 82,
+      pulseBpm: 78,
+      temperatureF: 98.4,
+      spo2Percent: 99,
+      weightKg: 58,
+      heightCm: 162,
+      bmi: calculateBmi(58, 162),
+      painScore: 4,
+      triageNotes: "Mild headache; photophobia reported."
+    },
+    {
+      ...base("vit-2", "ten-arogya", "usr-arogya-nurse"),
+      branchId: "br-ahm",
+      patientId: ahmPats[2].id,
+      appointmentId: "apt-ahm-2",
+      recordedAt: `${today}T08:48:00.000Z`,
+      recordedByName: "Sister Lincy Thomas",
+      bpSystolic: 148,
+      bpDiastolic: 94,
+      pulseBpm: 102,
+      temperatureF: 98.8,
+      spo2Percent: 96,
+      weightKg: 74,
+      heightCm: 170,
+      bmi: calculateBmi(74, 170),
+      painScore: 7,
+      triageNotes: "Priority emergency triage; ECG ordered."
+    }
+  ];
+  const charges = [
+    {
+      ...base("chg-seed-1", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: ahmPats[0].id,
+      appointmentId: "apt-ahm-hist-1",
+      sourceRef: "appointment:apt-ahm-hist-1:consultation",
+      serviceId: gmSrv.id,
+      serviceName: gmSrv.name,
+      priceVersionId: gmCashPv.id,
+      priceList: "cash",
+      quantity: 1,
+      unitPricePaise: gmCashPv.amountPaise,
+      gstPercent: 0,
+      totalPaise: gmCashPv.amountPaise,
+      description: "OPD Consultation at arrival",
+      status: "billed"
+    },
+    {
+      ...base("chg-seed-2", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: ahmPats[1].id,
+      appointmentId: "apt-ahm-1",
+      sourceRef: "appointment:apt-ahm-1:consultation",
+      serviceId: gmSrv.id,
+      serviceName: gmSrv.name,
+      priceVersionId: gmCashPv.id,
+      priceList: "cash",
+      quantity: 1,
+      unitPricePaise: gmCashPv.amountPaise,
+      gstPercent: 0,
+      totalPaise: gmCashPv.amountPaise,
+      description: "OPD Consultation at arrival",
+      status: "unbilled"
+    },
+    {
+      ...base("chg-seed-3", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: ahmPats[2].id,
+      appointmentId: "apt-ahm-2",
+      sourceRef: "appointment:apt-ahm-2:consultation",
+      serviceId: gmSrv.id,
+      serviceName: gmSrv.name,
+      priceVersionId: gmCashPv.id,
+      priceList: "cash",
+      quantity: 1,
+      unitPricePaise: gmCashPv.amountPaise,
+      gstPercent: 0,
+      totalPaise: gmCashPv.amountPaise,
+      description: "OPD Consultation at arrival",
+      status: "unbilled"
+    },
+    {
+      ...base("chg-seed-4", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: ahmPats[3].id,
+      appointmentId: "apt-ahm-3",
+      sourceRef: "appointment:apt-ahm-3:consultation",
+      serviceId: cardSrv.id,
+      serviceName: cardSrv.name,
+      priceVersionId: cardCashPv.id,
+      priceList: "cash",
+      quantity: 1,
+      unitPricePaise: cardCashPv.amountPaise,
+      gstPercent: 0,
+      totalPaise: cardCashPv.amountPaise,
+      description: "OPD Consultation at arrival",
+      status: "unbilled"
+    }
+  ];
+  const waitlist = [
+    {
+      ...base("wl-1", "ten-arogya", "usr-arogya-rec"),
+      branchId: "br-ahm",
+      patientId: ahmPats[6].id,
+      patientName: ahmPats[6].fullName,
+      patientUhid: ahmPats[6].uhid,
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      preferredDate: today,
+      notes: "Prefers morning slot if cancellation opens",
+      status: "waiting"
+    }
+  ];
+  return {
+    patientIdentifiers,
+    consents,
+    doctorSchedules,
+    doctorLeaves,
+    appointments,
+    waitlist,
+    queueTokens,
+    vitals,
+    charges
+  };
+}
+
+// src/utils/qr.ts
+import QRCode from "qrcode";
+function computeSignatureDigest(parts) {
+  const input = parts.join("|");
+  let h1 = 2166136261;
+  let h2 = 2654435769;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 16777619);
+    h2 ^= ch + i;
+    h2 = Math.imul(h2, 2246822507);
+  }
+  const hex1 = (h1 >>> 0).toString(16).padStart(8, "0").toUpperCase();
+  const hex2 = (h2 >>> 0).toString(16).padStart(8, "0").toUpperCase();
+  return `TQ-${hex1}-${hex2}`;
+}
+
+// src/api/seedEmr.ts
+var SEED_TS2 = "2026-04-02T10:30:00.000Z";
+function base2(id, tenantId, createdBy = "system") {
+  return {
+    id,
+    tenantId,
+    createdAt: SEED_TS2,
+    createdBy,
+    updatedAt: SEED_TS2,
+    updatedBy: createdBy,
+    version: 1,
+    deletedAt: null
+  };
+}
+var SPECIALTY_DEFS = [
+  {
+    specialtyCode: "general_medicine",
+    specialtyName: "General Medicine",
+    chiefComplaintPrompt: "Fever / cough / fatigue / chronic disease review duration & severity",
+    historyChecklist: ["Fever pattern", "Appetite / sleep", "Diabetes / HTN compliance", "Travel / sick contact"],
+    examFields: [
+      { key: "general", label: "General & Pallor/Icterus", placeholder: "Conscious, oriented, no pallor/icterus/oedema" },
+      { key: "cvs", label: "Cardiovascular (S1/S2)", placeholder: "S1 S2 normal, no murmur" },
+      { key: "rs", label: "Respiratory (Air Entry)", placeholder: "B/L air entry equal, clear" },
+      { key: "abdomen", label: "Per Abdomen", placeholder: "Soft, non-tender, no organomegaly" }
+    ],
+    defaultPlanChecklist: ["Hydration & rest", "CBC/CRP if fever >3 days", "Review SOS for red flags"]
+  },
+  {
+    specialtyCode: "paediatrics",
+    specialtyName: "Paediatrics",
+    chiefComplaintPrompt: "Fever, feeding status, activity level, urine output, immunisation check",
+    historyChecklist: ["Birth & perinatal history", "Feeding / diet intake", "Milestones appropriate", "Immunisation up-to-date"],
+    examFields: [
+      { key: "anthropometry", label: "Anthropometry & Fontanelle", placeholder: "Weight/height plotted on IAP chart; AF flat" },
+      { key: "hydration", label: "Hydration & Cry", placeholder: "Active, playful, moist mucosa, CRT < 2s" },
+      { key: "ent_throat", label: "Throat / Ears", placeholder: "Tympanic membranes normal, mild pharyngeal erythema" },
+      { key: "chest", label: "Chest & Wheeze", placeholder: "No subcostal retractions, clear" }
+    ],
+    defaultPlanChecklist: ["Weight-based paracetamol", "ORS after loose stools", "Update IAP vaccine card"]
+  },
+  {
+    specialtyCode: "obg",
+    specialtyName: "Obstetrics & Gynaecology",
+    chiefComplaintPrompt: "LMP, gestational age / menstrual cycle, bleeding, fetal movements",
+    historyChecklist: ["Obs Score (G P L A)", "LMP & EDD", "TT/Tdap & Iron/Calcium", "GDM / PIH screening"],
+    examFields: [
+      { key: "obs_score", label: "Obstetric Score & LMP/EDD", placeholder: "G2P1L1 \xB7 LMP / EDD" },
+      { key: "pa_fundus", label: "Per Abdomen / Fundal Height", placeholder: "Uterus size in weeks, FHR bpm" },
+      { key: "pedal_oedema", label: "Pedal Oedema / BP Check", placeholder: "No pedal oedema, BP recorded" },
+      { key: "speculum", label: "Local / Speculum (if indicated)", placeholder: "Deferred / normal" }
+    ],
+    defaultPlanChecklist: ["Continue Iron + Calcium", "Anomaly/Growth USG schedule", "Danger signs counselled"]
+  },
+  {
+    specialtyCode: "orthopaedics",
+    specialtyName: "Orthopaedics",
+    chiefComplaintPrompt: "Site of joint/bone pain, trauma mechanism, swelling, weight-bearing status",
+    historyChecklist: ["Trauma / fall history", "Morning stiffness", "Neurological tingling/numbness", "Prior X-ray/MRI"],
+    examFields: [
+      { key: "inspection", label: "Inspection & Swelling", placeholder: "No deformity, mild joint effusion" },
+      { key: "palpation", label: "Tenderness & Crepitus", placeholder: "Medial joint line tenderness" },
+      { key: "rom", label: "Range of Motion (ROM)", placeholder: "Flexion 0\u2013120 deg, painful terminal" },
+      { key: "nv_status", label: "Distal Neurovascular Status", placeholder: "Intact pulses, sensation & motor intact" }
+    ],
+    defaultPlanChecklist: ["RICE protocol / bracing", "Physiotherapy strengthening", "X-ray AP/Lateral if persistent"]
+  },
+  {
+    specialtyCode: "ent",
+    specialtyName: "ENT (Ear, Nose & Throat)",
+    chiefComplaintPrompt: "Ear pain/discharge, nasal block, sore throat, vertigo, voice change",
+    historyChecklist: ["Allergy / dust trigger", "Hearing change / tinnitus", "Dysphagia / odynophagia", "Vocal strain"],
+    examFields: [
+      { key: "ears", label: "Otoscopy (R & L TM)", placeholder: "B/L Tympanic membrane intact, pearly grey" },
+      { key: "nose", label: "Anterior Rhinoscopy", placeholder: "DNS mild to left, turbinates hypertrophied" },
+      { key: "throat", label: "Oropharynx & Tonsils", placeholder: "Tonsils Grade I, posterior pharyngeal wall clear" },
+      { key: "neck", label: "Neck Nodes / Tuning Fork", placeholder: "Rinne +ve B/L, no cervical lymphadenopathy" }
+    ],
+    defaultPlanChecklist: ["Saline nasal irrigation", "Steam inhalation", "Avoid cold triggers"]
+  },
+  {
+    specialtyCode: "ophthalmology",
+    specialtyName: "Ophthalmology",
+    chiefComplaintPrompt: "Blurred vision, redness, watering, itching, glare, diabetes duration",
+    historyChecklist: ["Spectacle history", "Diabetes / HTN", "Contact lens use", "Trauma / chemical splash"],
+    examFields: [
+      { key: "va_od_os", label: "Visual Acuity (OD / OS)", placeholder: "OD 6/6, OS 6/9 (with glasses)" },
+      { key: "anterior", label: "Slit Lamp Anterior Segment", placeholder: "Conjunctiva clear, cornea clear, AC quiet" },
+      { key: "iop", label: "IOP (mmHg)", placeholder: "OD 14 mmHg, OS 15 mmHg" },
+      { key: "fundus", label: "Fundus / Optic Disc", placeholder: "C:D ratio 0.3, macula bright, no DR" }
+    ],
+    defaultPlanChecklist: ["Lubricating drops", "20-20-20 screen hygiene", "Annual dilated fundus check"]
+  },
+  {
+    specialtyCode: "dermatology",
+    specialtyName: "Dermatology",
+    chiefComplaintPrompt: "Rash onset, distribution, itching, scaling, new cosmetic/drug exposure",
+    historyChecklist: ["Duration & spread", "Pruritus severity", "Household contacts affected", "Prior OTC steroid cream use"],
+    examFields: [
+      { key: "morphology", label: "Lesion Morphology", placeholder: "Annular erythematous scaly plaques with central clearing" },
+      { key: "distribution", label: "Distribution & Sites", placeholder: "Groin / trunk / flexures" },
+      { key: "nails_scalp", label: "Scalp, Hair & Nails", placeholder: "No nail pitting or scalp scaling" },
+      { key: "mucosa", label: "Mucous Membranes", placeholder: "Oral mucosa normal" }
+    ],
+    defaultPlanChecklist: ["Loose cotton clothing", "Avoid OTC steroid combinations", "Complete full antifungal course"]
+  },
+  {
+    specialtyCode: "cardiology",
+    specialtyName: "Cardiology",
+    chiefComplaintPrompt: "Chest pain/tightness, dyspnoea (NYHA class), palpitations, syncope, orthopnoea",
+    historyChecklist: ["NYHA Class (I-IV)", "HTN / DM / Dyslipidaemia", "Smoking / Family CAD", "Antiplatelet adherence"],
+    examFields: [
+      { key: "jvp_oedema", label: "JVP & Pedal Oedema", placeholder: "JVP not raised, no pitting pedal oedema" },
+      { key: "precordium", label: "Precordium & Auscultation", placeholder: "Apex 5th ICS MCL; S1 S2 heard, no S3/murmur" },
+      { key: "ecg_summary", label: "12-Lead ECG Interpretation", placeholder: "NSR 74 bpm, no acute ST-T changes" },
+      { key: "echo_ef", label: "2D Echo / LVEF (if done)", placeholder: "LVEF 60%, no RWMA" }
+    ],
+    defaultPlanChecklist: ["Low-salt DASH diet (<5g/day)", "Home BP log morning/evening", "Lipid & renal monitoring"]
+  },
+  {
+    specialtyCode: "dental",
+    specialtyName: "Dental & Oral Surgery",
+    chiefComplaintPrompt: "Toothache quadrant, thermal sensitivity, swelling, bleeding gums",
+    historyChecklist: ["Cold/hot sensitivity", "Bleeding on brushing", "Anticoagulant / Diabetes status", "Drug allergies"],
+    examFields: [
+      { key: "tooth_chart", label: "FDI Tooth Notation & Quadrant", placeholder: "Tooth #36 / #46 \u2014 deep occlusal caries" },
+      { key: "percussion", label: "Tenderness on Percussion (TOP)", placeholder: "Mild TOP +ve on #36" },
+      { key: "gingiva", label: "Periodontal & Gingival Status", placeholder: "Mild calculus, no fluctuant abscess" },
+      { key: "occlusion", label: "TMJ & Mouth Opening", placeholder: "Adequate mouth opening (42 mm)" }
+    ],
+    defaultPlanChecklist: ["Warm saline rinses", "IOPA X-ray review", "Soft diet for 48 hrs"]
+  }
+];
+function buildStep3SeedData(patients, appointments, services, priceVersions) {
+  const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  const twoDaysAgo = new Date(Date.now() - 2 * 864e5).toISOString().slice(0, 10);
+  const tenDaysAgo = new Date(Date.now() - 10 * 864e5).toISOString().slice(0, 10);
+  const thirtyDaysAgo = new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10);
+  const specialtyTemplates = ["ten-arogya", "ten-surya"].flatMap(
+    (tid) => SPECIALTY_DEFS.map((def) => ({
+      ...base2(`tpl-${tid}-${def.specialtyCode}`, tid),
+      ...def,
+      isActive: true
+    }))
+  );
+  const pAarav = patients.find((p) => p.id === "pat-arogya-1") ?? patients[0];
+  const pDiya = patients.find((p) => p.id === "pat-arogya-2") ?? patients[1];
+  const pKishan = patients.find((p) => p.id === "pat-arogya-3") ?? patients[2];
+  const pChild = patients.find((p) => p.id === "pat-arogya-4") ?? patients[3];
+  pChild.ageYears = 6;
+  pChild.dob = new Date(Date.now() - 6 * 365.25 * 864e5).toISOString().slice(0, 10);
+  pChild.guardianName = "Harishbhai Jadeja";
+  pChild.guardianRelation = "Father";
+  const allergies = [
+    {
+      ...base2("alg-1", "ten-arogya", "usr-arogya-doc1"),
+      patientId: pAarav.id,
+      category: "drug",
+      substance: "Penicillin",
+      drugClass: "penicillin",
+      severity: "severe",
+      reaction: "Generalized urticaria & facial angioedema",
+      status: "active",
+      recordedByName: "Dr. Kavita Deshmukh"
+    },
+    {
+      ...base2("alg-2", "ten-arogya", "usr-arogya-doc3"),
+      patientId: pKishan.id,
+      category: "drug",
+      substance: "NSAID / Ibuprofen",
+      drugClass: "nsaid",
+      severity: "moderate",
+      reaction: "Bronchospasm & gastritis",
+      status: "active",
+      recordedByName: "Dr. Siddharth Nair"
+    },
+    {
+      ...base2("alg-3", "ten-arogya", "usr-arogya-doc1"),
+      patientId: pDiya.id,
+      category: "drug",
+      substance: "Sulfa drugs",
+      drugClass: "sulfa",
+      severity: "mild",
+      reaction: "Maculopapular rash",
+      status: "active",
+      recordedByName: "Dr. Kavita Deshmukh"
+    }
+  ];
+  pAarav.allergies = ["Penicillin (Severe)"];
+  pKishan.allergies = ["NSAID / Ibuprofen (Moderate)"];
+  pDiya.allergies = ["Sulfa drugs (Mild)"];
+  const problems = [
+    {
+      ...base2("prob-1", "ten-arogya", "usr-arogya-doc1"),
+      patientId: pAarav.id,
+      icd10Code: "I10",
+      title: "Essential (primary) hypertension",
+      status: "chronic",
+      onsetDate: "2023-06-15",
+      notes: "Controlled on Telmisartan 40 mg OD",
+      recordedByName: "Dr. Kavita Deshmukh"
+    },
+    {
+      ...base2("prob-2", "ten-arogya", "usr-arogya-doc1"),
+      patientId: pAarav.id,
+      icd10Code: "E11.9",
+      title: "Type 2 diabetes mellitus without complications",
+      status: "chronic",
+      onsetDate: "2024-01-10",
+      notes: "Diet + Metformin SR 500 BD",
+      recordedByName: "Dr. Kavita Deshmukh"
+    },
+    {
+      ...base2("prob-3", "ten-arogya", "usr-arogya-doc3"),
+      patientId: pKishan.id,
+      icd10Code: "I25.1",
+      title: "Coronary artery disease (Post-PTCA LAD)",
+      status: "chronic",
+      onsetDate: "2022-11-02",
+      recordedByName: "Dr. Siddharth Nair"
+    }
+  ];
+  const vaccinations = [
+    {
+      ...base2("vac-1", "ten-arogya", "usr-arogya-doc2"),
+      patientId: pChild.id,
+      vaccineName: "DPT Booster-1",
+      doseLabel: "Booster 1",
+      administeredDate: "2025-02-14",
+      lotNumber: "SII-DPT-8841",
+      site: "Left anterolateral thigh / deltoid",
+      nextDueDate: "2026-08-14",
+      givenBy: "Dr. Rohan Mehta"
+    },
+    {
+      ...base2("vac-2", "ten-arogya", "usr-arogya-doc2"),
+      patientId: pChild.id,
+      vaccineName: "MR (Measles-Rubella) Dose 2",
+      doseLabel: "Dose 2",
+      administeredDate: "2024-09-10",
+      lotNumber: "SII-MR-3029",
+      site: "Right upper arm SC",
+      givenBy: "Sister Lincy Thomas"
+    },
+    {
+      ...base2("vac-3", "ten-arogya", "usr-arogya-doc1"),
+      patientId: pAarav.id,
+      vaccineName: "Influenza Quadrivalent (Seasonal)",
+      doseLabel: "Annual 2025-26",
+      administeredDate: "2025-11-20",
+      lotNumber: "FLU-IN-7712",
+      site: "Left Deltoid IM",
+      nextDueDate: "2026-11-20",
+      givenBy: "Sister Lincy Thomas"
+    }
+  ];
+  const healthReadings = [
+    { ...base2("hr-1", "ten-arogya", "usr-arogya-doc1"), patientId: pAarav.id, recordedAt: `${thirtyDaysAgo}T09:30:00.000Z`, readingDate: thirtyDaysAgo, readingType: "bp", bpSystolic: 146, bpDiastolic: 92, weightKg: 76.5, fastingGlucoseMgDl: 138, ppGlucoseMgDl: 192, notes: "Before dose titration", recordedByName: "Sister Lincy Thomas" },
+    { ...base2("hr-2", "ten-arogya", "usr-arogya-doc1"), patientId: pAarav.id, recordedAt: `${tenDaysAgo}T09:45:00.000Z`, readingDate: tenDaysAgo, readingType: "bp", bpSystolic: 134, bpDiastolic: 84, weightKg: 75.4, fastingGlucoseMgDl: 124, ppGlucoseMgDl: 168, notes: "Responding to Telmisartan", recordedByName: "Sister Lincy Thomas" },
+    { ...base2("hr-3", "ten-arogya", "usr-arogya-doc1"), patientId: pAarav.id, recordedAt: `${today}T09:15:00.000Z`, readingDate: today, readingType: "bp", bpSystolic: 128, bpDiastolic: 80, weightKg: 74.8, fastingGlucoseMgDl: 114, ppGlucoseMgDl: 152, notes: "Clinic OPD check", recordedByName: "Sister Lincy Thomas" },
+    // Paediatric longitudinal growth readings
+    { ...base2("hr-c1", "ten-arogya", "usr-arogya-doc2"), patientId: pChild.id, recordedAt: "2024-04-01T10:00:00.000Z", readingDate: "2024-04-01", readingType: "weight_height", weightKg: 16.4, heightCm: 103, notes: "Age 4y checkup", recordedByName: "Dr. Rohan Mehta" },
+    { ...base2("hr-c2", "ten-arogya", "usr-arogya-doc2"), patientId: pChild.id, recordedAt: "2025-04-01T10:00:00.000Z", readingDate: "2025-04-01", readingType: "weight_height", weightKg: 18.6, heightCm: 109, notes: "Age 5y checkup", recordedByName: "Dr. Rohan Mehta" },
+    { ...base2("hr-c3", "ten-arogya", "usr-arogya-doc2"), patientId: pChild.id, recordedAt: `${today}T10:00:00.000Z`, readingDate: today, readingType: "weight_height", weightKg: 20.5, heightCm: 115, notes: "Age 6y OPD visit", recordedByName: "Dr. Rohan Mehta" }
+  ];
+  const aptCompleted = appointments.find((a) => a.id === "apt-ahm-hist-1") ?? appointments[0];
+  const aptInConsult = appointments.find((a) => a.id === "apt-ahm-2") ?? appointments[2];
+  const encounters = [
+    {
+      ...base2("enc-seed-1", "ten-arogya", "usr-arogya-doc1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      appointmentId: aptCompleted.id,
+      patientId: aptCompleted.patientId,
+      patientName: aptCompleted.patientName,
+      patientUhid: aptCompleted.patientUhid,
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      specialtyCode: "general_medicine",
+      visitDate: twoDaysAgo,
+      status: "signed",
+      subjective: "Routine hypertension and diabetes follow-up; mild evening fatigue.",
+      historyOfPresentIllness: "Adherent to Telmisartan 40 mg OD and Metformin SR 500 BD. No chest pain or hypoglycaemia.",
+      pastMedicalHistory: "Essential HTN (3 yrs), Type 2 DM (2 yrs). Severe Penicillin allergy.",
+      objective: "BP 134/84 mmHg, Pulse 76 bpm, Afebrile, SpO2 99% RA.",
+      examinationFindings: "Cardiovascular S1/S2 normal; Chest B/L clear; no pedal oedema.",
+      specialtyFields: {
+        general: "No pallor, icterus or cyanosis",
+        cvs: "S1 S2 normal, no murmur",
+        rs: "B/L air entry equal, clear",
+        abdomen: "Soft, non-tender"
+      },
+      assessment: "Controlled Essential Hypertension & Type 2 Diabetes Mellitus.",
+      plan: "Continue current antihypertensive & OHA. Check HbA1c & KFT. Low-salt diet.",
+      icd10Diagnoses: [
+        { code: "I10", title: "Essential (primary) hypertension", isPrimary: true },
+        { code: "E11.9", title: "Type 2 diabetes mellitus without complications", isPrimary: false }
+      ],
+      proceduresPerformed: [],
+      followUpDate: today,
+      followUpInstructions: "Return with fasting sugar and KFT report.",
+      signedBy: "usr-arogya-doc1",
+      signedByName: "Dr. Kavita Deshmukh",
+      signedAt: `${twoDaysAgo}T11:20:00.000Z`,
+      addenda: []
+    },
+    {
+      ...base2("enc-seed-2", "ten-arogya", "usr-arogya-resident"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      appointmentId: aptInConsult.id,
+      patientId: aptInConsult.patientId,
+      patientName: aptInConsult.patientName,
+      patientUhid: aptInConsult.patientUhid,
+      doctorId: "usr-arogya-resident",
+      doctorName: "Dr. Pooja Kulkarni",
+      specialtyCode: "general_medicine",
+      visitDate: today,
+      status: "pending_cosign",
+      subjective: "Dry cough and low-grade fever for 3 days; mild sore throat.",
+      historyOfPresentIllness: "Onset 3 days ago, evening rise to 100.2 F, no breathlessness.",
+      pastMedicalHistory: "Nil significant.",
+      objective: "Temp 99.6 F, Pulse 88 bpm, SpO2 98% RA.",
+      examinationFindings: "Mild pharyngeal congestion; chest auscultation clear.",
+      specialtyFields: {
+        general: "Alert, mild malaise",
+        cvs: "S1 S2 normal",
+        rs: "No crepitations or rhonchi",
+        abdomen: "Soft"
+      },
+      assessment: "Acute upper respiratory tract infection (viral URI).",
+      plan: "Symptomatic antipyretic, warm saline gargles, hydration. CBC if fever persists >4 days.",
+      icd10Diagnoses: [{ code: "J06.9", title: "Acute upper respiratory infection, unspecified", isPrimary: true }],
+      proceduresPerformed: [],
+      cosignRequestedToDoctorId: "usr-arogya-doc1",
+      cosignRequestedToDoctorName: "Dr. Kavita Deshmukh",
+      addenda: []
+    }
+  ];
+  const cbcSrv = services.find((s) => s.tenantId === "ten-arogya" && s.code === "LAB-CBC-01");
+  const cbcPv = cbcSrv ? priceVersions.find((pv) => pv.serviceId === cbcSrv.id && pv.priceList === pAarav.payerClass && pv.isCurrent) ?? priceVersions.find((pv) => pv.serviceId === cbcSrv.id && pv.priceList === "cash" && pv.isCurrent) : void 0;
+  const ordId = "ord-seed-1";
+  const sourceRef = `order:${ordId}`;
+  const chgId = "chg-ord-seed-1";
+  const clinicalOrders = [
+    {
+      ...base2(ordId, "ten-arogya", "usr-arogya-doc1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      orderNumber: "ORD-AHM/2026-27/00001",
+      encounterId: "enc-seed-1",
+      appointmentId: aptCompleted.id,
+      patientId: pAarav.id,
+      patientName: pAarav.fullName,
+      patientUhid: pAarav.uhid,
+      orderedByDoctorId: "usr-arogya-doc1",
+      orderedByDoctorName: "Dr. Kavita Deshmukh",
+      orderType: "lab",
+      serviceId: cbcSrv?.id,
+      serviceName: cbcSrv?.name ?? "Complete Blood Count (CBC with ESR)",
+      priority: "routine",
+      clinicalIndication: "Baseline workup with HbA1c & annual screening",
+      status: "completed",
+      chargeId: chgId,
+      sourceRef
+    }
+  ];
+  const extraCharges = [
+    {
+      ...base2(chgId, "ten-arogya", "usr-arogya-doc1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: pAarav.id,
+      appointmentId: aptCompleted.id,
+      sourceRef,
+      serviceId: cbcSrv?.id ?? "srv-cbc",
+      serviceName: cbcSrv?.name ?? "Complete Blood Count (CBC with ESR)",
+      priceVersionId: cbcPv?.id,
+      priceList: pAarav.payerClass,
+      quantity: 1,
+      unitPricePaise: cbcPv?.amountPaise ?? 45e3,
+      gstPercent: cbcSrv?.gstPercent ?? 0,
+      totalPaise: cbcPv?.amountPaise ?? 45e3,
+      description: `Clinical Order ORD-AHM/2026-27/00001 (${pAarav.payerClass.toUpperCase()} tariff)`,
+      status: "unbilled"
+    }
+  ];
+  const rxToken1 = "rx-verify-ahm-00001";
+  const rxSignedAt = `${twoDaysAgo}T11:22:00.000Z`;
+  const prescriptions = [
+    {
+      ...base2("rx-seed-1", "ten-arogya", "usr-arogya-doc1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      rxNumber: "RX-AHM/2026-27/00001",
+      encounterId: "enc-seed-1",
+      appointmentId: aptCompleted.id,
+      patientId: pAarav.id,
+      patientName: pAarav.fullName,
+      patientUhid: pAarav.uhid,
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      doctorQualification: "MD (General Medicine) \xB7 Reg. G-18492",
+      status: "signed",
+      items: [
+        {
+          id: "rxi-1",
+          drugId: "drg-25",
+          genericName: "Telmisartan",
+          brandName: "Telma 40",
+          drugClass: "ARB Antihypertensive",
+          allergyGroup: "arb",
+          dose: "1 tab (40 mg)",
+          frequency: "OD",
+          durationDays: 30,
+          route: "Oral",
+          timingInstruction: "After Food",
+          notes: "Morning after breakfast"
+        },
+        {
+          id: "rxi-2",
+          drugId: "drg-29",
+          genericName: "Metformin",
+          brandName: "Glycomet SR 500",
+          drugClass: "Biguanide Antidiabetic",
+          allergyGroup: "biguanide",
+          dose: "1 tab (500 mg)",
+          frequency: "BD",
+          durationDays: 30,
+          route: "Oral",
+          timingInstruction: "After Food"
+        }
+      ],
+      generalAdvice: "Low-salt, low-glycaemic diet. Walk 30 mins daily. Monitor home BP.",
+      followUpDate: today,
+      printLanguage: "en",
+      alertOverrides: [],
+      verificationToken: rxToken1,
+      signatureDigest: computeSignatureDigest(["RX-AHM/2026-27/00001", "usr-arogya-doc1", rxSignedAt]),
+      signedBy: "usr-arogya-doc1",
+      signedByName: "Dr. Kavita Deshmukh",
+      signedAt: rxSignedAt,
+      addenda: []
+    }
+  ];
+  const prescriptionTemplates = [
+    {
+      ...base2("rxtpl-1", "ten-arogya", "usr-arogya-doc1"),
+      doctorId: "usr-arogya-doc1",
+      name: "Viral URI Adult Protocol",
+      specialtyCode: "general_medicine",
+      isFavourite: true,
+      generalAdvice: "Steam inhalation twice daily, warm saline gargles, adequate oral fluids.",
+      items: [
+        {
+          drugId: "drg-1",
+          genericName: "Paracetamol",
+          brandName: "Dolo 650",
+          drugClass: "Analgesic / Antipyretic",
+          allergyGroup: "paracetamol",
+          dose: "1 tab",
+          frequency: "SOS",
+          durationDays: 3,
+          route: "Oral",
+          timingInstruction: "After Food",
+          notes: "For fever > 100 F or body ache"
+        },
+        {
+          drugId: "drg-41",
+          genericName: "Levocetirizine + Montelukast",
+          brandName: "Montair-LC",
+          drugClass: "Antihistamine + Leukotriene Antagonist",
+          allergyGroup: "antihistamine",
+          dose: "1 tab",
+          frequency: "HS",
+          durationDays: 5,
+          route: "Oral",
+          timingInstruction: "At Bedtime"
+        }
+      ]
+    },
+    {
+      ...base2("rxtpl-2", "ten-arogya", "usr-arogya-doc3"),
+      doctorId: "usr-arogya-doc3",
+      name: "Post-PTCA Dual Antiplatelet + Statin",
+      specialtyCode: "cardiology",
+      isFavourite: true,
+      generalAdvice: "Do not stop antiplatelets without cardiologist review. Immediate ER if chest pain.",
+      items: [
+        {
+          drugId: "drg-20",
+          genericName: "Aspirin",
+          brandName: "Ecosprin 75",
+          drugClass: "Antiplatelet / Salicylate",
+          allergyGroup: "nsaid",
+          dose: "1 tab",
+          frequency: "OD",
+          durationDays: 30,
+          route: "Oral",
+          timingInstruction: "After Food"
+        },
+        {
+          drugId: "drg-21",
+          genericName: "Clopidogrel",
+          brandName: "Clopilet 75",
+          drugClass: "Antiplatelet",
+          allergyGroup: "antiplatelet",
+          dose: "1 tab",
+          frequency: "OD",
+          durationDays: 30,
+          route: "Oral",
+          timingInstruction: "After Food"
+        },
+        {
+          drugId: "drg-22",
+          genericName: "Atorvastatin",
+          brandName: "Atorva 20",
+          drugClass: "Statin",
+          allergyGroup: "statin",
+          dose: "1 tab",
+          frequency: "HS",
+          durationDays: 30,
+          route: "Oral",
+          timingInstruction: "At Bedtime"
+        }
+      ]
+    }
+  ];
+  const clinicalDocuments = [
+    {
+      ...base2("cdoc-seed-1", "ten-arogya", "usr-arogya-doc1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      documentNumber: "DOC-AHM/2026-27/00001",
+      docType: "medical_certificate",
+      encounterId: "enc-seed-1",
+      patientId: pAarav.id,
+      patientName: pAarav.fullName,
+      patientUhid: pAarav.uhid,
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      title: "Medical Fitness Certificate",
+      diagnosisSummary: "Controlled Hypertension & Type 2 Diabetes (Routine Review)",
+      body: "This is to certify that Mr. Aarav Vyas was examined at Arogya Multispecialty Hospital OPD and is medically fit to resume regular office duties.",
+      fitnessStatus: "fit",
+      status: "signed",
+      signedBy: "usr-arogya-doc1",
+      signedByName: "Dr. Kavita Deshmukh",
+      signedAt: `${twoDaysAgo}T11:25:00.000Z`,
+      addenda: []
+    }
+  ];
+  const labResults = [
+    {
+      ...base2("res-seed-1", "ten-arogya", "usr-arogya-path"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      orderId: ordId,
+      patientId: pAarav.id,
+      patientName: pAarav.fullName,
+      patientUhid: pAarav.uhid,
+      doctorId: "usr-arogya-doc1",
+      testName: "Complete Blood Count (CBC with ESR)",
+      category: "lab",
+      resultSummary: "Hb 13.8 g/dL \xB7 WBC 7,400 /uL \xB7 Platelets 2.45 L/uL \xB7 ESR 14 mm/hr",
+      referenceRange: "Hb 13-17 g/dL \xB7 WBC 4,000-11,000 /uL",
+      resultStatus: "final",
+      isCritical: false,
+      reportedAt: `${twoDaysAgo}T16:10:00.000Z`,
+      reportedByName: "Dr. Ananya Banerjee"
+    },
+    {
+      ...base2("res-seed-2", "ten-arogya", "usr-arogya-path"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: pKishan.id,
+      patientName: pKishan.fullName,
+      patientUhid: pKishan.uhid,
+      doctorId: "usr-arogya-doc1",
+      testName: "Troponin-I Quantitative (High Sensitivity)",
+      category: "lab",
+      resultSummary: "Troponin-I: 185 ng/L (CRITICALLY ELEVATED)",
+      referenceRange: "< 19 ng/L",
+      resultStatus: "final",
+      isCritical: true,
+      reportedAt: `${today}T08:40:00.000Z`,
+      reportedByName: "Dr. Ananya Banerjee"
+    },
+    {
+      ...base2("res-seed-3", "ten-arogya", "usr-arogya-path"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: pDiya.id,
+      patientName: pDiya.fullName,
+      patientUhid: pDiya.uhid,
+      doctorId: "usr-arogya-doc1",
+      testName: "Serum Potassium (K+) \u2014 KFT Panel",
+      category: "lab",
+      resultSummary: "Serum K+: 6.3 mEq/L (CRITICAL HYPERKALAEMIA)",
+      referenceRange: "3.5 - 5.1 mEq/L",
+      resultStatus: "final",
+      isCritical: true,
+      reportedAt: `${today}T09:05:00.000Z`,
+      reportedByName: "Dr. Ananya Banerjee"
+    }
+  ];
+  return {
+    specialtyTemplates,
+    encounters,
+    allergies,
+    problems,
+    vaccinations,
+    healthReadings,
+    clinicalOrders,
+    prescriptions,
+    prescriptionTemplates,
+    clinicalDocuments,
+    labResults,
+    extraCharges
+  };
+}
+
+// src/api/seedLabPharmStore.ts
+var SEED_TS3 = "2026-04-02T10:30:00.000Z";
+function base3(id, tenantId, createdBy = "system") {
+  return {
+    id,
+    tenantId,
+    createdAt: SEED_TS3,
+    createdBy,
+    updatedAt: SEED_TS3,
+    updatedBy: createdBy,
+    version: 1,
+    deletedAt: null
+  };
+}
+function addDaysIso(days) {
+  return new Date(Date.now() + days * 864e5).toISOString().slice(0, 10);
+}
+function buildStep4SeedData(services, patients) {
+  const srv = (code) => services.find((s) => s.tenantId === "ten-arogya" && s.code === code);
+  const pAarav = patients.find((p) => p.id === "pat-arogya-1") ?? patients[0];
+  const pDiya = patients.find((p) => p.id === "pat-arogya-2") ?? patients[1];
+  const pKishan = patients.find((p) => p.id === "pat-arogya-3") ?? patients[2];
+  const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  const labTestCatalog = [
+    {
+      ...base3("lt-cbc", "ten-arogya"),
+      code: "LAB-CBC-01",
+      name: "Complete Blood Count (CBC with ESR)",
+      category: "profile",
+      isProfile: true,
+      specimenType: "EDTA Blood",
+      containerColor: "Lavender (EDTA)",
+      tatMinutes: 120,
+      isOutsourced: false,
+      serviceId: srv("LAB-CBC-01")?.id,
+      cashPricePaise: 45e3,
+      isActive: true,
+      parameters: [
+        {
+          id: "prm-hb",
+          code: "HB",
+          name: "Haemoglobin",
+          unit: "g/dL",
+          dataType: "numeric",
+          ranges: [
+            { sex: "M", minAgeYears: 12, maxAgeYears: 120, low: 13, high: 17, criticalLow: 7, criticalHigh: 20 },
+            { sex: "F", minAgeYears: 12, maxAgeYears: 120, low: 12, high: 15.5, criticalLow: 7, criticalHigh: 20 },
+            { sex: "Any", minAgeYears: 0, maxAgeYears: 11, low: 11, high: 14.5, criticalLow: 7, criticalHigh: 19 }
+          ]
+        },
+        {
+          id: "prm-wbc",
+          code: "WBC",
+          name: "Total Leucocyte Count (TLC)",
+          unit: "/\xB5L",
+          dataType: "numeric",
+          ranges: [
+            { sex: "Any", minAgeYears: 0, maxAgeYears: 120, low: 4e3, high: 11e3, criticalLow: 2e3, criticalHigh: 3e4 }
+          ]
+        },
+        {
+          id: "prm-plt",
+          code: "PLT",
+          name: "Platelet Count",
+          unit: "\xD710\xB3/\xB5L",
+          dataType: "numeric",
+          ranges: [
+            { sex: "Any", minAgeYears: 0, maxAgeYears: 120, low: 150, high: 450, criticalLow: 50, criticalHigh: 1e3 }
+          ]
+        }
+      ]
+    },
+    {
+      ...base3("lt-kft", "ten-arogya"),
+      code: "LAB-KFT-01",
+      name: "Kidney Function Test (KFT / RFT)",
+      category: "profile",
+      isProfile: true,
+      specimenType: "Serum (SST)",
+      containerColor: "Yellow (SST)",
+      tatMinutes: 180,
+      isOutsourced: false,
+      serviceId: srv("LAB-KFT-01")?.id,
+      cashPricePaise: 85e3,
+      isActive: true,
+      parameters: [
+        {
+          id: "prm-cr",
+          code: "CREAT",
+          name: "Serum Creatinine",
+          unit: "mg/dL",
+          dataType: "numeric",
+          ranges: [
+            { sex: "M", minAgeYears: 12, maxAgeYears: 120, low: 0.7, high: 1.3, criticalHigh: 5 },
+            { sex: "F", minAgeYears: 12, maxAgeYears: 120, low: 0.5, high: 1.1, criticalHigh: 5 },
+            { sex: "Any", minAgeYears: 0, maxAgeYears: 11, low: 0.3, high: 0.8, criticalHigh: 3.5 }
+          ]
+        },
+        {
+          id: "prm-k",
+          code: "K",
+          name: "Serum Potassium (K+)",
+          unit: "mEq/L",
+          dataType: "numeric",
+          ranges: [
+            { sex: "Any", minAgeYears: 0, maxAgeYears: 120, low: 3.5, high: 5.1, criticalLow: 2.8, criticalHigh: 6 }
+          ]
+        },
+        {
+          id: "prm-na",
+          code: "NA",
+          name: "Serum Sodium (Na+)",
+          unit: "mEq/L",
+          dataType: "numeric",
+          ranges: [
+            { sex: "Any", minAgeYears: 0, maxAgeYears: 120, low: 135, high: 145, criticalLow: 120, criticalHigh: 160 }
+          ]
+        }
+      ]
+    },
+    {
+      ...base3("lt-trop", "ten-arogya"),
+      code: "LAB-TROP-01",
+      name: "Troponin-I Quantitative (High Sensitivity)",
+      category: "biochemistry",
+      isProfile: false,
+      specimenType: "Serum (SST)",
+      containerColor: "Yellow (SST)",
+      tatMinutes: 45,
+      isOutsourced: false,
+      serviceId: srv("LAB-TROP-01")?.id,
+      cashPricePaise: 16e4,
+      isActive: true,
+      parameters: [
+        {
+          id: "prm-tropi",
+          code: "TROPI",
+          name: "hs-Troponin I",
+          unit: "ng/L",
+          dataType: "numeric",
+          ranges: [
+            { sex: "M", minAgeYears: 0, maxAgeYears: 120, low: 0, high: 19, criticalHigh: 50 },
+            { sex: "F", minAgeYears: 0, maxAgeYears: 120, low: 0, high: 14, criticalHigh: 50 }
+          ]
+        }
+      ]
+    },
+    {
+      ...base3("lt-hba1c", "ten-arogya"),
+      code: "LAB-HBA1C",
+      name: "Glycosylated Haemoglobin (HbA1c)",
+      category: "biochemistry",
+      isProfile: false,
+      specimenType: "EDTA Blood",
+      containerColor: "Lavender (EDTA)",
+      tatMinutes: 180,
+      isOutsourced: false,
+      serviceId: srv("LAB-HBA1C")?.id,
+      cashPricePaise: 65e3,
+      isActive: true,
+      parameters: [
+        {
+          id: "prm-a1c",
+          code: "HBA1C",
+          name: "HbA1c (HPLC)",
+          unit: "%",
+          dataType: "numeric",
+          ranges: [{ sex: "Any", minAgeYears: 0, maxAgeYears: 120, low: 4, high: 5.6, criticalHigh: 12 }]
+        }
+      ]
+    },
+    {
+      ...base3("lt-fbs", "ten-arogya"),
+      code: "LAB-FBS-01",
+      name: "Fasting Blood Sugar (FBS)",
+      category: "biochemistry",
+      isProfile: false,
+      specimenType: "Whole Blood",
+      containerColor: "Grey (Fluoride)",
+      tatMinutes: 60,
+      isOutsourced: false,
+      serviceId: srv("LAB-FBS-01")?.id,
+      cashPricePaise: 12e3,
+      isActive: true,
+      parameters: [
+        {
+          id: "prm-fbs",
+          code: "FBS",
+          name: "Fasting Plasma Glucose",
+          unit: "mg/dL",
+          dataType: "numeric",
+          ranges: [{ sex: "Any", minAgeYears: 0, maxAgeYears: 120, low: 70, high: 99, criticalLow: 45, criticalHigh: 400 }]
+        }
+      ]
+    },
+    {
+      ...base3("lt-lft", "ten-arogya"),
+      code: "LAB-LFT-01",
+      name: "Liver Function Test (LFT Profile)",
+      category: "profile",
+      isProfile: true,
+      specimenType: "Serum (SST)",
+      containerColor: "Yellow (SST)",
+      tatMinutes: 180,
+      isOutsourced: false,
+      serviceId: srv("LAB-LFT-01")?.id,
+      cashPricePaise: 95e3,
+      isActive: true,
+      parameters: [
+        {
+          id: "prm-bili",
+          code: "TBIL",
+          name: "Total Bilirubin",
+          unit: "mg/dL",
+          dataType: "numeric",
+          ranges: [{ sex: "Any", minAgeYears: 0, maxAgeYears: 120, low: 0.2, high: 1.2, criticalHigh: 10 }]
+        },
+        {
+          id: "prm-sgpt",
+          code: "ALT",
+          name: "SGPT (ALT)",
+          unit: "U/L",
+          dataType: "numeric",
+          ranges: [
+            { sex: "M", minAgeYears: 0, maxAgeYears: 120, low: 7, high: 45, criticalHigh: 500 },
+            { sex: "F", minAgeYears: 0, maxAgeYears: 120, low: 7, high: 35, criticalHigh: 500 }
+          ]
+        }
+      ]
+    },
+    {
+      ...base3("lt-vitd", "ten-arogya"),
+      code: "LAB-VITD-01",
+      name: "25-OH Vitamin D3 Assay",
+      category: "serology",
+      isProfile: false,
+      specimenType: "Serum (SST)",
+      containerColor: "Yellow (SST)",
+      tatMinutes: 720,
+      isOutsourced: true,
+      outsourcedLabName: "Metropolis Reference Lab, Ahmedabad",
+      serviceId: srv("LAB-VITD-01")?.id,
+      cashPricePaise: 135e3,
+      isActive: true,
+      parameters: [
+        {
+          id: "prm-vitd",
+          code: "VITD",
+          name: "25-Hydroxy Vitamin D",
+          unit: "ng/mL",
+          dataType: "numeric",
+          ranges: [{ sex: "Any", minAgeYears: 0, maxAgeYears: 120, low: 30, high: 100 }]
+        }
+      ]
+    },
+    {
+      ...base3("lt-cult", "ten-arogya"),
+      code: "LAB-CULT-01",
+      name: "Blood Culture & Sensitivity (Automated)",
+      category: "microbiology",
+      isProfile: false,
+      specimenType: "Whole Blood",
+      containerColor: "BACTEC Bottle",
+      tatMinutes: 2880,
+      isOutsourced: false,
+      serviceId: srv("LAB-CULT-01")?.id,
+      cashPricePaise: 145e3,
+      isActive: true,
+      parameters: [
+        {
+          id: "prm-cult",
+          code: "CULT",
+          name: "Organism & Sensitivity",
+          unit: "",
+          dataType: "text",
+          ranges: [{ sex: "Any", minAgeYears: 0, maxAgeYears: 120, textReference: "No growth after 48 hours" }]
+        }
+      ]
+    }
+  ];
+  const labWorkOrders = [
+    {
+      ...base3("lwo-seed-1", "ten-arogya", "usr-arogya-doc1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      accessionNumber: "LAB-AHM/2026-27/00001",
+      barcodeValue: "LAB-AHM/2026-27/00001",
+      clinicalOrderId: "ord-seed-1",
+      patientId: pAarav.id,
+      patientName: pAarav.fullName,
+      patientUhid: pAarav.uhid,
+      patientAgeYears: pAarav.ageYears,
+      patientSex: pAarav.sex,
+      payerClass: pAarav.payerClass,
+      orderingDoctorId: "usr-arogya-doc1",
+      orderingDoctorName: "Dr. Kavita Deshmukh",
+      testId: "lt-cbc",
+      testCode: "LAB-CBC-01",
+      testName: "Complete Blood Count (CBC with ESR)",
+      specimenType: "EDTA Blood",
+      containerColor: "Lavender (EDTA)",
+      tatMinutes: 120,
+      isOutsourced: false,
+      priority: "routine",
+      status: "released",
+      collectedByName: "Harshad Parmar",
+      collectedAt: `${today}T08:05:00.000Z`,
+      receivedByName: "Harshad Parmar",
+      receivedAt: `${today}T08:18:00.000Z`,
+      recollectCount: 0,
+      resultValues: [
+        { parameterId: "prm-hb", code: "HB", name: "Haemoglobin", unit: "g/dL", valueText: "13.8", valueNumeric: 13.8, refRangeLabel: "13 \u2013 17", flag: "normal" },
+        { parameterId: "prm-wbc", code: "WBC", name: "Total Leucocyte Count (TLC)", unit: "/\xB5L", valueText: "7400", valueNumeric: 7400, refRangeLabel: "4000 \u2013 11000", flag: "normal" },
+        { parameterId: "prm-plt", code: "PLT", name: "Platelet Count", unit: "\xD710\xB3/\xB5L", valueText: "245", valueNumeric: 245, refRangeLabel: "150 \u2013 450", flag: "normal" }
+      ],
+      interpretation: "Normocytic normochromic blood picture within reference limits.",
+      enteredBy: "usr-arogya-labtech",
+      enteredByName: "Harshad Parmar",
+      enteredAt: `${today}T08:50:00.000Z`,
+      verifiedBy: "usr-arogya-labtech",
+      verifiedByName: "Harshad Parmar",
+      verifiedAt: `${today}T09:00:00.000Z`,
+      validatedBy: "usr-arogya-path",
+      validatedByName: "Dr. Ananya Banerjee",
+      validatedAt: `${today}T09:15:00.000Z`,
+      releasedAt: `${today}T09:18:00.000Z`,
+      hasCriticalValue: false,
+      chargeId: "chg-ord-seed-1",
+      sourceRef: "order:ord-seed-1"
+    },
+    {
+      ...base3("lwo-seed-2", "ten-arogya", "usr-arogya-doc3"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      accessionNumber: "LAB-AHM/2026-27/00002",
+      barcodeValue: "LAB-AHM/2026-27/00002",
+      patientId: pKishan.id,
+      patientName: pKishan.fullName,
+      patientUhid: pKishan.uhid,
+      patientAgeYears: pKishan.ageYears,
+      patientSex: pKishan.sex,
+      payerClass: pKishan.payerClass,
+      orderingDoctorId: "usr-arogya-doc3",
+      orderingDoctorName: "Dr. Siddharth Nair",
+      testId: "lt-kft",
+      testCode: "LAB-KFT-01",
+      testName: "Kidney Function Test (KFT / RFT)",
+      specimenType: "Serum (SST)",
+      containerColor: "Yellow (SST)",
+      tatMinutes: 180,
+      isOutsourced: false,
+      priority: "stat",
+      status: "verified",
+      collectedByName: "Harshad Parmar",
+      collectedAt: `${today}T09:05:00.000Z`,
+      receivedByName: "Harshad Parmar",
+      receivedAt: `${today}T09:12:00.000Z`,
+      recollectCount: 0,
+      resultValues: [
+        { parameterId: "prm-cr", code: "CREAT", name: "Serum Creatinine", unit: "mg/dL", valueText: "1.9", valueNumeric: 1.9, refRangeLabel: "0.7 \u2013 1.3", flag: "high" },
+        { parameterId: "prm-k", code: "K", name: "Serum Potassium (K+)", unit: "mEq/L", valueText: "6.3", valueNumeric: 6.3, refRangeLabel: "3.5 \u2013 5.1", flag: "critical_high" },
+        { parameterId: "prm-na", code: "NA", name: "Serum Sodium (Na+)", unit: "mEq/L", valueText: "138", valueNumeric: 138, refRangeLabel: "135 \u2013 145", flag: "normal" }
+      ],
+      interpretation: "Critical hyperkalaemia (6.3 mEq/L) \u2014 urgent clinical correlation advised.",
+      enteredBy: "usr-arogya-labtech",
+      enteredByName: "Harshad Parmar",
+      enteredAt: `${today}T09:28:00.000Z`,
+      verifiedBy: "usr-arogya-labtech",
+      verifiedByName: "Harshad Parmar",
+      verifiedAt: `${today}T09:30:00.000Z`,
+      hasCriticalValue: true,
+      criticalDetectedAt: `${today}T09:28:00.000Z`,
+      sourceRef: "lis:lwo-seed-2"
+    },
+    {
+      ...base3("lwo-seed-3", "ten-arogya", "usr-arogya-doc1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      accessionNumber: "LAB-AHM/2026-27/00003",
+      barcodeValue: "LAB-AHM/2026-27/00003",
+      patientId: pDiya.id,
+      patientName: pDiya.fullName,
+      patientUhid: pDiya.uhid,
+      patientAgeYears: pDiya.ageYears,
+      patientSex: pDiya.sex,
+      payerClass: pDiya.payerClass,
+      orderingDoctorId: "usr-arogya-doc1",
+      orderingDoctorName: "Dr. Kavita Deshmukh",
+      testId: "lt-hba1c",
+      testCode: "LAB-HBA1C",
+      testName: "Glycosylated Haemoglobin (HbA1c)",
+      specimenType: "EDTA Blood",
+      containerColor: "Lavender (EDTA)",
+      tatMinutes: 180,
+      isOutsourced: false,
+      priority: "routine",
+      status: "ordered",
+      recollectCount: 0,
+      resultValues: [],
+      hasCriticalValue: false,
+      sourceRef: "lis:lwo-seed-3"
+    }
+  ];
+  const labReportVersions = [
+    {
+      ...base3("lrpt-seed-1", "ten-arogya", "usr-arogya-path"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      labWorkOrderId: "lwo-seed-1",
+      accessionNumber: "LAB-AHM/2026-27/00001",
+      reportNumber: "RPT-AHM/2026-27/00001-V1",
+      versionNumber: 1,
+      status: "released",
+      patientId: pAarav.id,
+      patientName: pAarav.fullName,
+      patientUhid: pAarav.uhid,
+      patientAgeYears: pAarav.ageYears,
+      patientSex: pAarav.sex,
+      orderingDoctorId: "usr-arogya-doc1",
+      orderingDoctorName: "Dr. Kavita Deshmukh",
+      testName: "Complete Blood Count (CBC with ESR)",
+      specimenType: "EDTA Blood",
+      resultValues: labWorkOrders[0].resultValues,
+      interpretation: "Normocytic normochromic blood picture within reference limits.",
+      hasCriticalValue: false,
+      verifiedByName: "Harshad Parmar",
+      validatedByName: "Dr. Ananya Banerjee",
+      releasedAt: `${today}T09:18:00.000Z`,
+      verificationToken: "lab-verify-ahm-00001"
+    }
+  ];
+  const labQcEntries = [
+    { ...base3("qc-1", "ten-arogya", "usr-arogya-labtech"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", testId: "lt-cbc", parameterCode: "HB", parameterName: "Haemoglobin", unit: "g/dL", controlLevel: "Level 1 (Normal)", lotNumber: "BIO-QC-26A", targetMean: 13.5, targetSd: 0.3, measuredValue: 13.4, zScore: -0.33, westgardStatus: "in_control", measuredAt: "2026-04-01T08:00:00.000Z", performedByName: "Harshad Parmar" },
+    { ...base3("qc-2", "ten-arogya", "usr-arogya-labtech"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", testId: "lt-cbc", parameterCode: "HB", parameterName: "Haemoglobin", unit: "g/dL", controlLevel: "Level 1 (Normal)", lotNumber: "BIO-QC-26A", targetMean: 13.5, targetSd: 0.3, measuredValue: 13.8, zScore: 1, westgardStatus: "in_control", measuredAt: "2026-04-02T08:00:00.000Z", performedByName: "Harshad Parmar" },
+    { ...base3("qc-3", "ten-arogya", "usr-arogya-labtech"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", testId: "lt-cbc", parameterCode: "HB", parameterName: "Haemoglobin", unit: "g/dL", controlLevel: "Level 1 (Normal)", lotNumber: "BIO-QC-26A", targetMean: 13.5, targetSd: 0.3, measuredValue: 13.2, zScore: -1, westgardStatus: "in_control", measuredAt: "2026-04-03T08:00:00.000Z", performedByName: "Harshad Parmar" },
+    { ...base3("qc-4", "ten-arogya", "usr-arogya-labtech"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", testId: "lt-cbc", parameterCode: "HB", parameterName: "Haemoglobin", unit: "g/dL", controlLevel: "Level 1 (Normal)", lotNumber: "BIO-QC-26A", targetMean: 13.5, targetSd: 0.3, measuredValue: 14.15, zScore: 2.17, westgardStatus: "warning_1_2s", measuredAt: `${today}T07:45:00.000Z`, performedByName: "Harshad Parmar" }
+  ];
+  const formularyDrugs = [
+    { ...base3("fd-1", "ten-arogya"), code: "PH-DOLO650", genericName: "Paracetamol", brandName: "Dolo 650 (Micro Labs)", manufacturer: "Micro Labs", drugClass: "Analgesic / Antipyretic", allergyGroup: "paracetamol", scheduleClass: "OTC", gstPercent: 12, mrpPaise: 3400, packUnit: "Strip of 15", dispenseUnit: "Tablet", unitsPerPack: 15, unitMrpPaise: 227, reorderLevelUnits: 120, allowGenericSubstitution: true, substituteGroup: "PCM_650", isActive: true },
+    { ...base3("fd-2", "ten-arogya"), code: "PH-AUG625", genericName: "Amoxicillin + Clavulanic Acid", brandName: "Augmentin 625 Duo", manufacturer: "GSK India", drugClass: "Beta-lactam Antibiotic", allergyGroup: "penicillin", scheduleClass: "H1", gstPercent: 12, mrpPaise: 22300, packUnit: "Strip of 10", dispenseUnit: "Tablet", unitsPerPack: 10, unitMrpPaise: 2230, reorderLevelUnits: 60, allowGenericSubstitution: true, substituteGroup: "AMOXCLAV_625", isActive: true },
+    { ...base3("fd-3", "ten-arogya"), code: "PH-CLAVAM", genericName: "Amoxicillin + Clavulanic Acid", brandName: "Clavam 625 (Alkem)", manufacturer: "Alkem Laboratories", drugClass: "Beta-lactam Antibiotic", allergyGroup: "penicillin", scheduleClass: "H1", gstPercent: 12, mrpPaise: 19800, packUnit: "Strip of 10", dispenseUnit: "Tablet", unitsPerPack: 10, unitMrpPaise: 1980, reorderLevelUnits: 40, allowGenericSubstitution: true, substituteGroup: "AMOXCLAV_625", isActive: true },
+    { ...base3("fd-4", "ten-arogya"), code: "PH-AZITH500", genericName: "Azithromycin", brandName: "Azithral 500 (Alembic)", manufacturer: "Alembic Pharma", drugClass: "Macrolide Antibiotic", allergyGroup: "macrolide", scheduleClass: "H1", gstPercent: 12, mrpPaise: 13200, packUnit: "Strip of 5", dispenseUnit: "Tablet", unitsPerPack: 5, unitMrpPaise: 2640, reorderLevelUnits: 50, allowGenericSubstitution: true, substituteGroup: "AZITH_500", isActive: true },
+    { ...base3("fd-5", "ten-arogya"), code: "PH-TELMA40", genericName: "Telmisartan", brandName: "Telma 40 (Glenmark)", manufacturer: "Glenmark", drugClass: "ARB Antihypertensive", allergyGroup: "arb", scheduleClass: "H", gstPercent: 12, mrpPaise: 18500, packUnit: "Strip of 15", dispenseUnit: "Tablet", unitsPerPack: 15, unitMrpPaise: 1233, reorderLevelUnits: 90, allowGenericSubstitution: true, substituteGroup: "TELMI_40", isActive: true },
+    { ...base3("fd-6", "ten-arogya"), code: "PH-GLYCO500", genericName: "Metformin", brandName: "Glycomet SR 500 (USV)", manufacturer: "USV Private Ltd", drugClass: "Biguanide Antidiabetic", allergyGroup: "biguanide", scheduleClass: "H", gstPercent: 5, mrpPaise: 4800, packUnit: "Strip of 20", dispenseUnit: "Tablet", unitsPerPack: 20, unitMrpPaise: 240, reorderLevelUnits: 150, allowGenericSubstitution: true, substituteGroup: "MET_500SR", isActive: true },
+    { ...base3("fd-7", "ten-arogya"), code: "PH-PAN40", genericName: "Pantoprazole", brandName: "Pan 40 (Alkem)", manufacturer: "Alkem Laboratories", drugClass: "PPI", allergyGroup: "ppi", scheduleClass: "H", gstPercent: 12, mrpPaise: 15500, packUnit: "Strip of 15", dispenseUnit: "Tablet", unitsPerPack: 15, unitMrpPaise: 1033, reorderLevelUnits: 100, allowGenericSubstitution: true, substituteGroup: "PANTO_40", isActive: true },
+    { ...base3("fd-8", "ten-arogya"), code: "PH-ALPRAX", genericName: "Alprazolam", brandName: "Alprax 0.25 (Torrent)", manufacturer: "Torrent Pharma", drugClass: "Benzodiazepine", allergyGroup: "benzodiazepine", scheduleClass: "H1", gstPercent: 12, mrpPaise: 3200, packUnit: "Strip of 15", dispenseUnit: "Tablet", unitsPerPack: 15, unitMrpPaise: 213, reorderLevelUnits: 30, allowGenericSubstitution: false, isActive: true },
+    { ...base3("fd-9", "ten-arogya"), code: "PH-MORPH10", genericName: "Morphine Sulphate Inj", brandName: "Morcontin / Vermor 10 mg", manufacturer: "Modi-Mundi Pharma", drugClass: "Opioid Analgesic", allergyGroup: "opioid", scheduleClass: "X_Narcotic", gstPercent: 5, mrpPaise: 6200, packUnit: "1 mL Ampoule", dispenseUnit: "Ampoule", unitsPerPack: 1, unitMrpPaise: 6200, reorderLevelUnits: 15, allowGenericSubstitution: false, isActive: true },
+    { ...base3("fd-10", "ten-arogya"), code: "PH-FENT50", genericName: "Fentanyl Citrate Inj", brandName: "Fendrop 50 mcg/mL", manufacturer: "Sun Pharma", drugClass: "Opioid Analgesic", allergyGroup: "opioid", scheduleClass: "X_Narcotic", gstPercent: 5, mrpPaise: 11500, packUnit: "2 mL Ampoule", dispenseUnit: "Ampoule", unitsPerPack: 1, unitMrpPaise: 11500, reorderLevelUnits: 10, allowGenericSubstitution: false, isActive: true }
+  ];
+  const stockBatches = [
+    // Telmisartan FEFO pair (earlier batch 25 days left, later batch 320 days left)
+    { ...base3("sb-1", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", location: "pharmacy", itemType: "drug", drugId: "fd-5", itemCode: "PH-TELMA40", itemName: "Telma 40 (Glenmark)", batchNumber: "TEL-25A", expiryDate: addDaysIso(25), purchaseRatePaise: 850, mrpPaise: 1233, gstPercent: 12, qtyAvailable: 30 },
+    { ...base3("sb-2", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", location: "pharmacy", itemType: "drug", drugId: "fd-5", itemCode: "PH-TELMA40", itemName: "Telma 40 (Glenmark)", batchNumber: "TEL-26B", expiryDate: addDaysIso(320), purchaseRatePaise: 860, mrpPaise: 1233, gstPercent: 12, qtyAvailable: 150 },
+    // Dolo 650 (50 days near expiry + 400 days)
+    { ...base3("sb-3", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", location: "pharmacy", itemType: "drug", drugId: "fd-1", itemCode: "PH-DOLO650", itemName: "Dolo 650 (Micro Labs)", batchNumber: "DOLO-101", expiryDate: addDaysIso(50), purchaseRatePaise: 140, mrpPaise: 227, gstPercent: 12, qtyAvailable: 90 },
+    { ...base3("sb-4", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", location: "pharmacy", itemType: "drug", drugId: "fd-1", itemCode: "PH-DOLO650", itemName: "Dolo 650 (Micro Labs)", batchNumber: "DOLO-202", expiryDate: addDaysIso(400), purchaseRatePaise: 145, mrpPaise: 227, gstPercent: 12, qtyAvailable: 300 },
+    // Metformin (82 days near expiry)
+    { ...base3("sb-5", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", location: "pharmacy", itemType: "drug", drugId: "fd-6", itemCode: "PH-GLYCO500", itemName: "Glycomet SR 500 (USV)", batchNumber: "GLY-88C", expiryDate: addDaysIso(82), purchaseRatePaise: 150, mrpPaise: 240, gstPercent: 5, qtyAvailable: 240 },
+    // Azithral low stock (below reorder 50)
+    { ...base3("sb-6", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", location: "pharmacy", itemType: "drug", drugId: "fd-4", itemCode: "PH-AZITH500", itemName: "Azithral 500 (Alembic)", batchNumber: "AZT-11", expiryDate: addDaysIso(250), purchaseRatePaise: 1850, mrpPaise: 2640, gstPercent: 12, qtyAvailable: 25 },
+    // Clavam 625 (available for substitution if Augmentin out of stock or low)
+    { ...base3("sb-7", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", location: "pharmacy", itemType: "drug", drugId: "fd-3", itemCode: "PH-CLAVAM", itemName: "Clavam 625 (Alkem)", batchNumber: "CLV-40", expiryDate: addDaysIso(290), purchaseRatePaise: 1320, mrpPaise: 1980, gstPercent: 12, qtyAvailable: 100 },
+    // Pan 40
+    { ...base3("sb-8", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", location: "pharmacy", itemType: "drug", drugId: "fd-7", itemCode: "PH-PAN40", itemName: "Pan 40 (Alkem)", batchNumber: "PAN-90", expiryDate: addDaysIso(310), purchaseRatePaise: 620, mrpPaise: 1033, gstPercent: 12, qtyAvailable: 180 },
+    // Schedule H1 Alprax & X Narcotic Morphine/Fentanyl
+    { ...base3("sb-9", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", location: "pharmacy", itemType: "drug", drugId: "fd-8", itemCode: "PH-ALPRAX", itemName: "Alprax 0.25 (Torrent)", batchNumber: "ALP-19", expiryDate: addDaysIso(270), purchaseRatePaise: 130, mrpPaise: 213, gstPercent: 12, qtyAvailable: 45 },
+    { ...base3("sb-10", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", location: "pharmacy", itemType: "drug", drugId: "fd-9", itemCode: "PH-MORPH10", itemName: "Morcontin / Vermor 10 mg", batchNumber: "MOR-07", expiryDate: addDaysIso(360), purchaseRatePaise: 4200, mrpPaise: 6200, gstPercent: 5, qtyAvailable: 20 },
+    { ...base3("sb-11", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", location: "pharmacy", itemType: "drug", drugId: "fd-10", itemCode: "PH-FENT50", itemName: "Fendrop 50 mcg/mL", batchNumber: "FEN-03", expiryDate: addDaysIso(380), purchaseRatePaise: 7800, mrpPaise: 11500, gstPercent: 5, qtyAvailable: 12 },
+    // Central Store reserve stock
+    { ...base3("sb-cs-1", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", location: "central_store", itemType: "drug", drugId: "fd-4", itemCode: "PH-AZITH500", itemName: "Azithral 500 (Alembic)", batchNumber: "AZT-CS-22", expiryDate: addDaysIso(420), purchaseRatePaise: 1820, mrpPaise: 2640, gstPercent: 12, qtyAvailable: 200 },
+    { ...base3("sb-cs-2", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", location: "central_store", itemType: "drug", drugId: "fd-1", itemCode: "PH-DOLO650", itemName: "Dolo 650 (Micro Labs)", batchNumber: "DOLO-CS-9", expiryDate: addDaysIso(480), purchaseRatePaise: 138, mrpPaise: 227, gstPercent: 12, qtyAvailable: 600 },
+    { ...base3("sb-cs-3", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", location: "central_store", itemType: "consumable", itemCode: "STR-EDTA-1", itemName: "BD Vacutainer EDTA 3 mL (Box/100)", batchNumber: "BD-V44", expiryDate: addDaysIso(540), purchaseRatePaise: 65e3, mrpPaise: 85e3, gstPercent: 12, qtyAvailable: 40 },
+    { ...base3("sb-cs-4", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", location: "central_store", itemType: "consumable", itemCode: "STR-GLV-1", itemName: "Nitrile Examination Gloves M (Box/100)", batchNumber: "GLV-18", expiryDate: addDaysIso(600), purchaseRatePaise: 38e3, mrpPaise: 52e3, gstPercent: 12, qtyAvailable: 55 }
+  ];
+  const narcoticRegister = [
+    {
+      ...base3("narc-1", "ten-arogya", "usr-arogya-pharm"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      drugId: "fd-8",
+      drugName: "Alprax 0.25 (Torrent)",
+      scheduleClass: "H1",
+      batchNumber: "ALP-19",
+      entryType: "receipt",
+      refNumber: "OPEN-FY26/001",
+      patientOrVendorName: "Gujarat Pharma Distributors Pvt Ltd",
+      openingBalance: 0,
+      qtyIn: 45,
+      qtyOut: 0,
+      closingBalance: 45,
+      makerId: "usr-arogya-pharm",
+      makerName: "Manish Joshi",
+      madeAt: SEED_TS3,
+      checkerStatus: "verified",
+      checkerId: "usr-arogya-pharm2",
+      checkerName: "Ritu Dave",
+      checkedAt: SEED_TS3,
+      checkerNote: "Opening physical count verified"
+    },
+    {
+      ...base3("narc-2", "ten-arogya", "usr-arogya-pharm"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      drugId: "fd-9",
+      drugName: "Morcontin / Vermor 10 mg",
+      scheduleClass: "X_Narcotic",
+      batchNumber: "MOR-07",
+      entryType: "receipt",
+      refNumber: "OPEN-FY26/002",
+      patientOrVendorName: "Medanta Surgicals & Narcotics Agency",
+      openingBalance: 0,
+      qtyIn: 20,
+      qtyOut: 0,
+      closingBalance: 20,
+      makerId: "usr-arogya-pharm",
+      makerName: "Manish Joshi",
+      madeAt: SEED_TS3,
+      checkerStatus: "verified",
+      checkerId: "usr-arogya-pharm2",
+      checkerName: "Ritu Dave",
+      checkedAt: SEED_TS3,
+      checkerNote: "Narcotic vault seal #MV-412 verified"
+    },
+    {
+      ...base3("narc-3", "ten-arogya", "usr-arogya-pharm"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      drugId: "fd-10",
+      drugName: "Fendrop 50 mcg/mL",
+      scheduleClass: "X_Narcotic",
+      batchNumber: "FEN-03",
+      entryType: "receipt",
+      refNumber: "OPEN-FY26/003",
+      patientOrVendorName: "Medanta Surgicals & Narcotics Agency",
+      openingBalance: 0,
+      qtyIn: 12,
+      qtyOut: 0,
+      closingBalance: 12,
+      makerId: "usr-arogya-pharm",
+      makerName: "Manish Joshi",
+      madeAt: SEED_TS3,
+      checkerStatus: "verified",
+      checkerId: "usr-arogya-pharm2",
+      checkerName: "Ritu Dave",
+      checkedAt: SEED_TS3,
+      checkerNote: "Opening narcotic stock matched"
+    },
+    {
+      ...base3("narc-4", "ten-arogya", "usr-arogya-pharm"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      drugId: "fd-3",
+      drugName: "Clavam 625 (Alkem)",
+      scheduleClass: "H1",
+      batchNumber: "CLV-40",
+      entryType: "receipt",
+      refNumber: "OPEN-FY26/004",
+      patientOrVendorName: "Gujarat Pharma Distributors Pvt Ltd",
+      openingBalance: 0,
+      qtyIn: 100,
+      qtyOut: 0,
+      closingBalance: 100,
+      makerId: "usr-arogya-pharm",
+      makerName: "Manish Joshi",
+      madeAt: SEED_TS3,
+      checkerStatus: "verified",
+      checkerId: "usr-arogya-pharm2",
+      checkerName: "Ritu Dave",
+      checkedAt: SEED_TS3,
+      checkerNote: "Schedule H1 antibiotic opening verified"
+    },
+    {
+      ...base3("narc-5", "ten-arogya", "usr-arogya-pharm"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      drugId: "fd-4",
+      drugName: "Azithral 500 (Alembic)",
+      scheduleClass: "H1",
+      batchNumber: "AZT-11",
+      entryType: "receipt",
+      refNumber: "OPEN-FY26/005",
+      patientOrVendorName: "Gujarat Pharma Distributors Pvt Ltd",
+      openingBalance: 0,
+      qtyIn: 25,
+      qtyOut: 0,
+      closingBalance: 25,
+      makerId: "usr-arogya-pharm",
+      makerName: "Manish Joshi",
+      madeAt: SEED_TS3,
+      checkerStatus: "verified",
+      checkerId: "usr-arogya-pharm2",
+      checkerName: "Ritu Dave",
+      checkedAt: SEED_TS3,
+      checkerNote: "Schedule H1 antibiotic opening verified"
+    }
+  ];
+  const vendors = [
+    { ...base3("vnd-1", "ten-arogya"), code: "VND-GPD", name: "Gujarat Pharma Distributors Pvt Ltd", gstin: "24AAACG7812K1Z5", drugLicenseNo: "GJ-AHM-20B/21B-8812", contactPerson: "Bhavesh Patel", phone: "9825011900", email: "orders@gujaratpharma.in", city: "Ahmedabad", paymentTermsDays: 30, isActive: true },
+    { ...base3("vnd-2", "ten-arogya"), code: "VND-MED", name: "Medanta Surgicals & Narcotics Agency", gstin: "24AABCM4410L1Z2", drugLicenseNo: "GJ-AHM-NDPS-409", contactPerson: "Suresh Shah", phone: "9825022900", email: "supply@medantasurgicals.in", city: "Vadodara", paymentTermsDays: 15, isActive: true },
+    { ...base3("vnd-3", "ten-arogya"), code: "VND-DIAG", name: "BioLine Diagnostics Reagents India", gstin: "24AAACB1920P1Z9", drugLicenseNo: "DL-IVD-2026-119", contactPerson: "Kunal Deshmukh", phone: "9825033900", email: "billing@bioline.in", city: "Surat", paymentTermsDays: 45, isActive: true },
+    { ...base3("vnd-4", "ten-surya"), code: "VND-PUN1", name: "Sahyadri Medical Supplies", gstin: "27AAACS9912A1Z1", drugLicenseNo: "MH-PUN-20B-7712", contactPerson: "Amol Kulkarni", phone: "9822088100", email: "sales@sahyadrimed.in", city: "Pune", paymentTermsDays: 30, isActive: true }
+  ];
+  const storeItems = [
+    { ...base3("si-1", "ten-arogya"), code: "PH-AZITH500", name: "Azithral 500 (Alembic)", category: "drug", linkedDrugId: "fd-4", unit: "Tablet", reorderLevel: 100, gstPercent: 12 },
+    { ...base3("si-2", "ten-arogya"), code: "PH-DOLO650", name: "Dolo 650 (Micro Labs)", category: "drug", linkedDrugId: "fd-1", unit: "Tablet", reorderLevel: 200, gstPercent: 12 },
+    { ...base3("si-3", "ten-arogya"), code: "PH-TELMA40", name: "Telma 40 (Glenmark)", category: "drug", linkedDrugId: "fd-5", unit: "Tablet", reorderLevel: 120, gstPercent: 12 },
+    { ...base3("si-4", "ten-arogya"), code: "STR-EDTA-1", name: "BD Vacutainer EDTA 3 mL (Box/100)", category: "lab_reagent", unit: "Box", reorderLevel: 15, gstPercent: 12 },
+    { ...base3("si-5", "ten-arogya"), code: "STR-GLV-1", name: "Nitrile Examination Gloves M (Box/100)", category: "surgical_consumable", unit: "Box", reorderLevel: 20, gstPercent: 12 }
+  ];
+  const indents = [
+    {
+      ...base3("ind-seed-1", "ten-arogya", "usr-arogya-pharm"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      indentNumber: "IND-AHM/2026-27/00001",
+      departmentName: "Pharmacy",
+      requestedByName: "Manish Joshi",
+      status: "submitted",
+      items: [
+        { itemId: "si-1", itemCode: "PH-AZITH500", itemName: "Azithral 500 (Alembic)", requestedQty: 50, approvedQty: 0, issuedQty: 0 }
+      ]
+    }
+  ];
+  const purchaseOrders = [
+    {
+      ...base3("po-seed-1", "ten-arogya", "usr-arogya-store"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      poNumber: "PO-AHM/2026-27/00001",
+      vendorId: "vnd-1",
+      vendorName: "Gujarat Pharma Distributors Pvt Ltd",
+      status: "approved",
+      items: [
+        { itemId: "si-2", itemCode: "PH-DOLO650", itemName: "Dolo 650 (Micro Labs)", qtyOrdered: 300, qtyReceived: 0, unitCostPaise: 140, gstPercent: 12 }
+      ],
+      totalPaise: Math.round(300 * 140 * 1.12),
+      approvedBy: "usr-arogya-admin",
+      approvedByName: "Meera Trivedi",
+      approvedAt: SEED_TS3
+    }
+  ];
+  return {
+    labTestCatalog,
+    labWorkOrders,
+    labReportVersions,
+    labQcEntries,
+    formularyDrugs,
+    stockBatches,
+    pharmacyDispenses: [],
+    pharmacyReturns: [],
+    narcoticRegister,
+    vendors,
+    storeItems,
+    indents,
+    purchaseOrders,
+    grns: [],
+    stockAdjustments: [],
+    stockTakes: []
+  };
+}
+
+// src/api/seedBillingInsurance.ts
+var SEED_TS4 = "2026-04-02T10:00:00.000Z";
+function base4(id, tenantId, createdBy = "usr-arogya-billing") {
+  return {
+    id,
+    tenantId,
+    createdAt: SEED_TS4,
+    createdBy,
+    updatedAt: SEED_TS4,
+    updatedBy: createdBy,
+    version: 1,
+    deletedAt: null
+  };
+}
+function buildStep5SeedData(patients) {
+  const p1 = patients.find((p) => p.id === "pat-arogya-1");
+  const p2 = patients.find((p) => p.id === "pat-arogya-2");
+  const p3 = patients.find((p) => p.id === "pat-arogya-3");
+  const p4 = patients.find((p) => p.id === "pat-arogya-4");
+  const p5 = patients.find((p) => p.id === "pat-arogya-5");
+  const p7 = patients.find((p) => p.id === "pat-arogya-7");
+  const p8 = patients.find((p) => p.id === "pat-arogya-8");
+  const p9 = patients.find((p) => p.id === "pat-arogya-9");
+  const ps1 = patients.find((p) => p.id === "pat-surya-1");
+  const packages = [
+    {
+      ...base4("pkg-del-std", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      code: "PKG-OBG-DEL",
+      name: "Normal Delivery Package (3 Days Stay)",
+      schemeType: "hospital_package",
+      isUnverifiedPlaceholder: false,
+      packagePricePaise: 38e5,
+      gstPercent: 0,
+      stayDaysIncluded: 3,
+      inclusions: [
+        "Labour Room & Delivery Suite Charges",
+        "General Ward / Twin Sharing Bed (3 Days)",
+        "Obstetrician & Duty Paediatrician Visits",
+        "Routine Delivery Consumables & Sutures"
+      ],
+      exclusions: [
+        "Epidural Analgesia Catheter",
+        "Blood Products & Cross-Match",
+        "NICU Stay beyond 24 hours"
+      ],
+      isActive: true
+    },
+    {
+      ...base4("pkg-lap-chole", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      code: "PKG-SURG-LC",
+      name: "Laparoscopic Cholecystectomy Package",
+      schemeType: "hospital_package",
+      isUnverifiedPlaceholder: false,
+      packagePricePaise: 62e5,
+      gstPercent: 0,
+      stayDaysIncluded: 2,
+      inclusions: [
+        "OT Theatre & Laparoscopy Equipment Charges",
+        "Surgeon & Anaesthetist Fees",
+        "Twin Sharing Room (2 Days)"
+      ],
+      exclusions: [
+        "ERCP / CBD Exploration",
+        "Histopathology Biopsy",
+        "ICU Stay or Special Implants"
+      ],
+      isActive: true
+    },
+    {
+      ...base4("pkg-pmjay-ptca", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      code: "PMJAY-MC-014",
+      name: "PTCA Single Stent Package (PM-JAY Placeholder)",
+      schemeType: "pmjay_unverified",
+      isUnverifiedPlaceholder: true,
+      disclaimerNote: "UNVERIFIED PLACEHOLDER \u2014 Verify official NHA HBP 2.2 / PM-JAY tariff & exclusions before clinical billing.",
+      packagePricePaise: 85e5,
+      gstPercent: 0,
+      stayDaysIncluded: 3,
+      inclusions: ["Cath Lab Procedure", "Single DES Stent (Capped)", "Cardiac ICU (3 Days)"],
+      exclusions: ["Additional Stents", "IVUS / FFR Diagnostics", "Post-discharge Medication"],
+      isActive: true
+    },
+    {
+      ...base4("pkg-state-cat", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      code: "STATE-OPH-002",
+      name: "Phaco Cataract Surgery (State Scheme Placeholder)",
+      schemeType: "state_scheme_unverified",
+      isUnverifiedPlaceholder: true,
+      disclaimerNote: "UNVERIFIED PLACEHOLDER \u2014 Verify official State Health Scheme package tariff schedule before live claim.",
+      packagePricePaise: 185e4,
+      gstPercent: 0,
+      stayDaysIncluded: 1,
+      inclusions: ["Daycare OT", "Standard Foldable IOL", "Surgeon Fee"],
+      exclusions: ["Premium Toric / Multifocal IOL", "General Anaesthesia"],
+      isActive: true
+    },
+    {
+      ...base4("pkg-surya-cabg", "ten-surya", "usr-surya-owner"),
+      hospitalId: "hosp-surya-1",
+      code: "PMJAY-CTVS-01",
+      name: "CABG Standard Package (PM-JAY Placeholder)",
+      schemeType: "pmjay_unverified",
+      isUnverifiedPlaceholder: true,
+      disclaimerNote: "UNVERIFIED PLACEHOLDER \u2014 Verify official NHA / State HBP tariff before billing.",
+      packagePricePaise: 135e5,
+      gstPercent: 0,
+      stayDaysIncluded: 7,
+      inclusions: ["OT & Perfusion", "Cardiac ICU 4 Days", "Ward 3 Days"],
+      exclusions: ["IABP Support", "Prolonged Ventilator > 48h"],
+      isActive: true
+    }
+  ];
+  const ipdStays = [
+    {
+      ...base4("stay-ahm-leak-1", "ten-arogya", "usr-arogya-nurse"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      ipdNumber: "IPD-AHM/2026-27/00101",
+      patientId: p2.id,
+      patientName: p2.fullName,
+      patientUhid: p2.uhid,
+      doctorId: "usr-arogya-doc3",
+      doctorName: "Dr. Siddharth Nair",
+      wardName: "Cardiac ICU",
+      bedCode: "AHM-ICU-01",
+      dailyBedRatePaise: 85e4,
+      // ₹8,500/day
+      admissionDate: "2026-04-06",
+      expectedLosDays: 4,
+      // Only 2 bed days billed -> Leak 1 (2 missing days = ₹17,000)
+      administeredDrugs: [
+        {
+          drugName: "Inj Ceftriaxone 1g IV Vial",
+          qtyAdministered: 6,
+          sourceRef: "ipd_mar:IPD-101:ceftriaxone",
+          // Unbilled -> Leak 2
+          unitPricePaise: 18500
+        },
+        {
+          drugName: "Inj Pantoprazole 40mg IV Vial",
+          qtyAdministered: 4,
+          sourceRef: "ipd_mar:IPD-101:panto",
+          // Billed cleanly
+          unitPricePaise: 9500
+        }
+      ],
+      performedProcedures: [
+        {
+          procedureName: "Central Venous Line Insertion",
+          requiredConsumables: [
+            {
+              name: "Triple Lumen CVC Kit + Sterile Drape Pack",
+              qty: 1,
+              sourceRef: "ipd_cons:IPD-101:cvc-kit",
+              // Unbilled -> Leak 3
+              unitPricePaise: 32e4
+            }
+          ]
+        }
+      ],
+      orderedInvestigations: [
+        {
+          testName: "D-Dimer Quantitative",
+          sourceRef: "ipd_inv:IPD-101:ddimer",
+          // Unbilled -> Leak 4
+          unitPricePaise: 14e4
+        },
+        {
+          testName: "Complete Blood Count (CBC)",
+          sourceRef: "ipd_inv:IPD-101:cbc",
+          // Billed cleanly
+          unitPricePaise: 45e3
+        }
+      ],
+      status: "ready_for_discharge"
+    },
+    {
+      ...base4("stay-ahm-clean-2", "ten-arogya", "usr-arogya-nurse"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      ipdNumber: "IPD-AHM/2026-27/00102",
+      patientId: p7.id,
+      patientName: p7.fullName,
+      patientUhid: p7.uhid,
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      wardName: "Sardar General Ward",
+      bedCode: "AHM-GW-01",
+      dailyBedRatePaise: 18e4,
+      admissionDate: "2026-04-08",
+      expectedLosDays: 2,
+      administeredDrugs: [],
+      performedProcedures: [],
+      orderedInvestigations: [
+        {
+          testName: "Liver Function Test (LFT)",
+          sourceRef: "ipd_inv:IPD-102:lft",
+          unitPricePaise: 95e3
+        }
+      ],
+      status: "admitted"
+    }
+  ];
+  const extraCharges = [
+    {
+      ...base4("chg-ipd-101-bed", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: p2.id,
+      sourceRef: "ipd_bed:IPD-AHM/2026-27/00101:d1-2",
+      serviceId: "srv-ten-arogya-40",
+      serviceName: "Cardiac ICU Bed Charges (Days 1-2)",
+      category: "room_bed",
+      doctorId: "usr-arogya-doc3",
+      doctorName: "Dr. Siddharth Nair",
+      priceList: "tpa",
+      quantity: 2,
+      unitPricePaise: 85e4,
+      gstPercent: 0,
+      totalPaise: 17e5,
+      description: "Days 1-2 Cardiac ICU stay (Days 3-4 missed deliberately for leak audit)",
+      status: "billed",
+      billingDocId: "bill-ipd-tpa-1"
+    },
+    {
+      ...base4("chg-ipd-101-panto", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: p2.id,
+      sourceRef: "ipd_mar:IPD-101:panto",
+      serviceId: "srv-ten-arogya-34",
+      serviceName: "Inj Pantoprazole 40mg IV Vial",
+      category: "pharmacy",
+      doctorId: "usr-arogya-doc3",
+      doctorName: "Dr. Siddharth Nair",
+      priceList: "tpa",
+      quantity: 4,
+      unitPricePaise: 9500,
+      gstPercent: 12,
+      totalPaise: 42560,
+      description: "MAR IV drug administration",
+      status: "billed",
+      billingDocId: "bill-ipd-tpa-1"
+    },
+    {
+      ...base4("chg-ipd-101-cbc", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: p2.id,
+      sourceRef: "ipd_inv:IPD-101:cbc",
+      serviceId: "srv-ten-arogya-8",
+      serviceName: "Complete Blood Count (CBC)",
+      category: "laboratory",
+      doctorId: "usr-arogya-doc3",
+      doctorName: "Dr. Siddharth Nair",
+      priceList: "tpa",
+      quantity: 1,
+      unitPricePaise: 45e3,
+      gstPercent: 0,
+      totalPaise: 45e3,
+      description: "IPD Lab Investigation",
+      status: "billed",
+      billingDocId: "bill-ipd-tpa-1"
+    },
+    {
+      ...base4("chg-ipd-102-bed", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: p7.id,
+      sourceRef: "ipd_bed:IPD-AHM/2026-27/00102:d1-2",
+      serviceId: "srv-ten-arogya-37",
+      serviceName: "Sardar General Ward Bed Charges (Days 1-2)",
+      category: "room_bed",
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      priceList: "tpa",
+      quantity: 2,
+      unitPricePaise: 18e4,
+      gstPercent: 0,
+      totalPaise: 36e4,
+      description: "Complete 2-day ward stay billed",
+      status: "billed",
+      billingDocId: "bill-ipd-tpa-2"
+    },
+    {
+      ...base4("chg-ipd-102-lft", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: p7.id,
+      sourceRef: "ipd_inv:IPD-102:lft",
+      serviceId: "srv-ten-arogya-9",
+      serviceName: "Liver Function Test (LFT)",
+      category: "laboratory",
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      priceList: "tpa",
+      quantity: 1,
+      unitPricePaise: 95e3,
+      gstPercent: 0,
+      totalPaise: 95e3,
+      description: "IPD Lab Investigation",
+      status: "billed",
+      billingDocId: "bill-ipd-tpa-2"
+    },
+    {
+      ...base4("chg-opd-unbilled-1", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: p5.id,
+      sourceRef: "opd_consult:seed:p5:01",
+      serviceId: "srv-ten-arogya-1",
+      serviceName: "OPD Consultation \u2014 General Medicine (First Visit)",
+      category: "consultation",
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      priceList: "cash",
+      quantity: 1,
+      unitPricePaise: 6e4,
+      gstPercent: 0,
+      totalPaise: 6e4,
+      description: "OPD visit consultation fee",
+      status: "unbilled"
+    },
+    {
+      ...base4("chg-opd-unbilled-2", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: p5.id,
+      sourceRef: "ord_lab:seed:p5:lipid",
+      serviceId: "srv-ten-arogya-11",
+      serviceName: "Fasting Lipid Profile",
+      category: "laboratory",
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      priceList: "cash",
+      quantity: 1,
+      unitPricePaise: 75e3,
+      gstPercent: 0,
+      totalPaise: 75e3,
+      description: "Lab order Lipid Profile",
+      status: "unbilled"
+    }
+  ];
+  const older35 = new Date(Date.now() - 35 * 864e5).toISOString();
+  const older68 = new Date(Date.now() - 68 * 864e5).toISOString();
+  const billingDocuments = [
+    {
+      ...base4("bill-opd-1", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      billNumber: "OPD-AHM/2026-27/00001",
+      seriesType: "opd",
+      patientId: p1.id,
+      patientName: p1.fullName,
+      patientUhid: p1.uhid,
+      payerClass: "cash",
+      billedAt: "2026-04-04T10:15:00.000Z",
+      dueDate: "2026-04-19",
+      status: "paid",
+      lines: [
+        {
+          id: "bln-s-1",
+          serviceId: "srv-ten-arogya-1",
+          serviceName: "OPD Consultation \u2014 General Medicine (First Visit)",
+          category: "consultation",
+          doctorId: "usr-arogya-doc1",
+          doctorName: "Dr. Kavita Deshmukh",
+          quantity: 1,
+          unitPricePaise: 6e4,
+          discountPaise: 0,
+          gstPercent: 0,
+          taxablePaise: 6e4,
+          gstPaise: 0,
+          lineTotalPaise: 6e4
+        },
+        {
+          id: "bln-s-2",
+          serviceId: "srv-ten-arogya-23",
+          serviceName: "Digital X-Ray Chest PA View",
+          category: "radiology",
+          doctorId: "usr-arogya-doc1",
+          doctorName: "Dr. Kavita Deshmukh",
+          quantity: 1,
+          unitPricePaise: 45e3,
+          discountPaise: 0,
+          gstPercent: 0,
+          taxablePaise: 45e3,
+          gstPaise: 0,
+          lineTotalPaise: 45e3
+        }
+      ],
+      grossPaise: 105e3,
+      discountPaise: 0,
+      taxablePaise: 105e3,
+      gstPaise: 0,
+      netPayablePaise: 105e3,
+      paidPaise: 105e3,
+      refundedPaise: 0,
+      balanceDuePaise: 0,
+      tpaReceivablePaise: 0
+    },
+    {
+      ...base4("bill-pharm-1", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      billNumber: "PHB-AHM/2026-27/00001",
+      seriesType: "pharmacy",
+      patientId: p1.id,
+      patientName: p1.fullName,
+      patientUhid: p1.uhid,
+      payerClass: "cash",
+      billedAt: older35,
+      dueDate: older35.slice(0, 10),
+      status: "issued",
+      lines: [
+        {
+          id: "bln-s-3",
+          serviceId: "drug-clavam",
+          serviceName: "Tab Clavam 625 (Strip of 10)",
+          category: "pharmacy",
+          quantity: 2,
+          unitPricePaise: 24e3,
+          discountPaise: 0,
+          gstPercent: 12,
+          taxablePaise: 48e3,
+          gstPaise: 5760,
+          lineTotalPaise: 53760
+        }
+      ],
+      grossPaise: 48e3,
+      discountPaise: 0,
+      taxablePaise: 48e3,
+      gstPaise: 5760,
+      netPayablePaise: 53760,
+      paidPaise: 0,
+      refundedPaise: 0,
+      balanceDuePaise: 53760,
+      tpaReceivablePaise: 0
+    },
+    {
+      ...base4("bill-corp-1", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      billNumber: "OPD-AHM/2026-27/00002",
+      seriesType: "opd",
+      patientId: p3.id,
+      patientName: p3.fullName,
+      patientUhid: p3.uhid,
+      payerClass: "corporate",
+      billedAt: older68,
+      dueDate: older68.slice(0, 10),
+      status: "issued",
+      lines: [
+        {
+          id: "bln-s-4",
+          serviceId: "srv-ten-arogya-26",
+          serviceName: "CT Scan Brain Plain (Non-Contrast)",
+          category: "radiology",
+          doctorId: "usr-arogya-doc3",
+          doctorName: "Dr. Siddharth Nair",
+          quantity: 1,
+          unitPricePaise: 32e4,
+          discountPaise: 0,
+          gstPercent: 0,
+          taxablePaise: 32e4,
+          gstPaise: 0,
+          lineTotalPaise: 32e4
+        }
+      ],
+      grossPaise: 32e4,
+      discountPaise: 0,
+      taxablePaise: 32e4,
+      gstPaise: 0,
+      netPayablePaise: 32e4,
+      paidPaise: 0,
+      refundedPaise: 0,
+      balanceDuePaise: 32e4,
+      tpaReceivablePaise: 0
+    },
+    {
+      ...base4("bill-ipd-tpa-1", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      billNumber: "IPB-AHM/2026-27/00001",
+      seriesType: "ipd_interim",
+      patientId: p2.id,
+      patientName: p2.fullName,
+      patientUhid: p2.uhid,
+      payerClass: "tpa",
+      billedAt: "2026-04-08T14:00:00.000Z",
+      dueDate: "2026-04-23",
+      status: "issued",
+      lines: [
+        {
+          id: "bln-s-5",
+          chargeId: "chg-ipd-101-bed",
+          serviceId: "srv-ten-arogya-40",
+          serviceName: "Cardiac ICU Bed Charges (Days 1-2)",
+          category: "room_bed",
+          doctorId: "usr-arogya-doc3",
+          doctorName: "Dr. Siddharth Nair",
+          quantity: 2,
+          unitPricePaise: 85e4,
+          discountPaise: 0,
+          gstPercent: 0,
+          taxablePaise: 17e5,
+          gstPaise: 0,
+          lineTotalPaise: 17e5
+        },
+        {
+          id: "bln-s-6",
+          serviceId: "srv-ten-arogya-36",
+          serviceName: "Coronary Angiography (Radial Route)",
+          category: "procedure",
+          doctorId: "usr-arogya-doc3",
+          doctorName: "Dr. Siddharth Nair",
+          quantity: 1,
+          unitPricePaise: 2462440,
+          discountPaise: 0,
+          gstPercent: 0,
+          taxablePaise: 2462440,
+          gstPaise: 0,
+          lineTotalPaise: 2462440
+        },
+        {
+          id: "bln-s-7",
+          chargeId: "chg-ipd-101-panto",
+          serviceId: "srv-ten-arogya-34",
+          serviceName: "Inj Pantoprazole 40mg IV Vial",
+          category: "pharmacy",
+          doctorId: "usr-arogya-doc3",
+          doctorName: "Dr. Siddharth Nair",
+          quantity: 4,
+          unitPricePaise: 9500,
+          discountPaise: 0,
+          gstPercent: 12,
+          taxablePaise: 38e3,
+          gstPaise: 4560,
+          lineTotalPaise: 42560
+        },
+        {
+          id: "bln-s-8",
+          chargeId: "chg-ipd-101-cbc",
+          serviceId: "srv-ten-arogya-8",
+          serviceName: "Complete Blood Count (CBC)",
+          category: "laboratory",
+          doctorId: "usr-arogya-doc3",
+          doctorName: "Dr. Siddharth Nair",
+          quantity: 1,
+          unitPricePaise: 45e3,
+          discountPaise: 0,
+          gstPercent: 0,
+          taxablePaise: 45e3,
+          gstPaise: 0,
+          lineTotalPaise: 45e3
+        }
+      ],
+      grossPaise: 4245440,
+      discountPaise: 0,
+      taxablePaise: 4245440,
+      gstPaise: 4560,
+      netPayablePaise: 425e4,
+      paidPaise: 0,
+      refundedPaise: 0,
+      balanceDuePaise: 425e4,
+      tpaReceivablePaise: 425e4,
+      claimId: "clm-ahm-2"
+    },
+    {
+      ...base4("bill-ipd-tpa-2", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      billNumber: "IPB-AHM/2026-27/00002",
+      seriesType: "ipd_final",
+      patientId: p7.id,
+      patientName: p7.fullName,
+      patientUhid: p7.uhid,
+      payerClass: "tpa",
+      billedAt: "2026-04-09T11:30:00.000Z",
+      dueDate: "2026-04-24",
+      status: "issued",
+      lines: [
+        {
+          id: "bln-s-9",
+          chargeId: "chg-ipd-102-bed",
+          serviceId: "srv-ten-arogya-37",
+          serviceName: "Sardar General Ward Bed Charges (Days 1-2)",
+          category: "room_bed",
+          doctorId: "usr-arogya-doc1",
+          doctorName: "Dr. Kavita Deshmukh",
+          quantity: 2,
+          unitPricePaise: 18e4,
+          discountPaise: 0,
+          gstPercent: 0,
+          taxablePaise: 36e4,
+          gstPaise: 0,
+          lineTotalPaise: 36e4
+        },
+        {
+          id: "bln-s-10",
+          chargeId: "chg-ipd-102-lft",
+          serviceId: "srv-ten-arogya-9",
+          serviceName: "Liver Function Test (LFT)",
+          category: "laboratory",
+          doctorId: "usr-arogya-doc1",
+          doctorName: "Dr. Kavita Deshmukh",
+          quantity: 1,
+          unitPricePaise: 95e3,
+          discountPaise: 0,
+          gstPercent: 0,
+          taxablePaise: 95e3,
+          gstPaise: 0,
+          lineTotalPaise: 95e3
+        },
+        {
+          id: "bln-s-11",
+          serviceId: "srv-ten-arogya-33",
+          serviceName: "Inpatient Medical Management & Ward Procedures",
+          category: "procedure",
+          doctorId: "usr-arogya-doc1",
+          doctorName: "Dr. Kavita Deshmukh",
+          quantity: 1,
+          unitPricePaise: 2385e3,
+          discountPaise: 0,
+          gstPercent: 0,
+          taxablePaise: 2385e3,
+          gstPaise: 0,
+          lineTotalPaise: 2385e3
+        }
+      ],
+      grossPaise: 284e4,
+      discountPaise: 0,
+      taxablePaise: 284e4,
+      gstPaise: 0,
+      netPayablePaise: 284e4,
+      paidPaise: 0,
+      refundedPaise: 0,
+      balanceDuePaise: 284e4,
+      tpaReceivablePaise: 284e4,
+      claimId: "clm-ahm-3"
+    }
+  ];
+  const deposits = [
+    {
+      ...base4("dep-seed-1", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      receiptNumber: "RCPT-AHM/2026-27/00002",
+      patientId: p2.id,
+      patientName: p2.fullName,
+      patientUhid: p2.uhid,
+      originalAmountPaise: 15e5,
+      balanceRemainingPaise: 15e5,
+      mode: "upi",
+      referenceNumber: "UPI4199823110",
+      collectedByName: "Sneha Chawla",
+      collectedAt: "2026-04-06T09:30:00.000Z"
+    }
+  ];
+  const paymentRecords = [
+    {
+      ...base4("pay-seed-1", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      receiptNumber: "RCPT-AHM/2026-27/00001",
+      patientId: p1.id,
+      patientName: p1.fullName,
+      patientUhid: p1.uhid,
+      billId: "bill-opd-1",
+      billNumber: "OPD-AHM/2026-27/00001",
+      kind: "bill_payment",
+      splits: [
+        { mode: "cash", amountPaise: 5e4 },
+        { mode: "upi", amountPaise: 55e3, referenceNumber: "UPI4198221044" }
+      ],
+      totalAmountPaise: 105e3,
+      collectedBy: "usr-arogya-billing",
+      collectedByName: "Sneha Chawla",
+      collectedAt: "2026-04-04T10:20:00.000Z",
+      notes: "Split Cash + UPI settlement at OPD billing counter"
+    },
+    {
+      ...base4("pay-seed-2", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      receiptNumber: "RCPT-AHM/2026-27/00002",
+      patientId: p2.id,
+      patientName: p2.fullName,
+      patientUhid: p2.uhid,
+      kind: "advance_deposit",
+      splits: [{ mode: "upi", amountPaise: 15e5, referenceNumber: "UPI4199823110" }],
+      totalAmountPaise: 15e5,
+      collectedBy: "usr-arogya-billing",
+      collectedByName: "Sneha Chawla",
+      collectedAt: "2026-04-06T09:30:00.000Z",
+      notes: "IPD Advance Security Deposit"
+    }
+  ];
+  const discountRequests = [
+    {
+      ...base4("dsc-seed-1", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: p3.id,
+      patientName: p3.fullName,
+      patientUhid: p3.uhid,
+      grossPaise: 32e4,
+      requestedDiscountPaise: 48e3,
+      discountPercent: 15,
+      reasonCode: "senior_citizen",
+      reasonNote: "Senior citizen corporate hardship waiver requested (>10% needs supervisor)",
+      status: "pending_approval",
+      requestedBy: "usr-arogya-billing",
+      requestedByName: "Sneha Chawla"
+    }
+  ];
+  const refundRequests = [
+    {
+      ...base4("ref-seed-1", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      refundNumber: "REF-AHM/2026-27/00001",
+      patientId: p1.id,
+      patientName: p1.fullName,
+      patientUhid: p1.uhid,
+      billId: "bill-opd-1",
+      billNumber: "OPD-AHM/2026-27/00001",
+      amountPaise: 45e3,
+      mode: "upi",
+      reason: "X-Ray Chest cancelled prior to imaging; awaiting second approver",
+      status: "pending_approval",
+      requestedBy: "usr-arogya-billing",
+      requestedByName: "Sneha Chawla",
+      requestedAt: "2026-04-09T12:00:00.000Z"
+    }
+  ];
+  const creditNotes = [];
+  const cashierClosings = [];
+  const payers = [
+    {
+      ...base4("pyr-medi", "ten-arogya", "usr-arogya-tpa"),
+      code: "MEDI-TPA",
+      name: "Medi Assist India TPA Pvt Ltd",
+      payerType: "tpa",
+      isUnverifiedScheme: false,
+      irdaiRegNo: "IRDAI-TPA-003",
+      contactEmail: "cashless@mediassist.in",
+      tollFree: "1800-419-9493",
+      tatPreAuthHours: 4,
+      tatSettlementDays: 21,
+      requiredChecklistItems: [
+        "Signed Pre-Auth Form",
+        "Aadhaar & TPA E-Card Copy",
+        "Admission Note & Clinical Summary",
+        "Itemised Interim / Final Bill",
+        "Discharge Summary & Lab Reports"
+      ],
+      isActive: true
+    },
+    {
+      ...base4("pyr-star", "ten-arogya", "usr-arogya-tpa"),
+      code: "STAR-HLT",
+      name: "Star Health & Allied Insurance Co.",
+      payerType: "insurer",
+      isUnverifiedScheme: false,
+      irdaiRegNo: "IRDAI-129",
+      contactEmail: "claims@starhealth.in",
+      tollFree: "1800-425-2255",
+      tatPreAuthHours: 3,
+      tatSettlementDays: 15,
+      requiredChecklistItems: [
+        "Star Cashless Pre-Auth Request",
+        "Policy Copy & Photo ID",
+        "Indoor Case Papers & Vitals Chart",
+        "Final Detailed Bill & Pharmacy Breakup"
+      ],
+      isActive: true
+    },
+    {
+      ...base4("pyr-hdfc", "ten-arogya", "usr-arogya-tpa"),
+      code: "HDFC-ERG",
+      name: "HDFC ERGO General Insurance",
+      payerType: "insurer",
+      isUnverifiedScheme: false,
+      irdaiRegNo: "IRDAI-146",
+      contactEmail: "healthclaims@hdfcergo.com",
+      tollFree: "1800-266-0700",
+      tatPreAuthHours: 4,
+      tatSettlementDays: 18,
+      requiredChecklistItems: [
+        "Pre-Auth Form",
+        "KYC & Policy Certificate",
+        "Diagnostic Investigation Reports",
+        "Signed Discharge Summary & Final Bill"
+      ],
+      isActive: true
+    },
+    {
+      ...base4("pyr-pmjay", "ten-arogya", "usr-arogya-tpa"),
+      code: "PMJAY-PH",
+      name: "PM-JAY Ayushman Bharat [UNVERIFIED PLACEHOLDER]",
+      payerType: "pmjay_unverified",
+      isUnverifiedScheme: true,
+      contactEmail: "tms-demo@unverified-placeholder.local",
+      tollFree: "14555",
+      tatPreAuthHours: 6,
+      tatSettlementDays: 30,
+      requiredChecklistItems: [
+        "PM-JAY Beneficiary e-Card (Demo Field)",
+        "Pre-Auth Clinical Photo & Consent",
+        "HBP Package Selection [UNVERIFIED]",
+        "Discharge Summary & Post-Op Photo"
+      ],
+      isActive: true
+    },
+    {
+      ...base4("pyr-state", "ten-arogya", "usr-arogya-tpa"),
+      code: "STATE-MA",
+      name: "State Health Assurance Scheme [UNVERIFIED PLACEHOLDER]",
+      payerType: "state_scheme_unverified",
+      isUnverifiedScheme: true,
+      contactEmail: "state-demo@unverified-placeholder.local",
+      tollFree: "1800-233-1022",
+      tatPreAuthHours: 8,
+      tatSettlementDays: 30,
+      requiredChecklistItems: [
+        "State Scheme Ration / Family Card",
+        "Pre-Auth Clinical Note",
+        "Unverified Scheme Package Declaration"
+      ],
+      isActive: true
+    },
+    {
+      ...base4("pyr-surya-star", "ten-surya", "usr-surya-owner"),
+      code: "STAR-PUN",
+      name: "Star Health Cardiac Care",
+      payerType: "insurer",
+      isUnverifiedScheme: false,
+      irdaiRegNo: "IRDAI-129",
+      contactEmail: "claims@starhealth.in",
+      tollFree: "1800-425-2255",
+      tatPreAuthHours: 3,
+      tatSettlementDays: 15,
+      requiredChecklistItems: ["Pre-Auth Form", "Cath Lab Report", "Final Bill"],
+      isActive: true
+    }
+  ];
+  const insurancePolicies = [
+    {
+      ...base4("pol-ahm-1", "ten-arogya", "usr-arogya-tpa"),
+      patientId: p2.id,
+      patientName: p2.fullName,
+      patientUhid: p2.uhid,
+      payerId: "pyr-medi",
+      payerName: "Medi Assist India TPA Pvt Ltd",
+      policyNumber: "MA-GJ-2026-88412",
+      memberIdCard: "MAID-9920144",
+      sumInsuredPaise: 5e7,
+      // ₹5,00,000
+      balanceAvailablePaise: 465e5,
+      validFrom: "2026-01-01",
+      validTo: "2026-12-31",
+      eligibilityStatus: "verified_eligible",
+      eligibilityCheckedAt: "2026-04-06T09:00:00.000Z",
+      eligibilityRemarks: "Cashless ICU & Cardiology cover verified active."
+    },
+    {
+      ...base4("pol-ahm-2", "ten-arogya", "usr-arogya-tpa"),
+      patientId: p7.id,
+      patientName: p7.fullName,
+      patientUhid: p7.uhid,
+      payerId: "pyr-star",
+      payerName: "Star Health & Allied Insurance Co.",
+      policyNumber: "SH-1122-449081",
+      memberIdCard: "STAR-7741209",
+      sumInsuredPaise: 3e7,
+      // ₹3,00,000
+      balanceAvailablePaise: 3e7,
+      validFrom: "2025-11-01",
+      validTo: "2026-10-31",
+      eligibilityStatus: "verified_eligible",
+      eligibilityCheckedAt: "2026-04-08T10:00:00.000Z",
+      eligibilityRemarks: "Family Floater active; no waiting period."
+    },
+    {
+      ...base4("pol-ahm-3", "ten-arogya", "usr-arogya-tpa"),
+      patientId: p4.id,
+      patientName: p4.fullName,
+      patientUhid: p4.uhid,
+      payerId: "pyr-pmjay",
+      payerName: "PM-JAY Ayushman Bharat [UNVERIFIED PLACEHOLDER]",
+      policyNumber: "PMJAY-GJ-4401928",
+      memberIdCard: "AB-HHID-882190",
+      sumInsuredPaise: 5e7,
+      balanceAvailablePaise: 5e7,
+      validFrom: "2026-01-01",
+      validTo: "2026-12-31",
+      eligibilityStatus: "pending"
+    },
+    {
+      ...base4("pol-ahm-4", "ten-arogya", "usr-arogya-tpa"),
+      patientId: p8.id,
+      patientName: p8.fullName,
+      patientUhid: p8.uhid,
+      payerId: "pyr-hdfc",
+      payerName: "HDFC ERGO General Insurance",
+      policyNumber: "HE-90012-3318",
+      memberIdCard: "HDFC-663210",
+      sumInsuredPaise: 4e7,
+      balanceAvailablePaise: 4e7,
+      validFrom: "2026-01-01",
+      validTo: "2026-12-31",
+      eligibilityStatus: "verified_eligible"
+    },
+    {
+      ...base4("pol-ahm-5", "ten-arogya", "usr-arogya-tpa"),
+      patientId: p9.id,
+      patientName: p9.fullName,
+      patientUhid: p9.uhid,
+      payerId: "pyr-medi",
+      payerName: "Medi Assist India TPA Pvt Ltd",
+      policyNumber: "MA-GJ-2026-77102",
+      memberIdCard: "MAID-5519022",
+      sumInsuredPaise: 3e7,
+      balanceAvailablePaise: 2805e4,
+      validFrom: "2026-01-01",
+      validTo: "2026-12-31",
+      eligibilityStatus: "verified_eligible"
+    },
+    {
+      ...base4("pol-surya-1", "ten-surya", "usr-surya-owner"),
+      patientId: ps1.id,
+      patientName: ps1.fullName,
+      patientUhid: ps1.uhid,
+      payerId: "pyr-surya-star",
+      payerName: "Star Health Cardiac Care",
+      policyNumber: "SH-PUN-88120",
+      memberIdCard: "STAR-PUN-1102",
+      sumInsuredPaise: 5e7,
+      balanceAvailablePaise: 5e7,
+      validFrom: "2026-01-01",
+      validTo: "2026-12-31",
+      eligibilityStatus: "verified_eligible"
+    }
+  ];
+  const insuranceClaims = [
+    {
+      ...base4("clm-ahm-1", "ten-arogya", "usr-arogya-tpa"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      claimNumber: "CLM-AHM/2026-27/00001",
+      patientId: p4.id,
+      patientName: p4.fullName,
+      patientUhid: p4.uhid,
+      policyId: "pol-ahm-3",
+      payerId: "pyr-pmjay",
+      payerName: "PM-JAY Ayushman Bharat [UNVERIFIED PLACEHOLDER]",
+      policyNumber: "PMJAY-GJ-4401928",
+      packageId: "pkg-pmjay-ptca",
+      packageName: "PTCA Single Stent Package (PM-JAY Placeholder)",
+      clinicalSummaryForClaim: "Acute coronary syndrome evaluated for single-vessel PTCA; provisional PM-JAY placeholder tariff.",
+      estimatedAmountPaise: 85e5,
+      preAuthApprovedPaise: 0,
+      claimedAmountPaise: 0,
+      approvedAmountPaise: 0,
+      settledAmountPaise: 0,
+      deductionDisallowedPaise: 0,
+      tdsPaise: 0,
+      status: "pre_auth_requested",
+      checklist: [
+        { id: "chk-1", label: "PM-JAY Beneficiary e-Card (Demo Field)", mandatory: true, uploaded: true, documentRef: "PMJ-ECARD-441", uploadedAt: SEED_TS4 },
+        { id: "chk-2", label: "Pre-Auth Clinical Photo & Consent", mandatory: true, uploaded: true, documentRef: "PMJ-CONS-441", uploadedAt: SEED_TS4 },
+        { id: "chk-3", label: "HBP Package Selection [UNVERIFIED]", mandatory: true, uploaded: true, documentRef: "PMJ-HBP-014", uploadedAt: SEED_TS4 },
+        { id: "chk-4", label: "Discharge Summary & Post-Op Photo", mandatory: true, uploaded: false }
+      ],
+      completenessScore: 75,
+      enhancements: [],
+      preAuthRequestedAt: "2026-04-09T09:00:00.000Z",
+      reconciledToBill: false
+    },
+    {
+      ...base4("clm-ahm-2", "ten-arogya", "usr-arogya-tpa"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      claimNumber: "CLM-AHM/2026-27/00002",
+      patientId: p2.id,
+      patientName: p2.fullName,
+      patientUhid: p2.uhid,
+      policyId: "pol-ahm-1",
+      payerId: "pyr-medi",
+      payerName: "Medi Assist India TPA Pvt Ltd",
+      policyNumber: "MA-GJ-2026-88412",
+      billId: "bill-ipd-tpa-1",
+      billNumber: "IPB-AHM/2026-27/00001",
+      clinicalSummaryForClaim: "Unstable angina \u2014 Cardiac ICU admission and radial coronary angiography.",
+      estimatedAmountPaise: 35e5,
+      preAuthApprovedPaise: 35e5,
+      claimedAmountPaise: 425e4,
+      approvedAmountPaise: 0,
+      settledAmountPaise: 0,
+      deductionDisallowedPaise: 0,
+      tdsPaise: 0,
+      status: "pre_auth_approved",
+      checklist: [
+        { id: "chk-1", label: "Signed Pre-Auth Form", mandatory: true, uploaded: true, documentRef: "MA-PA-101", uploadedAt: SEED_TS4 },
+        { id: "chk-2", label: "Aadhaar & TPA E-Card Copy", mandatory: true, uploaded: true, documentRef: "MA-KYC-101", uploadedAt: SEED_TS4 },
+        { id: "chk-3", label: "Admission Note & Clinical Summary", mandatory: true, uploaded: true, documentRef: "MA-ADM-101", uploadedAt: SEED_TS4 },
+        { id: "chk-4", label: "Itemised Interim / Final Bill", mandatory: true, uploaded: true, documentRef: "IPB-00001", uploadedAt: SEED_TS4 },
+        { id: "chk-5", label: "Discharge Summary & Lab Reports", mandatory: true, uploaded: false }
+      ],
+      completenessScore: 80,
+      enhancements: [
+        {
+          id: "enh-seed-1",
+          requestedAt: "2026-04-08T15:30:00.000Z",
+          requestedAmountPaise: 15e5,
+          clinicalJustification: "Extended ICU stay + radial angiography monitoring beyond initial 2 days.",
+          status: "requested"
+        }
+      ],
+      preAuthRequestedAt: "2026-04-06T10:00:00.000Z",
+      preAuthApprovedAt: "2026-04-06T13:30:00.000Z",
+      reconciledToBill: false
+    },
+    {
+      ...base4("clm-ahm-3", "ten-arogya", "usr-arogya-tpa"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      claimNumber: "CLM-AHM/2026-27/00003",
+      patientId: p7.id,
+      patientName: p7.fullName,
+      patientUhid: p7.uhid,
+      policyId: "pol-ahm-2",
+      payerId: "pyr-star",
+      payerName: "Star Health & Allied Insurance Co.",
+      policyNumber: "SH-1122-449081",
+      billId: "bill-ipd-tpa-2",
+      billNumber: "IPB-AHM/2026-27/00002",
+      clinicalSummaryForClaim: "Acute viral hepatitis & dehydration managed in General Ward (2 days).",
+      estimatedAmountPaise: 284e4,
+      preAuthApprovedPaise: 284e4,
+      claimedAmountPaise: 284e4,
+      approvedAmountPaise: 272e4,
+      settledAmountPaise: 0,
+      deductionDisallowedPaise: 0,
+      tdsPaise: 0,
+      status: "claim_approved",
+      checklist: [
+        { id: "chk-1", label: "Star Cashless Pre-Auth Request", mandatory: true, uploaded: true, documentRef: "ST-PA-301", uploadedAt: SEED_TS4 },
+        { id: "chk-2", label: "Policy Copy & Photo ID", mandatory: true, uploaded: true, documentRef: "ST-KYC-301", uploadedAt: SEED_TS4 },
+        { id: "chk-3", label: "Indoor Case Papers & Vitals Chart", mandatory: true, uploaded: true, documentRef: "ST-ICP-301", uploadedAt: SEED_TS4 },
+        { id: "chk-4", label: "Final Detailed Bill & Pharmacy Breakup", mandatory: true, uploaded: true, documentRef: "IPB-00002", uploadedAt: SEED_TS4 }
+      ],
+      completenessScore: 100,
+      enhancements: [],
+      preAuthRequestedAt: "2026-04-08T10:00:00.000Z",
+      preAuthApprovedAt: "2026-04-08T12:15:00.000Z",
+      submittedAt: "2026-04-09T12:00:00.000Z",
+      reconciledToBill: false
+    },
+    {
+      ...base4("clm-ahm-4", "ten-arogya", "usr-arogya-tpa"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      claimNumber: "CLM-AHM/2026-27/00004",
+      patientId: p8.id,
+      patientName: p8.fullName,
+      patientUhid: p8.uhid,
+      policyId: "pol-ahm-4",
+      payerId: "pyr-hdfc",
+      payerName: "HDFC ERGO General Insurance",
+      policyNumber: "HE-90012-3318",
+      clinicalSummaryForClaim: "Daycare arthroscopic lavage.",
+      estimatedAmountPaise: 24e5,
+      preAuthApprovedPaise: 22e5,
+      claimedAmountPaise: 22e5,
+      approvedAmountPaise: 0,
+      settledAmountPaise: 0,
+      deductionDisallowedPaise: 0,
+      tdsPaise: 0,
+      status: "rejected",
+      checklist: [
+        { id: "chk-1", label: "Pre-Auth Form", mandatory: true, uploaded: true },
+        { id: "chk-2", label: "KYC & Policy Certificate", mandatory: true, uploaded: true },
+        { id: "chk-3", label: "Diagnostic Investigation Reports", mandatory: true, uploaded: false },
+        { id: "chk-4", label: "Signed Discharge Summary & Final Bill", mandatory: true, uploaded: true }
+      ],
+      completenessScore: 75,
+      enhancements: [],
+      rejectionReasonCode: "insufficient_documents",
+      rejectionRemarks: "Missing MRI pre-op film & surgeon operative notes within query TAT.",
+      reconciledToBill: false
+    },
+    {
+      ...base4("clm-ahm-5", "ten-arogya", "usr-arogya-tpa"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      claimNumber: "CLM-AHM/2026-27/00005",
+      patientId: p9.id,
+      patientName: p9.fullName,
+      patientUhid: p9.uhid,
+      policyId: "pol-ahm-5",
+      payerId: "pyr-medi",
+      payerName: "Medi Assist India TPA Pvt Ltd",
+      policyNumber: "MA-GJ-2026-77102",
+      clinicalSummaryForClaim: "Laparoscopic appendicectomy.",
+      estimatedAmountPaise: 22e5,
+      preAuthApprovedPaise: 22e5,
+      claimedAmountPaise: 2295e3,
+      approvedAmountPaise: 2145e3,
+      settledAmountPaise: 195e4,
+      deductionDisallowedPaise: 15e4,
+      tdsPaise: 195e3,
+      status: "settled",
+      checklist: [
+        { id: "chk-1", label: "Signed Pre-Auth Form", mandatory: true, uploaded: true },
+        { id: "chk-2", label: "Aadhaar & TPA E-Card Copy", mandatory: true, uploaded: true },
+        { id: "chk-3", label: "Admission Note & Clinical Summary", mandatory: true, uploaded: true },
+        { id: "chk-4", label: "Itemised Interim / Final Bill", mandatory: true, uploaded: true },
+        { id: "chk-5", label: "Discharge Summary & Lab Reports", mandatory: true, uploaded: true }
+      ],
+      completenessScore: 100,
+      enhancements: [],
+      settledAt: "2026-04-05T16:00:00.000Z",
+      settlementUtr: "NEFT99201445",
+      reconciledToBill: true
+    }
+  ];
+  return {
+    extraCharges,
+    packages,
+    ipdStays,
+    billingDocuments,
+    deposits,
+    paymentRecords,
+    discountRequests,
+    refundRequests,
+    creditNotes,
+    cashierClosings,
+    payers,
+    insurancePolicies,
+    insuranceClaims
+  };
+}
+
+// src/api/seedIpdNursing.ts
+var SEED_TS5 = "2026-04-08T09:00:00.000Z";
+function base5(id, tenantId, createdBy = "usr-arogya-nurse") {
+  return {
+    id,
+    tenantId,
+    createdAt: SEED_TS5,
+    createdBy,
+    updatedAt: SEED_TS5,
+    updatedBy: createdBy,
+    version: 1,
+    deletedAt: null
+  };
+}
+function buildClearances(admissionId, tenantId, isInsurance, preCleared = []) {
+  const defs = [
+    { dept: "doctor_summary", label: "Doctor & Discharge Summary", role: "doctor" },
+    { dept: "pharmacy_returns", label: "Pharmacy Returns & Pending Indents", role: "pharmacist" },
+    { dept: "lab_dues", label: "Laboratory Reports & Dues", role: "lab_tech" },
+    { dept: "billing_final", label: "Final Billing & Settlement", role: "billing" },
+    { dept: "nursing", label: "Nursing Handover & IV Removal", role: "nurse" },
+    { dept: "insurance_approval", label: "Insurance / TPA Final Approval", role: "tpa_desk" },
+    { dept: "housekeeping", label: "Housekeeping & Bed Sanitisation", role: "nurse" }
+  ];
+  return defs.map((d) => {
+    const isIns = d.dept === "insurance_approval";
+    const done = preCleared.includes(d.dept) || isIns && !isInsurance;
+    return {
+      ...base5(`clr-${admissionId}-${d.dept}`, tenantId),
+      admissionId,
+      department: d.dept,
+      departmentLabel: d.label,
+      ownerRoleCode: d.role,
+      mandatory: isIns ? isInsurance : true,
+      status: done ? "cleared" : "pending",
+      startedAt: SEED_TS5,
+      clearedAt: done ? "2026-04-09T10:30:00.000Z" : void 0,
+      clearedByName: done ? isIns && !isInsurance ? "System (Self-Pay N/A)" : "Department Duty Officer" : void 0
+    };
+  });
+}
+function buildStep6SeedData(patients) {
+  const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  const p2 = patients.find((p) => p.id === "pat-arogya-2");
+  const p3 = patients.find((p) => p.id === "pat-arogya-3");
+  const p4 = patients.find((p) => p.id === "pat-arogya-4");
+  const p5 = patients.find((p) => p.id === "pat-arogya-5");
+  const p7 = patients.find((p) => p.id === "pat-arogya-7");
+  const ps1 = patients.find((p) => p.id === "pat-surya-1");
+  const ipdAdmissions = [
+    {
+      ...base5("adm-ahm-101", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      ipdNumber: "IPD-AHM/2026-27/00101",
+      patientId: p2.id,
+      patientName: p2.fullName,
+      patientUhid: p2.uhid,
+      bedId: "bed-ahm-icu-1",
+      bedCode: "AHM-ICU-01",
+      wardName: "Cardiac ICU",
+      wardType: "icu",
+      admittingDoctorId: "usr-arogya-doc3",
+      admittingDoctorName: "Dr. Siddharth Nair",
+      departmentName: "Cardiology",
+      admissionDiagnosis: "Unstable Angina / Post-Angiography Observation",
+      payerClass: p2.payerClass,
+      depositAmountPaise: 15e5,
+      estimatedCostPaise: 45e5,
+      consentSigned: true,
+      attendantName: "Ramesh Parmar",
+      attendantMobile: "9825044112",
+      attendantRelation: "Spouse",
+      isMlc: false,
+      isInsurance: true,
+      policyNumber: "MA-GJ-2026-88412",
+      tpaName: "Medi Assist India TPA Pvt Ltd",
+      vitalsFrequencyMinutes: 120,
+      status: "discharge_planned",
+      admittedAt: "2026-04-06T09:15:00.000Z",
+      dischargePlannedAt: "2026-04-09T09:00:00.000Z",
+      accruedDates: ["2026-04-06", "2026-04-07"]
+    },
+    {
+      ...base5("adm-ahm-102", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      ipdNumber: "IPD-AHM/2026-27/00102",
+      patientId: p7.id,
+      patientName: p7.fullName,
+      patientUhid: p7.uhid,
+      bedId: "bed-ahm-gw-1",
+      bedCode: "AHM-GW-01",
+      wardName: "Sardar General Ward",
+      wardType: "general",
+      admittingDoctorId: "usr-arogya-doc1",
+      admittingDoctorName: "Dr. Kavita Deshmukh",
+      departmentName: "General Medicine",
+      admissionDiagnosis: "Acute Viral Hepatitis & Dehydration",
+      payerClass: p7.payerClass,
+      depositAmountPaise: 5e5,
+      estimatedCostPaise: 28e5,
+      consentSigned: true,
+      attendantName: "Meena Chavda",
+      attendantMobile: "9825066331",
+      attendantRelation: "Wife",
+      isMlc: false,
+      isInsurance: true,
+      policyNumber: "SH-1122-449081",
+      tpaName: "Star Health & Allied Insurance Co.",
+      vitalsFrequencyMinutes: 240,
+      status: "clearances_pending",
+      admittedAt: "2026-04-08T10:00:00.000Z",
+      dischargePlannedAt: "2026-04-09T11:00:00.000Z",
+      accruedDates: ["2026-04-08", "2026-04-09"]
+    },
+    {
+      ...base5("adm-ahm-103", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      ipdNumber: "IPD-AHM/2026-27/00103",
+      patientId: p5.id,
+      patientName: p5.fullName,
+      patientUhid: p5.uhid,
+      bedId: "bed-ahm-gw-2",
+      bedCode: "AHM-GW-02",
+      wardName: "Sardar General Ward",
+      wardType: "general",
+      admittingDoctorId: "usr-arogya-doc1",
+      admittingDoctorName: "Dr. Kavita Deshmukh",
+      departmentName: "General Medicine",
+      admissionDiagnosis: "Community Acquired Pneumonia / DVT Prophylaxis",
+      payerClass: p5.payerClass,
+      depositAmountPaise: 8e5,
+      estimatedCostPaise: 22e5,
+      consentSigned: true,
+      attendantName: "Suresh Dave",
+      attendantMobile: "9825088771",
+      attendantRelation: "Brother",
+      isMlc: false,
+      isInsurance: false,
+      vitalsFrequencyMinutes: 180,
+      status: "under_treatment",
+      admittedAt: "2026-04-08T16:30:00.000Z",
+      accruedDates: ["2026-04-08"]
+    },
+    {
+      ...base5("adm-ahm-104", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      ipdNumber: "IPD-AHM/2026-27/00104",
+      patientId: p4.id,
+      patientName: p4.fullName,
+      patientUhid: p4.uhid,
+      bedId: "bed-ahm-gw-3",
+      bedCode: "AHM-GW-03",
+      wardName: "Sardar General Ward",
+      wardType: "general",
+      admittingDoctorId: "usr-arogya-doc3",
+      admittingDoctorName: "Dr. Siddharth Nair",
+      departmentName: "Cardiology",
+      admissionDiagnosis: "Controlled Atrial Fibrillation Evaluation",
+      payerClass: p4.payerClass,
+      depositAmountPaise: 0,
+      estimatedCostPaise: 35e5,
+      consentSigned: true,
+      attendantName: "Prakash Jadeja",
+      attendantMobile: "9825033991",
+      attendantRelation: "Son",
+      isMlc: false,
+      isInsurance: true,
+      policyNumber: "PMJAY-GJ-4401928",
+      tpaName: "PM-JAY Ayushman Bharat [UNVERIFIED PLACEHOLDER]",
+      vitalsFrequencyMinutes: 240,
+      status: "admitted",
+      admittedAt: "2026-04-09T08:00:00.000Z",
+      accruedDates: ["2026-04-09"]
+    },
+    {
+      ...base5("adm-ahm-105", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      ipdNumber: "IPD-AHM/2026-27/00105",
+      patientId: p3.id,
+      patientName: p3.fullName,
+      patientUhid: p3.uhid,
+      bedId: "bed-ahm-icu-2",
+      bedCode: "AHM-ICU-02",
+      wardName: "Cardiac ICU",
+      wardType: "icu",
+      admittingDoctorId: "usr-arogya-doc4",
+      admittingDoctorName: "Dr. Vikramjeet Gill",
+      departmentName: "Orthopaedics",
+      admissionDiagnosis: "Road Traffic Accident \u2014 Mild Head Injury & Clavicle Fracture",
+      payerClass: p3.payerClass,
+      depositAmountPaise: 2e6,
+      estimatedCostPaise: 65e5,
+      consentSigned: true,
+      attendantName: "Nitin Modi",
+      attendantMobile: "9825019283",
+      attendantRelation: "Son",
+      isMlc: true,
+      mlcNumber: "MLC-AHM-2026-0419",
+      policeStation: "Navrangpura Police Station",
+      isInsurance: false,
+      vitalsFrequencyMinutes: 60,
+      status: "under_treatment",
+      admittedAt: "2026-04-09T04:15:00.000Z",
+      accruedDates: ["2026-04-09"]
+    },
+    {
+      ...base5("adm-pun-1", "ten-surya", "usr-surya-owner"),
+      hospitalId: "hosp-surya-1",
+      branchId: "br-pun",
+      ipdNumber: "IPD-PUN/2026-27/00001",
+      patientId: ps1.id,
+      patientName: ps1.fullName,
+      patientUhid: ps1.uhid,
+      bedId: "bed-pun-icu-1",
+      bedCode: "PUN-CCU-01",
+      wardName: "Surya Coronary Care Unit",
+      wardType: "icu",
+      admittingDoctorId: "usr-surya-owner",
+      admittingDoctorName: "Dr. Arvind Kulkarni",
+      departmentName: "Interventional Cardiology",
+      admissionDiagnosis: "Post-PTCA Monitoring",
+      payerClass: ps1.payerClass,
+      depositAmountPaise: 25e5,
+      estimatedCostPaise: 12e6,
+      consentSigned: true,
+      attendantName: "Sneha Deshpande",
+      attendantMobile: "9822012345",
+      attendantRelation: "Spouse",
+      isMlc: false,
+      isInsurance: true,
+      policyNumber: "SH-PUN-88120",
+      tpaName: "Star Health Cardiac Care",
+      vitalsFrequencyMinutes: 120,
+      status: "under_treatment",
+      admittedAt: "2026-04-09T07:00:00.000Z",
+      accruedDates: ["2026-04-09"]
+    }
+  ];
+  const bedTransfers = [
+    {
+      ...base5("trf-seed-1", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      admissionId: "adm-ahm-101",
+      ipdNumber: "IPD-AHM/2026-27/00101",
+      patientName: p2.fullName,
+      fromBedId: "bed-ahm-icu-1",
+      fromBedCode: "AHM-ICU-01",
+      toBedId: "bed-ahm-gw-5",
+      toBedCode: "AHM-GW-05",
+      toWardName: "Sardar General Ward",
+      reason: "Haemodynamically stable post-angiography; step-down from Cardiac ICU to General Ward",
+      status: "pending_approval",
+      requestedBy: "usr-arogya-nurse",
+      requestedByName: "Sister Lincy Thomas",
+      requestedAt: "2026-04-09T11:15:00.000Z"
+    }
+  ];
+  const ipdRoundNotes = [
+    {
+      ...base5("rnd-seed-1", "ten-arogya", "usr-arogya-doc3"),
+      admissionId: "adm-ahm-101",
+      patientId: p2.id,
+      doctorId: "usr-arogya-doc3",
+      doctorName: "Dr. Siddharth Nair",
+      roundAt: "2026-04-09T08:30:00.000Z",
+      progressNote: "Chest pain resolved. Radial puncture site clean, no haematoma. ECG stable.",
+      clinicalOrdersText: "Continue dual antiplatelet therapy; step down to General Ward.",
+      dietInstruction: "Low-salt cardiac soft diet",
+      planForDay: "Plan discharge tomorrow pending final TPA approval."
+    },
+    {
+      ...base5("rnd-seed-2", "ten-arogya", "usr-arogya-doc1"),
+      admissionId: "adm-ahm-103",
+      patientId: p5.id,
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      roundAt: "2026-04-09T09:15:00.000Z",
+      progressNote: "Afebrile overnight. Air entry improved bilaterally; SpO2 97% on room air.",
+      clinicalOrdersText: "Continue IV Ceftriaxone & DVT prophylaxis Heparin SC.",
+      dietInstruction: "High protein soft diet, oral fluids encouraged",
+      planForDay: "Monitor CBC & CRP; plan oral switch tomorrow."
+    }
+  ];
+  const nursingCarePlans = [
+    {
+      ...base5("ncp-seed-1", "ten-arogya"),
+      admissionId: "adm-ahm-105",
+      patientId: p3.id,
+      nursingDiagnosis: "Acute pain & fall risk secondary to clavicle fracture and post-RTA agitation",
+      goal: "Pain score <= 3/10; zero inpatient fall events",
+      interventions: "Keep all 4 bed rails elevated; neuro-vitals q1h; arm sling immobilisation check",
+      frequencyMinutes: 60,
+      status: "active",
+      authoredByName: "Sister Lincy Thomas"
+    }
+  ];
+  const ipdVitalsIo = [
+    {
+      ...base5("vio-seed-1", "ten-arogya"),
+      admissionId: "adm-ahm-101",
+      patientId: p2.id,
+      recordedAt: "2026-04-09T08:00:00.000Z",
+      bpSystolic: 124,
+      bpDiastolic: 78,
+      pulse: 74,
+      tempCelsius: 36.8,
+      spo2: 98,
+      respRate: 16,
+      intakeOralMl: 650,
+      intakeIvMl: 500,
+      outputUrineMl: 920,
+      outputDrainMl: 0,
+      netFluidBalanceMl: 230,
+      notes: "Radial band removed; distal pulse 2+",
+      recordedByName: "Sister Lincy Thomas"
+    },
+    {
+      ...base5("vio-seed-2", "ten-arogya"),
+      admissionId: "adm-ahm-103",
+      patientId: p5.id,
+      recordedAt: "2026-04-09T07:30:00.000Z",
+      bpSystolic: 118,
+      bpDiastolic: 74,
+      pulse: 82,
+      tempCelsius: 37.1,
+      spo2: 97,
+      respRate: 18,
+      intakeOralMl: 800,
+      intakeIvMl: 1e3,
+      outputUrineMl: 1450,
+      outputDrainMl: 0,
+      netFluidBalanceMl: 350,
+      recordedByName: "Sister Lincy Thomas"
+    }
+  ];
+  const marSchedules = [
+    {
+      ...base5("mar-seed-1", "ten-arogya", "usr-arogya-doc1"),
+      admissionId: "adm-ahm-103",
+      patientId: p5.id,
+      drugName: "Inj Heparin Sodium 5000 IU (High-Alert Anticoagulant)",
+      dose: "5000 IU",
+      route: "SC",
+      frequencyLabel: "BD (12-hourly)",
+      scheduledTimes: ["08:00", "20:00"],
+      isHighRisk: true,
+      unitPricePaise: 22e3,
+      orderedByName: "Dr. Kavita Deshmukh",
+      isActive: true
+    },
+    {
+      ...base5("mar-seed-2", "ten-arogya", "usr-arogya-doc1"),
+      admissionId: "adm-ahm-103",
+      patientId: p5.id,
+      drugName: "Inj Ceftriaxone 1g IV",
+      dose: "1g",
+      route: "IV",
+      frequencyLabel: "BD",
+      scheduledTimes: ["08:00", "20:00"],
+      isHighRisk: false,
+      unitPricePaise: 18500,
+      orderedByName: "Dr. Kavita Deshmukh",
+      isActive: true
+    },
+    {
+      ...base5("mar-seed-3", "ten-arogya", "usr-arogya-doc3"),
+      admissionId: "adm-ahm-101",
+      patientId: p2.id,
+      drugName: "Tab Clopidogrel 75mg",
+      dose: "75 mg",
+      route: "PO",
+      frequencyLabel: "OD",
+      scheduledTimes: ["09:00"],
+      isHighRisk: false,
+      unitPricePaise: 4500,
+      orderedByName: "Dr. Siddharth Nair",
+      isActive: true
+    }
+  ];
+  const marAdminRecords = [
+    {
+      ...base5("mrec-seed-1", "ten-arogya"),
+      admissionId: "adm-ahm-103",
+      scheduleId: "mar-seed-2",
+      patientId: p5.id,
+      drugName: "Inj Ceftriaxone 1g IV",
+      dose: "1g",
+      route: "IV",
+      scheduledDate: today,
+      scheduledTime: "08:00",
+      doseKey: `mar-seed-2:${today}:08:00`,
+      outcome: "given",
+      isHighRisk: false,
+      administeredById: "usr-arogya-nurse",
+      administeredByName: "Sister Lincy Thomas",
+      administeredAt: `${today}T08:05:00.000Z`
+    }
+  ];
+  const nursingRiskAssessments = [
+    {
+      ...base5("rsk-seed-1", "ten-arogya"),
+      admissionId: "adm-ahm-105",
+      patientId: p3.id,
+      assessedAt: "2026-04-09T06:00:00.000Z",
+      fallRiskScore: 65,
+      fallRiskBand: "high",
+      pressureInjuryScore: 14,
+      pressureInjuryBand: "moderate",
+      precautions: "High Fall Risk: Bed rails up, call bell in reach, assisted ambulation only.",
+      assessedByName: "Sister Lincy Thomas"
+    }
+  ];
+  const sbarHandovers = [
+    {
+      ...base5("sbar-seed-1", "ten-arogya"),
+      admissionId: "adm-ahm-105",
+      branchId: "br-ahm",
+      patientName: p3.fullName,
+      bedCode: "AHM-ICU-02",
+      shiftLabel: "Morning",
+      situation: "61M post-RTA MLC admission in ICU-02 with clavicle fracture & mild concussion.",
+      background: "Admitted 04:15 AM; CT Brain plain negative for bleed.",
+      assessment: "GCS 15/15, vitals stable, high fall risk score 65.",
+      recommendation: "Continue q1h neuro-vitals and Orthopaedic review at 11:00 AM.",
+      handedOverBy: "usr-arogya-nurse",
+      handedOverByName: "Sister Lincy Thomas",
+      handedOverAt: "2026-04-09T07:00:00.000Z"
+    }
+  ];
+  const dischargeClearances = [
+    ...buildClearances("adm-ahm-101", "ten-arogya", true, ["nursing", "lab_dues"]),
+    ...buildClearances("adm-ahm-102", "ten-arogya", true, [
+      "doctor_summary",
+      "pharmacy_returns",
+      "lab_dues",
+      "billing_final",
+      "nursing",
+      "insurance_approval"
+    ]),
+    // Only housekeeping pending -> ready to test blocking & completion!
+    ...buildClearances("adm-ahm-103", "ten-arogya", false, []),
+    ...buildClearances("adm-ahm-104", "ten-arogya", true, []),
+    ...buildClearances("adm-ahm-105", "ten-arogya", false, []),
+    ...buildClearances("adm-pun-1", "ten-surya", true, [])
+  ];
+  const dischargeSummaries = [
+    {
+      ...base5("dsum-seed-102", "ten-arogya", "usr-arogya-doc1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      admissionId: "adm-ahm-102",
+      ipdNumber: "IPD-AHM/2026-27/00102",
+      patientId: p7.id,
+      patientName: p7.fullName,
+      patientUhid: p7.uhid,
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      dischargeType: "routine",
+      diagnosisSummary: "Acute Viral Hepatitis A (Recovering)",
+      hospitalCourse: "Managed conservatively with IV hydration, antiemetics, and liver-supportive nutrition. Transaminases trending down.",
+      proceduresDone: "None",
+      conditionAtDischarge: "Afebrile, tolerating oral diet well, haemodynamically stable.",
+      takeHomeRx: [
+        {
+          drugName: "Tab Ursodeoxycholic Acid 300mg",
+          dose: "300 mg",
+          frequency: "1-0-1 (BD)",
+          durationDays: 14,
+          instructions: "After meals"
+        },
+        {
+          drugName: "Tab Pantoprazole 40mg",
+          dose: "40 mg",
+          frequency: "1-0-0 (OD)",
+          durationDays: 14,
+          instructions: "Before breakfast"
+        }
+      ],
+      advice: "Avoid hepatotoxic drugs and fatty foods. Review with repeat LFT.",
+      followUpDate: "2026-04-16",
+      status: "signed",
+      signedBy: "usr-arogya-doc1",
+      signedByName: "Dr. Kavita Deshmukh",
+      signedAt: "2026-04-09T10:30:00.000Z"
+    }
+  ];
+  return {
+    ipdAdmissions,
+    bedTransfers,
+    ipdRoundNotes,
+    nursingCarePlans,
+    ipdVitalsIo,
+    marSchedules,
+    marAdminRecords,
+    nursingRiskAssessments,
+    sbarHandovers,
+    dischargeClearances,
+    dischargeSummaries
+  };
+}
+
+// src/utils/news2.ts
+function scoreRespirationRate(rr) {
+  if (rr <= 8) return 3;
+  if (rr <= 11) return 1;
+  if (rr <= 20) return 0;
+  if (rr <= 24) return 2;
+  return 3;
+}
+function scoreSpo2(spo2, isScale2, onSupplementalO2) {
+  if (!isScale2) {
+    if (spo2 <= 91) return 3;
+    if (spo2 <= 93) return 2;
+    if (spo2 <= 95) return 1;
+    return 0;
+  }
+  if (spo2 <= 83) return 3;
+  if (spo2 <= 85) return 2;
+  if (spo2 <= 87) return 1;
+  if (spo2 <= 92) return 0;
+  if (!onSupplementalO2) return 0;
+  if (spo2 <= 94) return 1;
+  if (spo2 <= 96) return 2;
+  return 3;
+}
+function scoreSystolicBp(sbp) {
+  if (sbp <= 90) return 3;
+  if (sbp <= 100) return 2;
+  if (sbp <= 110) return 1;
+  if (sbp <= 219) return 0;
+  return 3;
+}
+function scoreHeartRate(hr) {
+  if (hr <= 40) return 3;
+  if (hr <= 50) return 1;
+  if (hr <= 90) return 0;
+  if (hr <= 110) return 1;
+  if (hr <= 130) return 2;
+  return 3;
+}
+function scoreConsciousness(avpu) {
+  return avpu === "A" ? 0 : 3;
+}
+function scoreTemperature(tempC) {
+  if (tempC <= 35) return 3;
+  if (tempC <= 36) return 1;
+  if (tempC <= 38) return 0;
+  if (tempC <= 39) return 1;
+  return 2;
+}
+function calculateNews2(input) {
+  const componentScores = {
+    respirationRate: scoreRespirationRate(input.respirationRate),
+    spo2: scoreSpo2(input.spo2, input.isHypercapnicScale2, input.onSupplementalO2),
+    airOrO2: input.onSupplementalO2 ? 2 : 0,
+    systolicBp: scoreSystolicBp(input.systolicBp),
+    heartRate: scoreHeartRate(input.heartRate),
+    consciousness: scoreConsciousness(input.consciousness),
+    temperature: scoreTemperature(input.tempCelsius)
+  };
+  const totalScore = componentScores.respirationRate + componentScores.spo2 + componentScores.airOrO2 + componentScores.systolicBp + componentScores.heartRate + componentScores.consciousness + componentScores.temperature;
+  const hasExtremeSingleParam = Object.values(componentScores).some((v) => v === 3);
+  let riskLevel;
+  let escalationGuidance;
+  if (totalScore >= 7) {
+    riskLevel = "high";
+    escalationGuidance = "HIGH RISK (Score >= 7): Immediate emergency assessment by Critical Care / Intensivist team; continuous bedside monitoring.";
+  } else if (totalScore >= 5) {
+    riskLevel = "medium";
+    escalationGuidance = "MEDIUM RISK (Score 5-6): Key threshold \u2014 urgent clinician review within 30 mins, sepsis screen & consider ICU escalation.";
+  } else if (hasExtremeSingleParam) {
+    riskLevel = "low_medium";
+    escalationGuidance = "LOW-MEDIUM RISK (Single parameter score 3): Urgent registered-nurse & duty-doctor bedside review within 1 hour.";
+  } else {
+    riskLevel = "low";
+    escalationGuidance = "LOW RISK (Score 0-4): Continue routine ICU/ward observation frequency.";
+  }
+  return {
+    totalScore,
+    riskLevel,
+    hasExtremeSingleParam,
+    componentScores,
+    escalationGuidance
+  };
+}
+
+// src/api/seedErIcuOtRad.ts
+var SEED_TS6 = "2026-04-09T09:00:00.000Z";
+function base6(id, tenantId, createdBy = "usr-arogya-doc1") {
+  return {
+    id,
+    tenantId,
+    createdAt: SEED_TS6,
+    createdBy,
+    updatedAt: SEED_TS6,
+    updatedBy: createdBy,
+    version: 1,
+    deletedAt: null
+  };
+}
+function buildStep7SeedData(patients) {
+  const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  const p1 = patients.find((p) => p.id === "pat-arogya-1");
+  const p2 = patients.find((p) => p.id === "pat-arogya-2");
+  const p3 = patients.find((p) => p.id === "pat-arogya-3");
+  const p6 = patients.find((p) => p.id === "pat-arogya-6");
+  const extraStoreItems = [
+    {
+      ...base6("si-ot-1", "ten-arogya", "usr-arogya-store"),
+      code: "OT-VICRYL20",
+      name: "Vicryl 2-0 Absorbable Suture (Ethicon)",
+      category: "surgical_consumable",
+      unit: "Foil",
+      reorderLevel: 10,
+      gstPercent: 12
+    },
+    {
+      ...base6("si-ot-2", "ten-arogya", "usr-arogya-store"),
+      code: "OT-TI-CLAV7",
+      name: "Titanium Clavicle Locking Plate 7-Hole (Implant)",
+      category: "surgical_consumable",
+      unit: "Piece",
+      reorderLevel: 2,
+      gstPercent: 12
+    }
+  ];
+  const extraStockBatches = [
+    {
+      ...base6("sb-ot-1", "ten-arogya", "usr-arogya-store"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      location: "central_store",
+      itemType: "consumable",
+      storeItemId: "si-ot-1",
+      itemCode: "OT-VICRYL20",
+      itemName: "Vicryl 2-0 Absorbable Suture (Ethicon)",
+      batchNumber: "VIC-2026-A1",
+      expiryDate: "2028-03-31",
+      purchaseRatePaise: 32e3,
+      mrpPaise: 45e3,
+      gstPercent: 12,
+      qtyAvailable: 40
+    },
+    {
+      ...base6("sb-ot-2", "ten-arogya", "usr-arogya-store"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      location: "central_store",
+      itemType: "consumable",
+      storeItemId: "si-ot-2",
+      itemCode: "OT-TI-CLAV7",
+      itemName: "Titanium Clavicle Locking Plate 7-Hole (Implant)",
+      batchNumber: "IMP-TI-8841",
+      expiryDate: "2030-12-31",
+      purchaseRatePaise: 14e5,
+      mrpPaise: 185e4,
+      gstPercent: 12,
+      qtyAvailable: 6
+    }
+  ];
+  const unknownErPat = {
+    ...base6("pat-er-unk-1", "ten-arogya", "usr-arogya-nurse"),
+    hospitalId: "hosp-arogya-1",
+    branchId: "br-ahm",
+    uhid: "AHM/2026-27/00901",
+    fullName: "Unknown Male (RTA SG Highway)",
+    sex: "M",
+    dob: "1988-01-01",
+    ageYears: 38,
+    isEstimatedAge: true,
+    mobile: "9999900001",
+    city: "Ahmedabad",
+    pinCode: "380009",
+    allergies: [],
+    alerts: ["UNKNOWN_ER_PATIENT \u2014 Merge with verified UHID later"],
+    payerClass: "cash"
+  };
+  const erEncounters = [
+    {
+      ...base6("er-seed-1", "ten-arogya", "usr-arogya-nurse"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      erNumber: "ER-AHM/2026-27/00001",
+      patientId: unknownErPat.id,
+      patientName: unknownErPat.fullName,
+      patientUhid: unknownErPat.uhid,
+      isUnknownPatient: true,
+      triageLevel: 1,
+      triageNote: "Level 1 Resuscitation: GCS 13/15, hypotension post-RTA",
+      chiefComplaint: "Polytrauma post two-wheeler RTA near SG Highway",
+      bayCode: "ER-RESUS-01",
+      attendingDoctorId: "usr-arogya-doc4",
+      attendingDoctorName: "Dr. Vikramjeet Gill",
+      bpSystolic: 88,
+      bpDiastolic: 54,
+      pulse: 118,
+      spo2: 91,
+      tempCelsius: 36.4,
+      isMlc: true,
+      mlcNumber: "MLC-AHM-2026-0422",
+      policeStation: "Vastrapur Police Station",
+      broughtBy: "108 EMRI Ambulance",
+      quickOrders: [
+        { id: "erord-seed-1", name: "eFAST Ultrasound + Crossmatch 2U PRBC", orderedAt: `${today}T07:20:00.000Z` }
+      ],
+      status: "in_bay",
+      arrivedAt: `${today}T07:10:00.000Z`,
+      triagedAt: `${today}T07:12:00.000Z`
+    },
+    {
+      ...base6("er-seed-2", "ten-arogya", "usr-arogya-nurse"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      erNumber: "ER-AHM/2026-27/00002",
+      patientId: p6.id,
+      patientName: p6.fullName,
+      patientUhid: p6.uhid,
+      isUnknownPatient: false,
+      triageLevel: 2,
+      triageNote: "Level 2 Emergent: Acute onset chest tightness",
+      chiefComplaint: "Retrosternal chest pain radiating to left arm since 45 mins",
+      bayCode: "ER-BAY-01",
+      attendingDoctorId: "usr-arogya-doc3",
+      attendingDoctorName: "Dr. Siddharth Nair",
+      bpSystolic: 146,
+      bpDiastolic: 92,
+      pulse: 98,
+      spo2: 95,
+      tempCelsius: 36.9,
+      isMlc: false,
+      broughtBy: "Son",
+      quickOrders: [
+        { id: "erord-seed-2", name: "12-Lead ECG + STAT Troponin-I", orderedAt: `${today}T08:40:00.000Z` }
+      ],
+      status: "in_bay",
+      arrivedAt: `${today}T08:35:00.000Z`,
+      triagedAt: `${today}T08:37:00.000Z`
+    }
+  ];
+  const icuInput1 = {
+    respirationRate: 24,
+    spo2: 92,
+    isHypercapnicScale2: false,
+    onSupplementalO2: true,
+    tempCelsius: 38.4,
+    systolicBp: 102,
+    heartRate: 112,
+    consciousness: "A"
+  };
+  const icuRes1 = calculateNews2(icuInput1);
+  const icuInput2 = {
+    respirationRate: 18,
+    spo2: 97,
+    isHypercapnicScale2: false,
+    onSupplementalO2: false,
+    tempCelsius: 36.8,
+    systolicBp: 122,
+    heartRate: 76,
+    consciousness: "A"
+  };
+  const icuRes2 = calculateNews2(icuInput2);
+  const icuFlowsheets = [
+    {
+      ...base6("icuf-seed-1", "ten-arogya", "usr-arogya-nurse"),
+      admissionId: "adm-ahm-105",
+      patientId: p3.id,
+      patientName: p3.fullName,
+      bedCode: "AHM-ICU-02",
+      recordedAt: `${today}T08:30:00.000Z`,
+      recordedByName: "Sister Lincy Thomas",
+      news2Input: icuInput1,
+      news2Result: icuRes1,
+      ventMode: "HFNC",
+      fio2Percent: 40,
+      peepCmH2o: 5,
+      setRr: 14,
+      tidalVolumeMl: 450,
+      infusionDrug: "Inj Paracetamol IV + Ringer Lactate",
+      infusionRateMlHr: 80,
+      infusionDoseLabel: "80 mL/hr",
+      notes: "Tachypnoeic & febrile post-clavicle injury; Intensivist alerted."
+    },
+    {
+      ...base6("icuf-seed-2", "ten-arogya", "usr-arogya-nurse"),
+      admissionId: "adm-ahm-101",
+      patientId: p2.id,
+      patientName: p2.fullName,
+      bedCode: "AHM-ICU-01",
+      recordedAt: `${today}T08:00:00.000Z`,
+      recordedByName: "Sister Lincy Thomas",
+      news2Input: icuInput2,
+      news2Result: icuRes2,
+      ventMode: "None (Spontaneous)",
+      notes: "Comfortable on room air; ready for step-down."
+    }
+  ];
+  const news2Alerts = [
+    {
+      ...base6("newsal-seed-1", "ten-arogya", "usr-arogya-nurse"),
+      admissionId: "adm-ahm-105",
+      patientId: p3.id,
+      patientName: p3.fullName,
+      bedCode: "AHM-ICU-02",
+      flowsheetEntryId: "icuf-seed-1",
+      news2Score: icuRes1.totalScore,
+      riskLevel: icuRes1.riskLevel,
+      hasExtremeSingleParam: icuRes1.hasExtremeSingleParam,
+      escalationTarget: "Critical Care / Intensivist Immediate Stat Review",
+      triggeredAt: `${today}T08:30:00.000Z`,
+      status: "active"
+    }
+  ];
+  const otRooms = [
+    { id: "ot-ahm-1", branchId: "br-ahm", name: "Modular OT-1 (Ortho & Neuro)", code: "OT-1", specialty: "Orthopaedics", isEmergencyDedicated: false },
+    { id: "ot-ahm-2", branchId: "br-ahm", name: "Modular OT-2 (General & Lap)", code: "OT-2", specialty: "General Surgery", isEmergencyDedicated: false },
+    { id: "ot-ahm-emg", branchId: "br-ahm", name: "Emergency Trauma OT-3", code: "OT-EMG", specialty: "Emergency & Trauma", isEmergencyDedicated: true }
+  ];
+  const otBookings = [
+    {
+      ...base6("ot-seed-1", "ten-arogya", "usr-arogya-doc4"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      otNumber: "OT-AHM/2026-27/00001",
+      patientId: p3.id,
+      patientName: p3.fullName,
+      patientUhid: p3.uhid,
+      payerClass: p3.payerClass,
+      admissionId: "adm-ahm-105",
+      procedureName: "ORIF Left Clavicle with Titanium Locking Plate",
+      specialty: "Orthopaedics",
+      otRoomId: "ot-ahm-1",
+      otRoomName: "Modular OT-1 (Ortho & Neuro)",
+      scheduledDate: today,
+      startTime: "10:00",
+      endTime: "12:00",
+      isEmergency: false,
+      surgeonId: "usr-arogya-doc4",
+      surgeonName: "Dr. Vikramjeet Gill",
+      anaesthetistId: "usr-arogya-doc1",
+      anaesthetistName: "Dr. Kavita Deshmukh",
+      nurseIds: ["usr-arogya-nurse"],
+      nurseNames: ["Sister Lincy Thomas"],
+      equipmentTags: ["C-Arm Fluoroscopy", "Orthopaedic Fracture Table"],
+      status: "pre_op_ready",
+      consentVerified: true,
+      preOpChecklist: {
+        fastingConfirmed: true,
+        siteMarked: true,
+        investigationsReviewed: true,
+        bloodReserved: true
+      },
+      whoChecklist: {
+        signInDone: true,
+        signInByName: "Sister Lincy Thomas",
+        signInAt: `${today}T09:15:00.000Z`,
+        timeOutDone: false,
+        // Deliberately false to demonstrate In-Theatre WHO gate!
+        signOutDone: false
+      },
+      swabInstrumentCount: { swabsInitial: 12, swabsFinal: 12, instrumentsMatched: true },
+      consumablesUsed: [],
+      consumablesPosted: false,
+      consumablesChargeIds: []
+    },
+    {
+      ...base6("ot-seed-2", "ten-arogya", "usr-arogya-doc3"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      otNumber: "OT-AHM/2026-27/00002",
+      patientId: p1.id,
+      patientName: p1.fullName,
+      patientUhid: p1.uhid,
+      payerClass: p1.payerClass,
+      procedureName: "Laparoscopic Cholecystectomy",
+      specialty: "General Surgery",
+      otRoomId: "ot-ahm-2",
+      otRoomName: "Modular OT-2 (General & Lap)",
+      scheduledDate: today,
+      startTime: "14:00",
+      endTime: "15:30",
+      isEmergency: false,
+      surgeonId: "usr-arogya-doc3",
+      surgeonName: "Dr. Siddharth Nair",
+      anaesthetistId: "usr-arogya-doc2",
+      anaesthetistName: "Dr. Rohan Shah",
+      nurseIds: [],
+      nurseNames: [],
+      equipmentTags: ["Laparoscopy Tower 4K"],
+      status: "approved",
+      consentVerified: true,
+      preOpChecklist: { fastingConfirmed: true, siteMarked: true, investigationsReviewed: true, bloodReserved: false },
+      whoChecklist: { signInDone: false, timeOutDone: false, signOutDone: false },
+      swabInstrumentCount: { swabsInitial: 10, swabsFinal: 10, instrumentsMatched: true },
+      consumablesUsed: [],
+      consumablesPosted: false,
+      consumablesChargeIds: []
+    }
+  ];
+  const radReportTemplates = [
+    {
+      id: "radtpl-cxr",
+      modality: "X-Ray",
+      title: "Chest X-Ray PA View (Normal / Acute)",
+      defaultFindings: "Both lung fields are clear. Costophrenic angles are sharp. Cardiac silhouette is within normal cardiothoracic ratio. Bony thorax intact.",
+      defaultImpression: "No active cardiopulmonary abnormality detected."
+    },
+    {
+      id: "radtpl-ct-brain",
+      modality: "CT",
+      title: "NCCT Brain (Trauma / Stroke Protocol)",
+      defaultFindings: "No acute intracranial haemorrhage, midline shift, or territorial infarct seen. Ventricular system and basal cisterns are preserved. Calvarium intact.",
+      defaultImpression: "Normal non-contrast CT Brain study; no acute bleed."
+    },
+    {
+      id: "radtpl-usg-abd",
+      modality: "USG",
+      title: "Ultrasound Whole Abdomen & Pelvis",
+      defaultFindings: "Liver normal in size and echotexture. Gallbladder distended with no calculi. Kidneys normal bilaterally with maintained CMD. No free fluid.",
+      defaultImpression: "Unremarkable abdominal ultrasound."
+    }
+  ];
+  const radOrders = [
+    {
+      ...base6("rad-seed-1", "ten-arogya", "usr-arogya-doc4"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      accessionNumber: "RAD-AHM/2026-27/00001",
+      patientId: unknownErPat.id,
+      patientName: unknownErPat.fullName,
+      patientUhid: unknownErPat.uhid,
+      payerClass: "cash",
+      orderedByDoctorId: "usr-arogya-doc4",
+      orderedByDoctorName: "Dr. Vikramjeet Gill",
+      modality: "CT",
+      studyName: "NCCT Brain + Cervical Spine Screening",
+      priority: "stat",
+      clinicalIndication: "Polytrauma RTA with GCS 13/15 \u2014 rule out intracranial bleed",
+      status: "preliminary",
+      scheduledAt: `${today}T07:25:00.000Z`,
+      roomOrMachine: "CT 128-Slice Suite",
+      orderedAt: `${today}T07:18:00.000Z`,
+      criticalFinding: true,
+      dicomViewerPlaceholderUrl: "pacs://viewer/RAD-AHM/2026-27/00001?status=integration_pending",
+      pacsIntegrationNote: "DICOMweb / PACS viewer integration planned; placeholder study link active for demo.",
+      reportVersions: [
+        {
+          versionNumber: 1,
+          stage: "preliminary",
+          findings: "Small 6 mm right frontal acute subdural haematoma with mild sulcal effacement. No significant midline shift.",
+          impression: "CRITICAL: Small right frontal acute SDH \u2014 urgent neurosurgical correlation advised.",
+          authoredById: "usr-arogya-res",
+          authoredByName: "Dr. Priya Nair (Resident)",
+          authoredAt: `${today}T07:42:00.000Z`
+        }
+      ]
+    },
+    {
+      ...base6("rad-seed-2", "ten-arogya", "usr-arogya-doc1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      accessionNumber: "RAD-AHM/2026-27/00002",
+      patientId: p2.id,
+      patientName: p2.fullName,
+      patientUhid: p2.uhid,
+      payerClass: p2.payerClass,
+      orderedByDoctorId: "usr-arogya-doc3",
+      orderedByDoctorName: "Dr. Siddharth Nair",
+      modality: "X-Ray",
+      studyName: "Chest X-Ray AP Portable",
+      priority: "routine",
+      clinicalIndication: "Post-angiography baseline cardiopulmonary check",
+      status: "ordered",
+      orderedAt: `${today}T09:05:00.000Z`,
+      criticalFinding: false,
+      dicomViewerPlaceholderUrl: "pacs://viewer/RAD-AHM/2026-27/00002?status=integration_pending",
+      pacsIntegrationNote: "DICOMweb / PACS viewer integration planned; placeholder study link active for demo.",
+      reportVersions: []
+    }
+  ];
+  return {
+    extraStoreItems,
+    extraStockBatches,
+    unknownErPat,
+    erEncounters,
+    icuFlowsheets,
+    news2Alerts,
+    otRooms,
+    otBookings,
+    radReportTemplates,
+    radOrders
+  };
+}
+
+// src/api/seedSupport.ts
+var SEED_TS7 = "2026-04-03T08:00:00.000Z";
+function base7(id, tenantId = "ten-arogya", actor = "usr-arogya-admin") {
+  return {
+    id,
+    tenantId,
+    createdAt: SEED_TS7,
+    createdBy: actor,
+    updatedAt: SEED_TS7,
+    updatedBy: actor,
+    version: 1,
+    deletedAt: null
+  };
+}
+function addDaysIso2(days) {
+  return new Date(Date.now() + days * 864e5).toISOString();
+}
+function buildStep8SeedData(patients) {
+  const pat1 = patients.find((p) => p.id === "pat-arogya-1");
+  const pat3 = patients.find((p) => p.id === "pat-arogya-3");
+  const pat4 = patients.find((p) => p.id === "pat-arogya-4");
+  const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  const bloodDonors = [
+    {
+      ...base7("bdn-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      donorCode: "DON-0001",
+      fullName: "Kunalbhai Parmar",
+      age: 31,
+      sex: "M",
+      bloodGroup: "O+",
+      mobile: "9825111001",
+      lastDonationDate: today,
+      eligibilityStatus: "eligible"
+    },
+    {
+      ...base7("bdn-seed-2"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      donorCode: "DON-0002",
+      fullName: "Nisha Chudasama",
+      age: 27,
+      sex: "F",
+      bloodGroup: "B+",
+      mobile: "9825111002",
+      lastDonationDate: today,
+      eligibilityStatus: "eligible"
+    },
+    {
+      ...base7("bdn-seed-3"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      donorCode: "DON-0003",
+      fullName: "Hardik Patel",
+      age: 34,
+      sex: "M",
+      bloodGroup: "A-",
+      mobile: "9825111003",
+      eligibilityStatus: "eligible"
+    }
+  ];
+  const bloodUnits = [
+    {
+      ...base7("bbu-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      unitNumber: "BB-AHM/2026-27/00001",
+      donorId: "bdn-seed-1",
+      donorName: "Kunalbhai Parmar",
+      bloodGroup: "O+",
+      component: "PRBC",
+      volumeMl: 350,
+      collectedAt: addDaysIso2(-5),
+      expiresAt: addDaysIso2(30),
+      status: "available",
+      screening: { hiv: "non_reactive", hbv: "non_reactive", hcv: "non_reactive", malaria: "non_reactive", syphilis: "non_reactive" },
+      testedByName: "Dr. Ananya Banerjee",
+      testedAt: addDaysIso2(-4)
+    },
+    {
+      ...base7("bbu-seed-2"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      unitNumber: "BB-AHM/2026-27/00002",
+      donorId: "bdn-seed-2",
+      donorName: "Nisha Chudasama",
+      bloodGroup: "B+",
+      component: "Platelet Concentrate",
+      volumeMl: 60,
+      collectedAt: addDaysIso2(-8),
+      expiresAt: addDaysIso2(-2),
+      // expired for expiry blocking verification
+      status: "available",
+      screening: { hiv: "non_reactive", hbv: "non_reactive", hcv: "non_reactive", malaria: "non_reactive", syphilis: "non_reactive" },
+      testedByName: "Dr. Ananya Banerjee",
+      testedAt: addDaysIso2(-7)
+    },
+    {
+      ...base7("bbu-seed-3"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      unitNumber: "BB-AHM/2026-27/00003",
+      donorId: "bdn-seed-3",
+      donorName: "Hardik Patel",
+      bloodGroup: "A-",
+      component: "PRBC",
+      volumeMl: 350,
+      collectedAt: addDaysIso2(-1),
+      expiresAt: addDaysIso2(34),
+      status: "collected",
+      screening: { hiv: "pending", hbv: "pending", hcv: "pending", malaria: "pending", syphilis: "pending" }
+    },
+    {
+      ...base7("bbu-seed-4"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      unitNumber: "BB-AHM/2026-27/00004",
+      donorId: "bdn-seed-1",
+      donorName: "Kunalbhai Parmar",
+      bloodGroup: "O+",
+      component: "FFP",
+      volumeMl: 220,
+      collectedAt: addDaysIso2(-3),
+      expiresAt: addDaysIso2(180),
+      status: "reserved",
+      screening: { hiv: "non_reactive", hbv: "non_reactive", hcv: "non_reactive", malaria: "non_reactive", syphilis: "non_reactive" },
+      testedByName: "Dr. Ananya Banerjee",
+      testedAt: addDaysIso2(-2),
+      reservedForPatientId: pat1.id,
+      reservedForPatientName: pat1.fullName,
+      crossmatchId: "xm-seed-1"
+    }
+  ];
+  const bloodCrossmatches = [
+    {
+      ...base7("xm-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      crossmatchNumber: "XM-00001",
+      patientId: pat1.id,
+      patientName: pat1.fullName,
+      patientUhid: pat1.uhid,
+      patientBloodGroup: "O+",
+      unitId: "bbu-seed-4",
+      unitNumber: "BB-AHM/2026-27/00004",
+      unitBloodGroup: "O+",
+      component: "FFP",
+      compatibility: "compatible",
+      testedById: "usr-arogya-labtech",
+      testedByName: "Harshad Parmar",
+      testedAt: addDaysIso2(0),
+      validUntil: addDaysIso2(3),
+      notes: "Major & minor crossmatch compatible at 37C AHG phase"
+    }
+  ];
+  const transfusionReactions = [];
+  const cssdCycles = [
+    {
+      ...base7("ccyc-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      cycleNumber: "CSSD-AHM/2026-27/00001",
+      autoclaveId: "AUTOCLAVE-01",
+      batchCode: "BATCH-2026-041",
+      cycleDate: addDaysIso2(-1),
+      temperatureC: 134,
+      pressurePsi: 30,
+      holdingMinutes: 18,
+      chemicalIndicator: "pass",
+      biologicalIndicator: "pass",
+      status: "passed",
+      setIds: ["cset-seed-1", "cset-seed-3"],
+      setCodes: ["CSSD-LAP-01", "CSSD-OBG-01"],
+      operatorName: "Dinesh Rathod"
+    }
+  ];
+  const cssdSets = [
+    {
+      ...base7("cset-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      setCode: "CSSD-LAP-01",
+      name: "Laparoscopic Cholecystectomy Set",
+      department: "OT Complex",
+      instruments: [
+        { name: "Trocar 10mm", qty: 2 },
+        { name: "Maryland Dissector", qty: 1 },
+        { name: "Clip Applicator", qty: 1 }
+      ],
+      status: "sterile",
+      currentCycleId: "ccyc-seed-1",
+      currentBatchCode: "BATCH-2026-041"
+    },
+    {
+      ...base7("cset-seed-2"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      setCode: "CSSD-ORT-01",
+      name: "Ortho Major Fracture Plating Tray",
+      department: "Orthopaedics OT",
+      instruments: [
+        { name: "Bone Holding Forceps", qty: 4 },
+        { name: "Periosteal Elevator", qty: 2 }
+      ],
+      status: "dirty"
+    },
+    {
+      ...base7("cset-seed-3"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      setCode: "CSSD-OBG-01",
+      name: "Normal Delivery & Episiotomy Pack",
+      department: "Labour Room",
+      instruments: [
+        { name: "Cord Clamp Scissors", qty: 1 },
+        { name: "Sponge Holder", qty: 2 }
+      ],
+      status: "issued",
+      currentCycleId: "ccyc-seed-1",
+      currentBatchCode: "BATCH-2026-041",
+      issuedToLocation: "Labour Room 1",
+      issuedAt: addDaysIso2(0),
+      issuedByName: "Dinesh Rathod"
+    }
+  ];
+  const dietOrders = [
+    {
+      ...base7("diet-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      orderNumber: "DIET-00001",
+      patientId: pat3.id,
+      patientName: pat3.fullName,
+      patientUhid: pat3.uhid,
+      admissionId: "adm-ahm-101",
+      wardBed: "AHM-ICU-01",
+      dietType: "Cardiac Low-Salt",
+      isNpo: false,
+      mealSlot: "Lunch",
+      mealItems: ["Moong Dal Khichdi (Unsalted)", "Steamed Bottle Gourd", "Buttermilk"],
+      calorieTarget: 1600,
+      status: "delivered",
+      kitchenTicketNumber: "KOT-00001",
+      ticketGeneratedAt: addDaysIso2(0),
+      deliveredAt: addDaysIso2(0),
+      deliveredByName: "Dietary Attendant",
+      billableMeal: false,
+      mealChargePaise: 0
+    },
+    {
+      ...base7("diet-seed-2"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      orderNumber: "DIET-00002",
+      patientId: pat1.id,
+      patientName: pat1.fullName,
+      patientUhid: pat1.uhid,
+      wardBed: "Pre-Op Surgical",
+      dietType: "NPO",
+      isNpo: true,
+      mealSlot: "Breakfast",
+      mealItems: ["NPO \u2014 Nil Per Oral for Anaesthesia"],
+      specialInstructions: "Strict NPO from midnight for scheduled procedure",
+      status: "ordered",
+      billableMeal: false,
+      mealChargePaise: 0
+    }
+  ];
+  const hkTasks = [
+    {
+      ...base7("hkt-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      taskNumber: "HK-AHM/2026-27/00001",
+      taskKind: "bed_turnaround",
+      bedId: "bed-ahm-gw-4",
+      bedCode: "AHM-GW-04",
+      wardName: "Sardar General Ward",
+      priority: "urgent",
+      assignedToName: "Rameshbhai Solanki",
+      status: "pending",
+      slaMinutes: 30,
+      requestedAt: addDaysIso2(0),
+      notes: "Terminal bed cleaning & linen change before next admission"
+    },
+    {
+      ...base7("hkt-seed-2"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      taskNumber: "HK-AHM/2026-27/00002",
+      taskKind: "ot_terminal_clean",
+      wardName: "Modular OT-1",
+      priority: "urgent",
+      assignedToName: "Kantibhai Parmar",
+      status: "in_progress",
+      slaMinutes: 45,
+      requestedAt: addDaysIso2(0),
+      startedAt: addDaysIso2(0),
+      notes: "Carbolisation & HEPA filter check"
+    }
+  ];
+  const linenLogs = [
+    {
+      ...base7("lin-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      logDate: today,
+      wardName: "Cardiac ICU",
+      itemName: "ICU Bedsheet & Drawsheet Set",
+      dirtyQty: 12,
+      cleanIssuedQty: 14,
+      damagedQty: 1,
+      status: "issued",
+      handledByName: "Laundry Supervisor"
+    }
+  ];
+  const bmwLogs = [
+    {
+      ...base7("bmw-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      logDate: today,
+      wardName: "Pathology & Microbiology",
+      yellowKg: 6.4,
+      redKg: 9.2,
+      whiteKg: 1.8,
+      blueKg: 3.1,
+      manifestNumber: "BMW-202604-0001",
+      handedOverTo: "Gujarat Enviro CBWTF Van GJ-01-BW-4412",
+      status: "dispatched"
+    }
+  ];
+  const facilityTickets = [
+    {
+      ...base7("fac-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      ticketNumber: "FAC-00001",
+      location: "Cardiac ICU \u2014 Bay 2",
+      category: "HVAC",
+      description: "Return air diffuser temperature fluctuating above 22\xB0C",
+      priority: "urgent",
+      assignedToName: "Mahesh Mistri (HVAC Tech)",
+      status: "in_progress"
+    }
+  ];
+  const biomedAssets = [
+    {
+      ...base7("bme-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      assetCode: "BME-ICU-001",
+      name: "Multipara Patient Monitor (7-Para)",
+      manufacturer: "Mindray",
+      model: "BeneView T8",
+      serialNumber: "MR-BV8-99412",
+      department: "Cardiac ICU",
+      location: "ICU Bed 01",
+      purchaseDate: "2024-06-15",
+      warrantyUntil: "2027-06-14",
+      amcVendor: "Mindray India Care",
+      amcExpiry: addDaysIso2(180).slice(0, 10),
+      lastPmDate: addDaysIso2(-60).slice(0, 10),
+      nextPmDate: addDaysIso2(120).slice(0, 10),
+      lastCalibrationDate: addDaysIso2(-90).slice(0, 10),
+      nextCalibrationDate: addDaysIso2(90).slice(0, 10),
+      status: "operational"
+    },
+    {
+      ...base7("bme-seed-2"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      assetCode: "BME-ER-002",
+      name: "Biphasic Defibrillator with Pacing",
+      manufacturer: "Philips",
+      model: "HeartStart MRx",
+      serialNumber: "PH-DFB-44210",
+      department: "Emergency (ER)",
+      location: "ER-RESUS-01",
+      purchaseDate: "2023-03-10",
+      warrantyUntil: "2026-03-09",
+      amcVendor: "MedTech Biomedical Services",
+      amcExpiry: addDaysIso2(90).slice(0, 10),
+      lastPmDate: addDaysIso2(-180).slice(0, 10),
+      nextPmDate: addDaysIso2(10).slice(0, 10),
+      lastCalibrationDate: addDaysIso2(-380).slice(0, 10),
+      nextCalibrationDate: addDaysIso2(-15).slice(0, 10),
+      // Overdue calibration flag
+      status: "calibration_overdue"
+    },
+    {
+      ...base7("bme-seed-3"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      assetCode: "BME-ICU-003",
+      name: "ICU Invasive Ventilator",
+      manufacturer: "Drager",
+      model: "Evita V600",
+      serialNumber: "DR-V600-77109",
+      department: "Cardiac ICU",
+      location: "ICU Bed 02",
+      purchaseDate: "2025-01-20",
+      warrantyUntil: "2028-01-19",
+      amcVendor: "Drager Medical India",
+      amcExpiry: addDaysIso2(300).slice(0, 10),
+      lastPmDate: addDaysIso2(-30).slice(0, 10),
+      nextPmDate: addDaysIso2(150).slice(0, 10),
+      lastCalibrationDate: addDaysIso2(-45).slice(0, 10),
+      nextCalibrationDate: addDaysIso2(135).slice(0, 10),
+      status: "operational"
+    }
+  ];
+  const biomedServiceLogs = [
+    {
+      ...base7("bml-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      assetId: "bme-seed-1",
+      assetCode: "BME-ICU-001",
+      assetName: "Multipara Patient Monitor (7-Para)",
+      kind: "calibration",
+      performedDate: addDaysIso2(-90).slice(0, 10),
+      performedBy: "NABL CalibLab Engineer",
+      certificateNo: "CAL-2026-1092",
+      result: "pass",
+      nextDueDate: addDaysIso2(90).slice(0, 10)
+    }
+  ];
+  const biomedBreakdowns = [
+    {
+      ...base7("bmb-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      ticketNumber: "BME-BRK-0001",
+      assetId: "bme-seed-3",
+      assetCode: "BME-ICU-003",
+      assetName: "ICU Invasive Ventilator",
+      reportedByName: "Sister Lincy Thomas",
+      faultDescription: "Expiratory valve calibration drift resolved after membrane swap",
+      severity: "minor",
+      status: "resolved",
+      reportedAt: addDaysIso2(-2),
+      resolvedAt: addDaysIso2(-1),
+      downtimeHours: 4,
+      repairCostPaise: 45e4,
+      resolutionNotes: "Replaced expiratory cassette & verified tidal volume accuracy"
+    }
+  ];
+  const ambulanceVehicles = [
+    {
+      ...base7("ambv-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      vehicleNumber: "GJ-01-AM-1081",
+      vehicleType: "ALS",
+      driverName: "Prakashbhai Makwana",
+      driverMobile: "9825091081",
+      emtName: "Vikas Chauhan (EMT)",
+      odometerKm: 42180,
+      status: "available"
+    },
+    {
+      ...base7("ambv-seed-2"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      vehicleNumber: "GJ-01-AM-1082",
+      vehicleType: "BLS",
+      driverName: "Sureshbhai Dabhi",
+      driverMobile: "9825091082",
+      emtName: "Komal Jadeja (EMT)",
+      odometerKm: 31840,
+      status: "available"
+    }
+  ];
+  const ambulanceTrips = [
+    {
+      ...base7("ambt-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      tripNumber: "AMB-AHM/2026-27/00001",
+      vehicleId: "ambv-seed-1",
+      vehicleNumber: "GJ-01-AM-1081",
+      vehicleType: "ALS",
+      patientId: pat4.id,
+      patientName: pat4.fullName,
+      patientUhid: pat4.uhid,
+      contactMobile: pat4.mobile,
+      pickupLocation: "Satellite Cross Road, Ahmedabad",
+      dropLocation: "Arogya Emergency Gate",
+      tripKind: "incoming_er",
+      status: "completed",
+      bookedAt: addDaysIso2(-1),
+      dispatchedAt: addDaysIso2(-1),
+      completedAt: addDaysIso2(-1),
+      startKm: 42168,
+      endKm: 42180,
+      distanceKm: 12,
+      baseFarePaise: 25e4,
+      perKmPaise: 6500,
+      totalFarePaise: 328e3
+    }
+  ];
+  const mortuaryRecords = [
+    {
+      ...base7("mort-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      mortuaryNumber: "MORT-AHM/2026-27/00001",
+      patientId: "pat-arogya-8",
+      deceasedName: "Nirali Acharya",
+      patientUhid: "AHM/2026-27/00008",
+      ageYears: 72,
+      sex: "F",
+      dateTimeOfDeath: addDaysIso2(0),
+      causeOfDeath: "Refractory septic shock",
+      isMlc: false,
+      chamberCode: "MORT-CH-01",
+      tagNumber: "TAG-2026-001",
+      taggedByName: "Sister Lincy Thomas",
+      taggedAt: addDaysIso2(0),
+      deathCertificateNo: "MCCD-AHM-2026-0412",
+      nocPoliceObtained: true,
+      billingCleared: false,
+      status: "awaiting_clearance"
+    }
+  ];
+  const haiCases = [
+    {
+      ...base7("hai-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      caseNumber: "HAI-0001",
+      patientId: pat3.id,
+      patientName: pat3.fullName,
+      patientUhid: pat3.uhid,
+      wardName: "Cardiac ICU",
+      bedCode: "AHM-ICU-01",
+      infectionType: "CAUTI",
+      organism: "ESBL Klebsiella pneumoniae",
+      detectedAt: addDaysIso2(-2),
+      status: "confirmed",
+      isolationRequired: true,
+      isolationType: "Contact",
+      notes: "Foley changed; strict contact precautions & gowning posted at bay door"
+    },
+    {
+      ...base7("hai-seed-2"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      caseNumber: "HAI-0002",
+      patientId: pat4.id,
+      patientName: pat4.fullName,
+      patientUhid: pat4.uhid,
+      wardName: "Cardiac ICU",
+      bedCode: "AHM-ICU-02",
+      infectionType: "CAUTI",
+      organism: "Pseudomonas aeruginosa (provisional)",
+      detectedAt: addDaysIso2(-1),
+      status: "suspected",
+      isolationRequired: true,
+      isolationType: "Contact",
+      notes: "Triggered same-ward cluster surveillance"
+    }
+  ];
+  const handHygieneAudits = [
+    {
+      ...base7("hha-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      auditDate: today,
+      wardName: "Cardiac ICU",
+      staffCategory: "Nurses",
+      opportunitiesObserved: 40,
+      compliantMoments: 36,
+      compliancePercent: 90,
+      auditorName: "Sister Lincy Thomas",
+      remarks: "WHO 5 Moments observed during morning shift"
+    }
+  ];
+  const qualityIndicators = [
+    {
+      ...base7("qind-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      code: "QI-FALL-01",
+      name: "Inpatient Fall Rate (per 1000 patient-days)",
+      category: "Patient Safety",
+      targetValue: 1.5,
+      actualValue: 0.8,
+      unit: "/1000 days",
+      period: today.slice(0, 7),
+      status: "on_target"
+    },
+    {
+      ...base7("qind-seed-2"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      code: "QI-MED-02",
+      name: "High-Risk Medication Near-Miss Rate",
+      category: "Clinical",
+      targetValue: 1,
+      actualValue: 1.4,
+      unit: "%",
+      period: today.slice(0, 7),
+      status: "breach"
+    }
+  ];
+  const qualityIncidents = [
+    {
+      ...base7("qinc-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      incidentNumber: "INC-00001",
+      reportedAt: addDaysIso2(-1),
+      reportedByName: "Sister Lincy Thomas",
+      location: "Sardar General Ward",
+      category: "Near Miss",
+      severity: "near_miss",
+      description: "Sound-alike Inj Ceftriaxone / Cefoperazone tray placement corrected prior to administration",
+      status: "rca_in_progress",
+      rcaSummary: "Adjacent bin labelling without tall-man lettering"
+    }
+  ];
+  const qualityChecklists = [
+    {
+      ...base7("qchk-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      title: "Crash Cart & Emergency Drug Readiness Audit",
+      department: "Cardiac ICU",
+      auditDate: today,
+      auditorName: "Meera Trivedi",
+      totalItems: 20,
+      passedItems: 19,
+      scorePercent: 95,
+      status: "completed",
+      findings: "1 backup laryngoscope bulb replaced immediately"
+    }
+  ];
+  const controlledDocuments = [
+    {
+      ...base7("qdoc-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      docCode: "SOP-ICU-004",
+      title: "High-Alert Medication Double-Check & LASA Policy",
+      department: "Nursing & Pharmacy",
+      versionNo: "2.1",
+      effectiveDate: "2026-01-15",
+      reviewDueDate: "2027-01-14",
+      ownerName: "Dr. Kavita Deshmukh",
+      status: "approved"
+    },
+    {
+      ...base7("qdoc-seed-2"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      docCode: "SOP-CSSD-002",
+      title: "Autoclave Biological Indicator & Batch Recall Protocol",
+      department: "CSSD",
+      versionNo: "1.4",
+      effectiveDate: "2026-02-01",
+      reviewDueDate: "2027-01-31",
+      ownerName: "Dinesh Rathod",
+      status: "approved"
+    }
+  ];
+  const grievanceTickets = [
+    {
+      ...base7("grv-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      ticketNumber: "GRV-AHM/2026-27/00001",
+      patientId: pat1.id,
+      complainantName: pat1.fullName,
+      mobile: pat1.mobile,
+      category: "Billing",
+      severity: "high",
+      subject: "Clarification on pre-auth room tariff difference",
+      description: "Patient attendant requested itemised breakdown of twin-sharing vs general ward upgrade fee.",
+      ownerId: "usr-arogya-billing",
+      ownerName: "Sneha Chawla",
+      status: "open",
+      slaHours: 12,
+      slaDeadlineAt: addDaysIso2(-0.25),
+      // Already past SLA by 6 hours for immediate escalation timer testing
+      escalationLevel: 0,
+      patientAcknowledged: false
+    },
+    {
+      ...base7("grv-seed-2"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      ticketNumber: "GRV-AHM/2026-27/00002",
+      patientId: pat4.id,
+      complainantName: pat4.fullName,
+      mobile: pat4.mobile,
+      category: "Waiting Time",
+      severity: "medium",
+      subject: "OPD phlebotomy counter queue delay",
+      description: "Morning fasting sample queue exceeded 25 minutes.",
+      ownerId: "usr-arogya-admin",
+      ownerName: "Meera Trivedi",
+      status: "resolved",
+      slaHours: 24,
+      slaDeadlineAt: addDaysIso2(0.5),
+      escalationLevel: 0,
+      resolutionNote: "Opened second morning phlebotomy bay between 08:00 and 10:30.",
+      resolvedByName: "Meera Trivedi",
+      resolvedAt: addDaysIso2(0),
+      patientAcknowledged: false
+    }
+  ];
+  const hrEmployees = [
+    {
+      ...base7("emp-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      employeeCode: "EMP-0001",
+      fullName: "Dr. Kavita Deshmukh",
+      roleTitle: "Senior Physician (MD)",
+      department: "General Medicine",
+      mobile: "9825011226",
+      email: "doctor@arogyacare.in",
+      linkedUserId: "usr-arogya-doc1",
+      joiningDate: "2021-05-01",
+      basicSalaryPaise: 12e6,
+      hraPaise: 4e6,
+      allowancesPaise: 2e6,
+      pfApplicable: true,
+      esicApplicable: false,
+      professionalTaxPaise: 2e4,
+      revenueSharePercent: 25,
+      licenceType: "GMC / NMC Medical Registration",
+      licenceNumber: "G-44182",
+      licenceExpiryDate: addDaysIso2(365).slice(0, 10),
+      graceDays: 15,
+      status: "active"
+    },
+    {
+      ...base7("emp-seed-2"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      employeeCode: "EMP-0002",
+      fullName: "Sister Lincy Thomas",
+      roleTitle: "Nursing Supervisor",
+      department: "Nursing",
+      mobile: "9825011231",
+      email: "nurse@arogyacare.in",
+      linkedUserId: "usr-arogya-nurse",
+      joiningDate: "2022-02-15",
+      basicSalaryPaise: 32e5,
+      hraPaise: 12e5,
+      allowancesPaise: 6e5,
+      pfApplicable: true,
+      esicApplicable: false,
+      professionalTaxPaise: 2e4,
+      revenueSharePercent: 0,
+      licenceType: "Gujarat Nursing Council (GNC)",
+      licenceNumber: "GNC-88120",
+      licenceExpiryDate: addDaysIso2(240).slice(0, 10),
+      graceDays: 15,
+      status: "active"
+    },
+    {
+      ...base7("emp-seed-3"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      employeeCode: "EMP-0003",
+      fullName: "Rajeshwari Gohil",
+      roleTitle: "OT & Anaesthesia Technician",
+      department: "Operation Theatre",
+      mobile: "9825011299",
+      email: "rajeshwari.ot@arogyacare.in",
+      joiningDate: "2023-08-01",
+      basicSalaryPaise: 12e5,
+      hraPaise: 4e5,
+      allowancesPaise: 25e4,
+      pfApplicable: true,
+      esicApplicable: true,
+      professionalTaxPaise: 2e4,
+      revenueSharePercent: 0,
+      licenceType: "Allied Health / OT Tech Registration",
+      licenceNumber: "AHT-2023-554",
+      licenceExpiryDate: addDaysIso2(-45).slice(0, 10),
+      // Expired past 15-day grace period -> blocks scheduling
+      graceDays: 15,
+      status: "active"
+    }
+  ];
+  const hrRosterShifts = [
+    {
+      ...base7("ros-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      employeeId: "emp-seed-1",
+      employeeCode: "EMP-0001",
+      employeeName: "Dr. Kavita Deshmukh",
+      department: "General Medicine",
+      shiftDate: today,
+      shiftCode: "Morning",
+      status: "scheduled"
+    },
+    {
+      ...base7("ros-seed-2"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      employeeId: "emp-seed-2",
+      employeeCode: "EMP-0002",
+      employeeName: "Sister Lincy Thomas",
+      department: "Nursing",
+      shiftDate: today,
+      shiftCode: "Morning",
+      status: "scheduled"
+    }
+  ];
+  const hrAttendance = [];
+  const hrLeaves = [
+    {
+      ...base7("lv-seed-1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      employeeId: "emp-seed-2",
+      employeeName: "Sister Lincy Thomas",
+      leaveType: "CL",
+      fromDate: addDaysIso2(5).slice(0, 10),
+      toDate: addDaysIso2(6).slice(0, 10),
+      days: 2,
+      reason: "Family function in Vadodara",
+      status: "pending"
+    }
+  ];
+  const hrPayrollRuns = [];
+  return {
+    bloodDonors,
+    bloodUnits,
+    bloodCrossmatches,
+    transfusionReactions,
+    cssdSets,
+    cssdCycles,
+    dietOrders,
+    hkTasks,
+    linenLogs,
+    bmwLogs,
+    facilityTickets,
+    biomedAssets,
+    biomedServiceLogs,
+    biomedBreakdowns,
+    ambulanceVehicles,
+    ambulanceTrips,
+    mortuaryRecords,
+    haiCases,
+    handHygieneAudits,
+    qualityIndicators,
+    qualityIncidents,
+    qualityChecklists,
+    controlledDocuments,
+    grievanceTickets,
+    hrEmployees,
+    hrRosterShifts,
+    hrAttendance,
+    hrLeaves,
+    hrPayrollRuns
+  };
+}
+
+// src/api/seedStep9.ts
+var SEED_TS8 = "2026-04-03T08:00:00.000Z";
+function base8(id, tenantId = "ten-arogya", actor = "usr-arogya-admin") {
+  return {
+    id,
+    tenantId,
+    createdAt: SEED_TS8,
+    createdBy: actor,
+    updatedAt: SEED_TS8,
+    updatedBy: actor,
+    version: 1,
+    deletedAt: null
+  };
+}
+function buildStep9SeedData() {
+  const aiFeatureConfigs = [
+    {
+      ...base8("aiconf-arogya", "ten-arogya"),
+      features: {
+        visit_note_draft: true,
+        chart_summary: true,
+        billing_anomaly: true,
+        no_show_risk: true,
+        owner_kpi_qa: true
+      },
+      providerName: "MockAssistiveAiProvider (Offline Deterministic Mode \u2014 No Browser Key)",
+      modelId: "taqvion-mock-assist-v1",
+      isMockProvider: true
+    },
+    {
+      ...base8("aiconf-surya", "ten-surya", "usr-surya-owner"),
+      features: {
+        visit_note_draft: true,
+        chart_summary: true,
+        billing_anomaly: true,
+        no_show_risk: true,
+        owner_kpi_qa: true
+      },
+      providerName: "MockAssistiveAiProvider (Offline Deterministic Mode \u2014 No Browser Key)",
+      modelId: "taqvion-mock-assist-v1",
+      isMockProvider: true
+    }
+  ];
+  const aiInteractionLogs = [
+    {
+      ...base8("ailog-seed-1", "ten-arogya", "usr-arogya-doc1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      feature: "chart_summary",
+      providerLabel: "MockAssistiveAiProvider (Client-Safe Deterministic)",
+      model: "taqvion-mock-assist-v1",
+      promptVersion: "chart-sum-v1.0",
+      patientId: "pat-arogya-1",
+      inputSummary: "Chart summary requested for UHID AHM/2026-27/00001 (Aarav Vyas)",
+      outputText: "AI DRAFT \u2014 Longitudinal Summary: 42M with essential hypertension and Type 2 DM; severe Penicillin allergy flagged. Recent OPD follow-up notes BP stable; CBC & HbA1c released.",
+      sourceLinks: [
+        { label: "Patient 360", recordType: "patient", recordId: "pat-arogya-1", route: "/patients/pat-arogya-1" }
+      ],
+      isAiDraft: true,
+      requiresClinicianSignoff: true,
+      reviewerAction: "reviewed_noted",
+      reviewerId: "usr-arogya-doc1",
+      reviewerName: "Dr. Kavita Deshmukh",
+      reviewedAt: SEED_TS8,
+      reviewNote: "Verified against patient chart during OPD consult.",
+      phiExcluded: false
+    }
+  ];
+  const scheduledReports = [
+    {
+      ...base8("schrep-1", "ten-arogya", "usr-arogya-owner"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      name: "Daily Executive Revenue & Occupancy Digest",
+      reportType: "owner_kpi_summary",
+      cadence: "daily",
+      format: "csv",
+      recipients: "owner@arogyacare.in, admin@arogyacare.in",
+      lastRunAt: SEED_TS8,
+      isActive: true
+    },
+    {
+      ...base8("schrep-2", "ten-arogya", "usr-arogya-owner"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      name: "Weekly Claim Rejections & Data Quality Audit",
+      reportType: "data_quality_audit",
+      cadence: "weekly",
+      format: "pdf",
+      recipients: "owner@arogyacare.in, billing@arogyacare.in",
+      isActive: true
+    }
+  ];
+  const patientPortalPrefs = [
+    {
+      patientId: "pat-arogya-1",
+      language: "en",
+      largeText: false,
+      lowBandwidth: false,
+      updatedAt: SEED_TS8
+    }
+  ];
+  const otpChallenges = [];
+  const familyMinorPatient = {
+    ...base8("pat-arogya-minor-1", "ten-arogya", "usr-arogya-rec"),
+    hospitalId: "hosp-arogya-1",
+    branchId: "br-ahm",
+    uhid: "AHM/2026-27/00091",
+    fullName: "Reyansh Vyas",
+    sex: "M",
+    dob: "2017-08-14",
+    ageYears: 8,
+    mobile: "9825099001",
+    city: "Ahmedabad",
+    pinCode: "380009",
+    bloodGroup: "O+",
+    guardianName: "Aarav Vyas",
+    guardianRelation: "Father",
+    allergies: [],
+    alerts: ["Paediatric growth follow-up"],
+    payerClass: "cash"
+  };
+  const dqIncompletePatient = {
+    ...base8("pat-arogya-dq-1", "ten-arogya", "usr-arogya-rec"),
+    hospitalId: "hosp-arogya-1",
+    branchId: "br-ahm",
+    uhid: "AHM/2026-27/00092",
+    fullName: "Kavya Pandya (DQ Sample)",
+    sex: "F",
+    dob: "2019-03-10",
+    ageYears: 7,
+    mobile: "9825099092",
+    city: "Ahmedabad",
+    pinCode: "",
+    // deliberate missing PIN + missing guardian on minor
+    bloodGroup: "A+",
+    allergies: [],
+    alerts: [],
+    payerClass: "cash"
+  };
+  const extraConsents = [
+    {
+      ...base8("con-minor-1", "ten-arogya", "usr-arogya-rec"),
+      patientId: familyMinorPatient.id,
+      consentType: "treatment",
+      consentVersion: "v2.1-GUJ",
+      language: "en",
+      status: "active",
+      grantedAt: SEED_TS8,
+      revokedAt: null,
+      capturedBy: "Priya Solanki (Guardian Consent)"
+    },
+    {
+      ...base8("con-minor-2", "ten-arogya", "usr-arogya-rec"),
+      patientId: familyMinorPatient.id,
+      consentType: "data_sharing",
+      consentVersion: "v2.1-GUJ",
+      language: "en",
+      status: "active",
+      grantedAt: SEED_TS8,
+      revokedAt: null,
+      capturedBy: "Priya Solanki (Guardian Consent)"
+    }
+  ];
+  const staleDate = new Date(Date.now() - 12 * 864e5).toISOString();
+  const extraCharges = [
+    {
+      id: "chg-dq-orphan-1",
+      tenantId: "ten-arogya",
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: "pat-arogya-2",
+      sourceRef: "orphan_sample:missing_bill_ref",
+      serviceId: "srv-ten-arogya-5",
+      serviceName: "Dressing & Minor Wound Care (Stale Unbilled)",
+      category: "procedure",
+      priceList: "cash",
+      quantity: 1,
+      unitPricePaise: 45e3,
+      gstPercent: 0,
+      totalPaise: 45e3,
+      description: "Seeded stale unbilled orphan charge for Data Quality detection",
+      status: "unbilled",
+      createdAt: staleDate,
+      createdBy: "usr-arogya-nurse",
+      updatedAt: staleDate,
+      updatedBy: "usr-arogya-nurse",
+      version: 1,
+      deletedAt: null
+    }
+  ];
+  return {
+    aiFeatureConfigs,
+    aiInteractionLogs,
+    scheduledReports,
+    patientPortalPrefs,
+    otpChallenges,
+    extraPatients: [familyMinorPatient, dqIncompletePatient],
+    extraConsents,
+    extraCharges
+  };
+}
+
+// src/api/seedStep9b.ts
+var SEED_TS9 = "2026-04-01T09:00:00.000Z";
+function base9(id, tenantId, createdBy = "system") {
+  return {
+    id,
+    tenantId,
+    createdAt: SEED_TS9,
+    createdBy,
+    updatedAt: SEED_TS9,
+    updatedBy: createdBy,
+    version: 1,
+    deletedAt: null
+  };
+}
+var TELEMEDICINE_LEGAL_DISCLAIMER = "UNVERIFIED DEMO POLICY: All configurable telemedicine rules below (consultation eligibility, drug schedule restrictions, follow-up limits, recording consent) are marked UNVERIFIED. Current NMC Telemedicine Practice Guidelines (India) and state medical council rules MUST be reviewed and signed off by the hospital\u2019s legal adviser before real clinical use.";
+function buildStep9bSeedData(patients, services, priceVersions) {
+  const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  const extraServices = [
+    {
+      ...base9("srv-ten-arogya-tele-1", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      code: "TELE-CONS-01",
+      name: "Video Teleconsultation \u2014 General Medicine",
+      category: "consultation",
+      departmentName: "General Medicine",
+      sacHsnCode: "999312",
+      gstPercent: 0,
+      isActive: true
+    },
+    {
+      ...base9("srv-ten-arogya-tele-2", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      code: "TELE-CARD-01",
+      name: "Video Teleconsultation \u2014 Senior Cardiologist",
+      category: "consultation",
+      departmentName: "Cardiology",
+      sacHsnCode: "999312",
+      gstPercent: 0,
+      isActive: true
+    },
+    {
+      ...base9("srv-ten-surya-tele-1", "ten-surya"),
+      hospitalId: "hosp-surya-1",
+      code: "SY-TELE-CARD",
+      name: "Video Teleconsultation \u2014 Cardiology",
+      category: "consultation",
+      departmentName: "Interventional Cardiology",
+      sacHsnCode: "999312",
+      gstPercent: 0,
+      isActive: true
+    }
+  ];
+  const multipliers = {
+    cash: 1,
+    corporate: 0.9,
+    tpa: 1.15,
+    pmjay: 0.7,
+    staff: 0.5
+  };
+  const baseRates = {
+    "srv-ten-arogya-tele-1": 5e4,
+    // ₹500
+    "srv-ten-arogya-tele-2": 1e5,
+    // ₹1000
+    "srv-ten-surya-tele-1": 12e4
+    // ₹1200
+  };
+  const extraPriceVersions = [];
+  extraServices.forEach((srv) => {
+    Object.keys(multipliers).forEach((plist) => {
+      extraPriceVersions.push({
+        ...base9(`pv-${srv.id}-${plist}-v1`, srv.tenantId),
+        serviceId: srv.id,
+        priceList: plist,
+        amountPaise: Math.round(baseRates[srv.id] * multipliers[plist] / 100) * 100,
+        effectiveFrom: SEED_TS9,
+        supersededAt: null,
+        changeReason: "Initial FY 2026-27 Teleconsultation tariff",
+        isCurrent: true
+      });
+    });
+  });
+  const teleconsultSchedules = [
+    {
+      ...base9("telsch-ahm-doc1", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      departmentName: "General Medicine",
+      workingDays: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
+      sessions: [
+        { label: "Morning Tele-OPD", startTime: "12:00", endTime: "13:30" },
+        { label: "Evening Tele-OPD", startTime: "18:00", endTime: "19:30" }
+      ],
+      slotLengthMinutes: 15,
+      maxSlotsPerSession: 6,
+      teleconsultServiceId: "srv-ten-arogya-tele-1",
+      feePaise: 5e4,
+      isActive: true
+    },
+    {
+      ...base9("telsch-ahm-doc3", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      doctorId: "usr-arogya-doc3",
+      doctorName: "Dr. Siddharth Nair",
+      departmentName: "Cardiology",
+      workingDays: ["Mon", "Wed", "Fri", "Sat"],
+      sessions: [{ label: "Cardiology Video Clinic", startTime: "15:00", endTime: "16:30" }],
+      slotLengthMinutes: 20,
+      maxSlotsPerSession: 4,
+      teleconsultServiceId: "srv-ten-arogya-tele-2",
+      feePaise: 1e5,
+      isActive: true
+    },
+    {
+      ...base9("telsch-pun-doc1", "ten-surya"),
+      hospitalId: "hosp-surya-1",
+      branchId: "br-pun",
+      doctorId: "usr-surya-owner",
+      doctorName: "Dr. Arvind Kulkarni",
+      departmentName: "Interventional Cardiology",
+      workingDays: ["Mon", "Tue", "Thu", "Fri", "Sat"],
+      sessions: [{ label: "Pune Heart Tele-Clinic", startTime: "16:00", endTime: "17:30" }],
+      slotLengthMinutes: 20,
+      maxSlotsPerSession: 4,
+      teleconsultServiceId: "srv-ten-surya-tele-1",
+      feePaise: 12e4,
+      isActive: true
+    }
+  ];
+  const teleconsultPolicies = [
+    {
+      ...base9("telpol-arogya", "ten-arogya", "usr-arogya-admin"),
+      hospitalId: "hosp-arogya-1",
+      recordingAllowedByTenant: false,
+      // Recording OFF by default
+      allowFirstConsultRoutine: true,
+      maxFollowUpGapDays: 90,
+      restrictedDrugClasses: ["X_Narcotic", "H1"],
+      requirePreVisitPayment: true,
+      legalDisclaimer: TELEMEDICINE_LEGAL_DISCLAIMER,
+      rules: [
+        {
+          key: "first_consult_eligibility",
+          label: "First-Consult Video Eligibility [UNVERIFIED]",
+          description: "Allow non-emergency first consultations over video without physical examination.",
+          enabled: true,
+          valueText: "Routine / Chronic Screening Allowed (Exclude Red-Flag ER)",
+          isUnverified: true
+        },
+        {
+          key: "restricted_drug_classes",
+          label: "Restricted Drug Classes (Schedule X / Narcotics / H1) [UNVERIFIED]",
+          description: "Block or warn against prescribing Schedule X / Narcotics / H1 drugs during teleconsultation.",
+          enabled: true,
+          valueText: "X_Narcotic, H1",
+          isUnverified: true
+        },
+        {
+          key: "max_followup_gap",
+          label: "Maximum Follow-Up Window (Days) [UNVERIFIED]",
+          description: "Maximum gap since last physical visit to qualify as follow-up teleconsultation.",
+          enabled: true,
+          valueText: "90 days",
+          isUnverified: true
+        },
+        {
+          key: "recording_privacy_gate",
+          label: "Session Video Recording Tenant Switch [UNVERIFIED]",
+          description: "Tenant-wide master toggle; requires explicit patient recording consent before room recording can start.",
+          enabled: false,
+          valueText: "Disabled by default",
+          isUnverified: true
+        }
+      ]
+    },
+    {
+      ...base9("telpol-surya", "ten-surya", "usr-surya-owner"),
+      hospitalId: "hosp-surya-1",
+      recordingAllowedByTenant: false,
+      allowFirstConsultRoutine: false,
+      maxFollowUpGapDays: 60,
+      restrictedDrugClasses: ["X_Narcotic", "H1"],
+      requirePreVisitPayment: true,
+      legalDisclaimer: TELEMEDICINE_LEGAL_DISCLAIMER,
+      rules: [
+        {
+          key: "first_consult_eligibility",
+          label: "First-Consult Video Eligibility [UNVERIFIED]",
+          description: "Restrict teleconsultation to follow-up cardiac review unless emergency bypass approved.",
+          enabled: false,
+          valueText: "Follow-up only",
+          isUnverified: true
+        },
+        {
+          key: "restricted_drug_classes",
+          label: "Restricted Drug Classes [UNVERIFIED]",
+          description: "Disallow Schedule X / Narcotics / H1 on video prescriptions.",
+          enabled: true,
+          valueText: "X_Narcotic, H1",
+          isUnverified: true
+        },
+        {
+          key: "max_followup_gap",
+          label: "Maximum Follow-Up Window [UNVERIFIED]",
+          description: "Maximum gap since last in-person cardiac review.",
+          enabled: true,
+          valueText: "60 days",
+          isUnverified: true
+        }
+      ]
+    }
+  ];
+  const arogyaPat1 = patients.find((p) => p.id === "pat-arogya-1") ?? patients[0];
+  const suryaPat1 = patients.find((p) => p.id === "pat-surya-1");
+  const prevSrv = services.find((s) => s.id === "srv-ten-arogya-1");
+  const prevPv = priceVersions.find((p) => p.serviceId === prevSrv?.id && p.priceList === "cash");
+  void prevPv;
+  const extraAppointments = [
+    {
+      ...base9("apt-tele-seed-1", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: arogyaPat1.id,
+      patientName: arogyaPat1.fullName,
+      patientUhid: arogyaPat1.uhid,
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      departmentName: "General Medicine",
+      appointmentDate: today,
+      slotTime: "12:15",
+      source: "portal",
+      visitType: "follow_up",
+      appointmentType: "teleconsultation",
+      status: "booked",
+      chiefComplaint: "Review recent HbA1c and morning fasting sugar readings via video",
+      bookedAt: `${today}T06:30:00.000Z`,
+      chargeId: "chg-tele-seed-1"
+    },
+    {
+      ...base9("apt-tele-seed-2", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: arogyaPat1.id,
+      patientName: arogyaPat1.fullName,
+      patientUhid: arogyaPat1.uhid,
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      departmentName: "General Medicine",
+      appointmentDate: "2026-04-04",
+      slotTime: "12:00",
+      source: "reception",
+      visitType: "follow_up",
+      appointmentType: "teleconsultation",
+      status: "completed",
+      chiefComplaint: "Follow-up headache & BP review",
+      bookedAt: "2026-04-04T05:00:00.000Z",
+      consultStartedAt: "2026-04-04T06:32:00.000Z",
+      completedAt: "2026-04-04T06:48:00.000Z",
+      chargeId: "chg-tele-seed-2"
+    },
+    {
+      ...base9("apt-tele-seed-surya-1", "ten-surya", "usr-surya-owner"),
+      hospitalId: "hosp-surya-1",
+      branchId: "br-pun",
+      patientId: suryaPat1.id,
+      patientName: suryaPat1.fullName,
+      patientUhid: suryaPat1.uhid,
+      doctorId: "usr-surya-owner",
+      doctorName: "Dr. Arvind Kulkarni",
+      departmentName: "Interventional Cardiology",
+      appointmentDate: today,
+      slotTime: "16:20",
+      source: "portal",
+      visitType: "follow_up",
+      appointmentType: "teleconsultation",
+      status: "booked",
+      chiefComplaint: "Post-PTCA medication tolerance video check",
+      bookedAt: `${today}T07:00:00.000Z`,
+      chargeId: "chg-tele-seed-surya-1"
+    }
+  ];
+  const extraCharges = [
+    {
+      ...base9("chg-tele-seed-1", "ten-arogya", "usr-arogya-patient"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: arogyaPat1.id,
+      appointmentId: "apt-tele-seed-1",
+      sourceRef: "teleconsult:tele-seed-1:fee",
+      serviceId: "srv-ten-arogya-tele-1",
+      serviceName: "Video Teleconsultation \u2014 General Medicine",
+      category: "consultation",
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      priceVersionId: "pv-srv-ten-arogya-tele-1-cash-v1",
+      priceList: "cash",
+      quantity: 1,
+      unitPricePaise: 5e4,
+      gstPercent: 0,
+      totalPaise: 5e4,
+      description: "Pre-visit teleconsultation fee (12:15 slot)",
+      billingDocId: "bdoc-tele-seed-1",
+      status: "billed"
+    },
+    {
+      ...base9("chg-tele-seed-2", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: arogyaPat1.id,
+      appointmentId: "apt-tele-seed-2",
+      sourceRef: "teleconsult:tele-seed-2:fee",
+      serviceId: "srv-ten-arogya-tele-1",
+      serviceName: "Video Teleconsultation \u2014 General Medicine",
+      category: "consultation",
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      priceVersionId: "pv-srv-ten-arogya-tele-1-cash-v1",
+      priceList: "cash",
+      quantity: 1,
+      unitPricePaise: 5e4,
+      gstPercent: 0,
+      totalPaise: 5e4,
+      description: "Completed teleconsultation fee (2026-04-04)",
+      billingDocId: "bdoc-tele-seed-2",
+      status: "billed"
+    },
+    {
+      ...base9("chg-tele-seed-surya-1", "ten-surya", "usr-surya-owner"),
+      hospitalId: "hosp-surya-1",
+      branchId: "br-pun",
+      patientId: suryaPat1.id,
+      appointmentId: "apt-tele-seed-surya-1",
+      sourceRef: "teleconsult:tele-seed-surya-1:fee",
+      serviceId: "srv-ten-surya-tele-1",
+      serviceName: "Video Teleconsultation \u2014 Cardiology",
+      category: "consultation",
+      doctorId: "usr-surya-owner",
+      doctorName: "Dr. Arvind Kulkarni",
+      priceVersionId: "pv-srv-ten-surya-tele-1-cash-v1",
+      priceList: "cash",
+      quantity: 1,
+      unitPricePaise: 12e4,
+      gstPercent: 0,
+      totalPaise: 12e4,
+      description: "Cardiology teleconsultation fee",
+      billingDocId: "bdoc-tele-seed-surya-1",
+      status: "billed"
+    }
+  ];
+  const extraBillingDocs = [
+    {
+      ...base9("bdoc-tele-seed-1", "ten-arogya", "usr-arogya-patient"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      billNumber: `OPD-AHM/2026-27/00901`,
+      seriesType: "opd",
+      patientId: arogyaPat1.id,
+      patientName: arogyaPat1.fullName,
+      patientUhid: arogyaPat1.uhid,
+      payerClass: arogyaPat1.payerClass,
+      billedAt: `${today}T06:31:00.000Z`,
+      dueDate: today,
+      status: "paid",
+      lines: [
+        {
+          id: "bl-tele-1",
+          chargeId: "chg-tele-seed-1",
+          sourceRef: "teleconsult:tele-seed-1:fee",
+          serviceId: "srv-ten-arogya-tele-1",
+          serviceName: "Video Teleconsultation \u2014 General Medicine",
+          category: "consultation",
+          quantity: 1,
+          unitPricePaise: 5e4,
+          discountPaise: 0,
+          gstPercent: 0,
+          taxablePaise: 5e4,
+          gstPaise: 0,
+          lineTotalPaise: 5e4
+        }
+      ],
+      grossPaise: 5e4,
+      discountPaise: 0,
+      taxablePaise: 5e4,
+      gstPaise: 0,
+      netPayablePaise: 5e4,
+      paidPaise: 5e4,
+      refundedPaise: 0,
+      balanceDuePaise: 0,
+      tpaReceivablePaise: 0
+    },
+    {
+      ...base9("bdoc-tele-seed-2", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      billNumber: `OPD-AHM/2026-27/00902`,
+      seriesType: "opd",
+      patientId: arogyaPat1.id,
+      patientName: arogyaPat1.fullName,
+      patientUhid: arogyaPat1.uhid,
+      payerClass: arogyaPat1.payerClass,
+      billedAt: "2026-04-04T05:05:00.000Z",
+      dueDate: "2026-04-04",
+      status: "paid",
+      lines: [
+        {
+          id: "bl-tele-2",
+          chargeId: "chg-tele-seed-2",
+          sourceRef: "teleconsult:tele-seed-2:fee",
+          serviceId: "srv-ten-arogya-tele-1",
+          serviceName: "Video Teleconsultation \u2014 General Medicine",
+          category: "consultation",
+          quantity: 1,
+          unitPricePaise: 5e4,
+          discountPaise: 0,
+          gstPercent: 0,
+          taxablePaise: 5e4,
+          gstPaise: 0,
+          lineTotalPaise: 5e4
+        }
+      ],
+      grossPaise: 5e4,
+      discountPaise: 0,
+      taxablePaise: 5e4,
+      gstPaise: 0,
+      netPayablePaise: 5e4,
+      paidPaise: 5e4,
+      refundedPaise: 0,
+      balanceDuePaise: 0,
+      tpaReceivablePaise: 0
+    },
+    {
+      ...base9("bdoc-tele-seed-surya-1", "ten-surya", "usr-surya-owner"),
+      hospitalId: "hosp-surya-1",
+      branchId: "br-pun",
+      billNumber: `OPD-PUN/2026-27/00901`,
+      seriesType: "opd",
+      patientId: suryaPat1.id,
+      patientName: suryaPat1.fullName,
+      patientUhid: suryaPat1.uhid,
+      payerClass: suryaPat1.payerClass,
+      billedAt: `${today}T07:05:00.000Z`,
+      dueDate: today,
+      status: "issued",
+      lines: [
+        {
+          id: "bl-tele-surya-1",
+          chargeId: "chg-tele-seed-surya-1",
+          sourceRef: "teleconsult:tele-seed-surya-1:fee",
+          serviceId: "srv-ten-surya-tele-1",
+          serviceName: "Video Teleconsultation \u2014 Cardiology",
+          category: "consultation",
+          quantity: 1,
+          unitPricePaise: 12e4,
+          discountPaise: 0,
+          gstPercent: 0,
+          taxablePaise: 12e4,
+          gstPaise: 0,
+          lineTotalPaise: 12e4
+        }
+      ],
+      grossPaise: 12e4,
+      discountPaise: 0,
+      taxablePaise: 12e4,
+      gstPaise: 0,
+      netPayablePaise: 12e4,
+      paidPaise: 0,
+      refundedPaise: 0,
+      balanceDuePaise: 12e4,
+      tpaReceivablePaise: 0
+    }
+  ];
+  const extraPayments = [
+    {
+      ...base9("pay-tele-seed-1", "ten-arogya", "usr-arogya-patient"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      receiptNumber: "RCPT-AHM/2026-27/00901",
+      billId: "bdoc-tele-seed-1",
+      billNumber: "OPD-AHM/2026-27/00901",
+      patientId: arogyaPat1.id,
+      patientName: arogyaPat1.fullName,
+      patientUhid: arogyaPat1.uhid,
+      kind: "bill_payment",
+      totalAmountPaise: 5e4,
+      splits: [{ mode: "upi", amountPaise: 5e4, referenceNumber: "UPI-PORTAL-TELE-901" }],
+      collectedBy: "usr-arogya-patient",
+      collectedByName: arogyaPat1.fullName,
+      collectedAt: `${today}T06:32:00.000Z`
+    },
+    {
+      ...base9("pay-tele-seed-2", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      receiptNumber: "RCPT-AHM/2026-27/00902",
+      billId: "bdoc-tele-seed-2",
+      billNumber: "OPD-AHM/2026-27/00902",
+      patientId: arogyaPat1.id,
+      patientName: arogyaPat1.fullName,
+      patientUhid: arogyaPat1.uhid,
+      kind: "bill_payment",
+      totalAmountPaise: 5e4,
+      splits: [{ mode: "upi", amountPaise: 5e4, referenceNumber: "UPI-DESK-TELE-902" }],
+      collectedBy: "usr-arogya-rec",
+      collectedByName: "Priya Solanki",
+      collectedAt: "2026-04-04T05:06:00.000Z"
+    }
+  ];
+  const teleconsultSessions = [
+    {
+      ...base9("tele-seed-1", "ten-arogya", "usr-arogya-patient"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      appointmentId: "apt-tele-seed-1",
+      appointmentType: "teleconsultation",
+      roomCode: "TELE-AHM-2026-001",
+      patientId: arogyaPat1.id,
+      patientName: arogyaPat1.fullName,
+      patientUhid: arogyaPat1.uhid,
+      patientAgeYears: arogyaPat1.ageYears,
+      patientMobile: arogyaPat1.mobile,
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      departmentName: "General Medicine",
+      scheduledDate: today,
+      slotTime: "12:15",
+      bookingSource: "portal",
+      chiefComplaint: "Review recent HbA1c and morning fasting sugar readings via video",
+      status: "booked",
+      serviceId: "srv-ten-arogya-tele-1",
+      feePaise: 5e4,
+      chargeId: "chg-tele-seed-1",
+      billId: "bdoc-tele-seed-1",
+      paymentId: "pay-tele-seed-1",
+      paymentStatus: "paid",
+      recordingEnabled: false,
+      patientRecordingConsent: false
+    },
+    {
+      ...base9("tele-seed-2", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      appointmentId: "apt-tele-seed-2",
+      appointmentType: "teleconsultation",
+      roomCode: "TELE-AHM-2026-002",
+      patientId: arogyaPat1.id,
+      patientName: arogyaPat1.fullName,
+      patientUhid: arogyaPat1.uhid,
+      patientAgeYears: arogyaPat1.ageYears,
+      patientMobile: arogyaPat1.mobile,
+      doctorId: "usr-arogya-doc1",
+      doctorName: "Dr. Kavita Deshmukh",
+      departmentName: "General Medicine",
+      scheduledDate: "2026-04-04",
+      slotTime: "12:00",
+      bookingSource: "reception",
+      chiefComplaint: "Follow-up headache & BP review",
+      status: "completed",
+      serviceId: "srv-ten-arogya-tele-1",
+      feePaise: 5e4,
+      chargeId: "chg-tele-seed-2",
+      billId: "bdoc-tele-seed-2",
+      paymentId: "pay-tele-seed-2",
+      paymentStatus: "paid",
+      preConsultConsent: {
+        version: "v1.0-TELE-2026",
+        language: "en",
+        acceptedAt: "2026-04-04T06:28:00.000Z",
+        acceptedByUserId: "usr-arogya-patient",
+        acceptedByName: arogyaPat1.fullName,
+        statement: "Patient consented to telemedicine video consultation and understood emergency limitations."
+      },
+      identityCheck: {
+        confirmedAt: "2026-04-04T06:32:00.000Z",
+        confirmedByDoctorId: "usr-arogya-doc1",
+        confirmedByDoctorName: "Dr. Kavita Deshmukh",
+        confirmedName: arogyaPat1.fullName,
+        confirmedAgeYears: arogyaPat1.ageYears,
+        confirmedUhid: arogyaPat1.uhid
+      },
+      recordingEnabled: false,
+      patientRecordingConsent: false,
+      patientJoinedAt: "2026-04-04T06:30:00.000Z",
+      doctorJoinedAt: "2026-04-04T06:32:00.000Z",
+      startedAt: "2026-04-04T06:32:00.000Z",
+      endedAt: "2026-04-04T06:48:00.000Z",
+      durationMinutes: 16,
+      outcomeNotes: "BP controlled on Telma 40. Continue hydration and morning brisk walk."
+    },
+    {
+      ...base9("tele-seed-surya-1", "ten-surya", "usr-surya-owner"),
+      hospitalId: "hosp-surya-1",
+      branchId: "br-pun",
+      appointmentId: "apt-tele-seed-surya-1",
+      appointmentType: "teleconsultation",
+      roomCode: "TELE-PUN-2026-001",
+      patientId: suryaPat1.id,
+      patientName: suryaPat1.fullName,
+      patientUhid: suryaPat1.uhid,
+      patientAgeYears: suryaPat1.ageYears,
+      patientMobile: suryaPat1.mobile,
+      doctorId: "usr-surya-owner",
+      doctorName: "Dr. Arvind Kulkarni",
+      departmentName: "Interventional Cardiology",
+      scheduledDate: today,
+      slotTime: "16:20",
+      bookingSource: "portal",
+      chiefComplaint: "Post-PTCA medication tolerance video check",
+      status: "booked",
+      serviceId: "srv-ten-surya-tele-1",
+      feePaise: 12e4,
+      chargeId: "chg-tele-seed-surya-1",
+      billId: "bdoc-tele-seed-surya-1",
+      paymentStatus: "pending",
+      recordingEnabled: false,
+      patientRecordingConsent: false
+    }
+  ];
+  const teleconsultMessages = [
+    {
+      ...base9("telmsg-seed-1", "ten-arogya", "usr-arogya-patient"),
+      teleconsultId: "tele-seed-2",
+      senderUserId: "usr-arogya-patient",
+      senderName: arogyaPat1.fullName,
+      senderRole: "patient",
+      message: "Namaste Doctor, sharing my morning BP reading 126/80 mmHg.",
+      sentAt: "2026-04-04T06:33:00.000Z"
+    },
+    {
+      ...base9("telmsg-seed-2", "ten-arogya", "usr-arogya-doc1"),
+      teleconsultId: "tele-seed-2",
+      senderUserId: "usr-arogya-doc1",
+      senderName: "Dr. Kavita Deshmukh",
+      senderRole: "doctor",
+      message: "Good reading, Aarav. Please continue current dose and monitor twice weekly.",
+      sentAt: "2026-04-04T06:35:00.000Z"
+    }
+  ];
+  const teleconsultSharedFiles = [];
+  const teleconsultNotifications = [
+    {
+      ...base9("telnotif-seed-1", "ten-arogya", "system"),
+      teleconsultId: "tele-seed-1",
+      recipientUserId: "usr-arogya-patient",
+      recipientPatientId: arogyaPat1.id,
+      kind: "reminder",
+      title: "Upcoming Video Teleconsultation Today",
+      message: `Reminder: Your video consultation with Dr. Kavita Deshmukh is scheduled for ${today} at 12:15.`,
+      createdForDate: today
+    }
+  ];
+  return {
+    extraServices,
+    extraPriceVersions,
+    extraAppointments,
+    extraCharges,
+    extraBillingDocs,
+    extraPayments,
+    teleconsultSchedules,
+    teleconsultPolicies,
+    teleconsultSessions,
+    teleconsultMessages,
+    teleconsultSharedFiles,
+    teleconsultNotifications
+  };
+}
+
+// src/api/seedStep10.ts
+var SEED_TS10 = "2026-04-12T10:00:00.000Z";
+function base10(id, tenantId, createdBy = "system") {
+  return {
+    id,
+    tenantId,
+    createdAt: SEED_TS10,
+    createdBy,
+    updatedAt: SEED_TS10,
+    updatedBy: createdBy,
+    version: 1,
+    deletedAt: null
+  };
+}
+function buildStep10SeedData(patients) {
+  const minorPatient = {
+    ...base10("pat-arogya-minor1", "ten-arogya"),
+    hospitalId: "hosp-arogya-1",
+    branchId: "br-ahm",
+    uhid: "AHM/2026-27/00090",
+    fullName: "Vivaan Patel (Minor)",
+    sex: "M",
+    dob: "2018-06-15",
+    ageYears: 8,
+    mobile: "9825099001",
+    city: "Ahmedabad",
+    pinCode: "380009",
+    bloodGroup: "B+",
+    guardianName: "Aarav Vyas (Father)",
+    guardianRelation: "Father",
+    allergies: [],
+    alerts: ["Paediatric \u2014 Verifiable Guardian Consent Required (DPDP)"],
+    payerClass: "cash",
+    isRestrictedScope: false
+  };
+  const p1 = patients[0];
+  const p2 = patients[1] ?? patients[0];
+  const suryaPat = patients.find((p) => p.tenantId === "ten-surya") ?? patients[0];
+  const abdmCareContexts = [
+    {
+      ...base10("abdm-cc-1", "ten-arogya", "usr-arogya-doc1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: p1.id,
+      patientName: p1.fullName,
+      patientUhid: p1.uhid,
+      abhaNumber: p1.abhaNumber ?? "91-4421-8801-1000",
+      abhaAddress: p1.abhaAddress ?? "aarav.vyas@abdm",
+      careContextReference: `CC-${p1.uhid}-OPD-202604`,
+      displayTitle: "General Medicine OPD Visit \u2014 Hypertension & Diabetes Review",
+      linkedStatus: "sandbox_pending",
+      hipEndpointMarker: "UNVERIFIED (/v0.5/links/link/add-contexts)",
+      isUnverified: true,
+      linkedAt: "2026-04-08T10:30:00.000Z"
+    },
+    {
+      ...base10("abdm-cc-2", "ten-arogya", "usr-arogya-path"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: p1.id,
+      patientName: p1.fullName,
+      patientUhid: p1.uhid,
+      abhaNumber: p1.abhaNumber ?? "91-4421-8801-1000",
+      abhaAddress: p1.abhaAddress ?? "aarav.vyas@abdm",
+      careContextReference: `CC-${p1.uhid}-LAB-202604`,
+      displayTitle: "Pathology Diagnostics \u2014 CBC & HbA1c Released Report",
+      linkedStatus: "draft",
+      hipEndpointMarker: "UNVERIFIED (/v0.5/links/link/add-contexts)",
+      isUnverified: true,
+      linkedAt: "2026-04-09T14:15:00.000Z"
+    },
+    {
+      ...base10("abdm-cc-surya-1", "ten-surya", "usr-surya-owner"),
+      hospitalId: "hosp-surya-1",
+      branchId: "br-pun",
+      patientId: suryaPat.id,
+      patientName: suryaPat.fullName,
+      patientUhid: suryaPat.uhid,
+      abhaNumber: suryaPat.abhaNumber ?? "91-5531-7201-2000",
+      careContextReference: `CC-${suryaPat.uhid}-CARD-202604`,
+      displayTitle: "Interventional Cardiology Outpatient Summary",
+      linkedStatus: "draft",
+      hipEndpointMarker: "UNVERIFIED (/v0.5/links/link/add-contexts)",
+      isUnverified: true,
+      linkedAt: "2026-04-10T11:00:00.000Z"
+    }
+  ];
+  const abdmConsentArtefacts = [
+    {
+      ...base10("abdm-ca-1", "ten-arogya", "usr-arogya-doc1"),
+      patientId: p1.id,
+      patientName: p1.fullName,
+      patientUhid: p1.uhid,
+      artefactId: "ART-SBX-2026-000184",
+      hiecmHandle: "aarav.vyas@sbx (UNVERIFIED)",
+      purposeCode: "CAREMGT",
+      purposeLabel: "Care Management",
+      hiTypes: ["OPConsultation", "Prescription", "DiagnosticReport"],
+      status: "granted",
+      dateRangeFrom: "2026-01-01",
+      dateRangeTo: "2026-12-31",
+      expiryAt: "2026-12-31T18:29:59.000Z",
+      verificationNote: "UNVERIFIED: Local placeholder artefact \u2014 not signed by NHA ABDM HIE-CM.",
+      isUnverified: true
+    },
+    {
+      ...base10("abdm-ca-2", "ten-arogya", "usr-arogya-rec"),
+      patientId: p2.id,
+      patientName: p2.fullName,
+      patientUhid: p2.uhid,
+      artefactId: "ART-SBX-2026-000199",
+      hiecmHandle: "diya.parmar@sbx (UNVERIFIED)",
+      purposeCode: "HPAYMT",
+      purposeLabel: "Health Insurance / Claims Verification",
+      hiTypes: ["DischargeSummary", "DiagnosticReport"],
+      status: "requested",
+      dateRangeFrom: "2026-03-01",
+      dateRangeTo: "2026-06-30",
+      expiryAt: "2026-06-30T18:29:59.000Z",
+      verificationNote: "UNVERIFIED: Awaiting ABDM HIE-CM sandbox webhook callback.",
+      isUnverified: true
+    }
+  ];
+  const dpdpRetentionRules = [
+    ...["ten-arogya", "ten-surya"].flatMap((tid) => [
+      {
+        ...base10(`ret-${tid}-opd`, tid),
+        categoryCode: "opd_records",
+        categoryLabel: "OPD Clinical Notes & Prescriptions",
+        retentionYears: 5,
+        legalBasisNote: "Hospital clinical continuity schedule (NMC/clinical practice guideline baseline \u2014 configurable).",
+        blocksErasureWhileActive: true,
+        isUnverifiedStatutoryInterpretation: true
+      },
+      {
+        ...base10(`ret-${tid}-ipd`, tid),
+        categoryCode: "ipd_records",
+        categoryLabel: "IPD Case Sheets, MAR & Discharge Summaries",
+        retentionYears: 5,
+        legalBasisNote: "Inpatient medical record retention (Hospital Policy \u2014 configurable).",
+        blocksErasureWhileActive: true,
+        isUnverifiedStatutoryInterpretation: true
+      },
+      {
+        ...base10(`ret-${tid}-mlc`, tid),
+        categoryCode: "mlc_medico_legal",
+        categoryLabel: "Medico-Legal (MLC), ER Trauma & Death Records",
+        retentionYears: 10,
+        legalBasisNote: "UNVERIFIED statutory minimum \u2014 judicial / police MLC records must not be erased while under legal hold.",
+        blocksErasureWhileActive: true,
+        isUnverifiedStatutoryInterpretation: true
+      },
+      {
+        ...base10(`ret-${tid}-billing`, tid),
+        categoryCode: "billing_gst",
+        categoryLabel: "GST Tax Invoices, Credit Notes & Ledger",
+        retentionYears: 8,
+        legalBasisNote: "UNVERIFIED: CGST/Income Tax books retention window.",
+        blocksErasureWhileActive: true,
+        isUnverifiedStatutoryInterpretation: true
+      },
+      {
+        ...base10(`ret-${tid}-paed`, tid),
+        categoryCode: "paediatric_minor",
+        categoryLabel: "Paediatric & Minor (<18y) Care Records",
+        retentionYears: 18,
+        minorRuleNote: "Retain until minor attains age 21 or configured retention years, whichever is later.",
+        legalBasisNote: "DPDP Section 9 guardian protection + paediatric continuity.",
+        blocksErasureWhileActive: true,
+        isUnverifiedStatutoryInterpretation: true
+      },
+      {
+        ...base10(`ret-${tid}-audit`, tid),
+        categoryCode: "audit_logs",
+        categoryLabel: "Immutable Security & Access Audit Trail",
+        retentionYears: 7,
+        legalBasisNote: "Security & accountability logs are append-only.",
+        blocksErasureWhileActive: true,
+        isUnverifiedStatutoryInterpretation: true
+      }
+    ])
+  ];
+  const dpdpRequests = [
+    {
+      ...base10("dpdp-req-1", "ten-arogya", "usr-arogya-patient"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      requestNumber: "DPDP/AHM/2026-27/00001",
+      patientId: p1.id,
+      patientName: p1.fullName,
+      patientUhid: p1.uhid,
+      isMinor: false,
+      guardianVerified: true,
+      requestType: "access",
+      details: "Requesting consolidated summary of stored clinical records, consents, and billing disclosures.",
+      status: "submitted",
+      retentionHolds: []
+    },
+    {
+      ...base10("dpdp-req-2", "ten-arogya", "usr-arogya-rec"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      requestNumber: "DPDP/AHM/2026-27/00002",
+      patientId: minorPatient.id,
+      patientName: minorPatient.fullName,
+      patientUhid: minorPatient.uhid,
+      isMinor: true,
+      guardianName: "Aarav Vyas (Father)",
+      guardianVerified: true,
+      requestType: "correction",
+      details: "Update emergency contact city spelling for paediatric profile.",
+      correctionField: "city",
+      correctionNewValue: "Ahmedabad West",
+      status: "submitted",
+      retentionHolds: []
+    }
+  ];
+  const dpdpBreachLogs = [
+    {
+      ...base10("breach-1", "ten-arogya", "usr-arogya-admin"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      incidentNumber: "SEC-INC/AHM/2026-27/00001",
+      title: "Misdirected OPD Prescription Print Pickup (Contained at Desk)",
+      discoveredAt: "2026-04-06T12:20:00.000Z",
+      category: "misdirected_print_or_message",
+      severity: "low",
+      affectedPatientCount: 1,
+      dataCategoriesExposed: ["Patient Name", "OPD Rx Printout"],
+      rootCause: "Shared reception printer tray picked up without UHID barcode verification.",
+      containmentActions: "Retrieved physical printout within 3 minutes before patient exited; retrained counter staff.",
+      dpbReportingDeadlineNote: "UNVERIFIED: Evaluate intimation threshold to Data Protection Board of India (DPB) & affected principal.",
+      certInReportingNote: "UNVERIFIED: Evaluate CERT-In 6-hour cyber incident reporting applicability per official directions.",
+      status: "contained",
+      reportedByName: "Meera Trivedi"
+    }
+  ];
+  return {
+    extraMinorPatients: [minorPatient],
+    abdmCareContexts,
+    abdmConsentArtefacts,
+    dpdpRequests,
+    dpdpBreachLogs,
+    dpdpRetentionRules,
+    offlineSyncQueue: []
+  };
+}
+
+// src/api/seed.ts
+var SEED_TS11 = "2026-04-01T09:00:00.000Z";
+function base11(id, tenantId, createdBy = "system") {
+  return {
+    id,
+    tenantId,
+    createdAt: SEED_TS11,
+    createdBy,
+    updatedAt: SEED_TS11,
+    updatedBy: createdBy,
+    version: 1,
+    deletedAt: null
+  };
+}
+function buildSeedDatabase() {
+  const tenants = [
+    {
+      ...base11("ten-arogya", "ten-arogya"),
+      name: "Arogya Care Hospitals",
+      legalName: "Arogya Care Hospitals Pvt. Ltd.",
+      edition: "enterprise",
+      subscriptionStatus: "active",
+      primaryContactName: "Rajeshbhai Patel",
+      primaryContactEmail: "rajesh.patel@arogyacare.in",
+      primaryContactMobile: "9825011223",
+      modules: {
+        opd: true,
+        emr: true,
+        lab: true,
+        pharmacy: true,
+        store: true,
+        billing: true,
+        insurance: true,
+        ipd: true,
+        er_icu_ot: true,
+        support: true,
+        portal: true,
+        ai_assistant: false
+      }
+    },
+    {
+      ...base11("ten-surya", "ten-surya"),
+      name: "Surya Health Foundation",
+      legalName: "Surya Health & Research Foundation",
+      edition: "growth",
+      subscriptionStatus: "trial",
+      primaryContactName: "Dr. Arvind Kulkarni",
+      primaryContactEmail: "arvind.kulkarni@suryahealth.in",
+      primaryContactMobile: "9822044556",
+      trialEndsAt: "2026-12-31T18:29:59.000Z",
+      modules: {
+        opd: true,
+        emr: true,
+        lab: true,
+        pharmacy: true,
+        store: false,
+        billing: true,
+        insurance: true,
+        ipd: true,
+        er_icu_ot: false,
+        support: false,
+        portal: true,
+        ai_assistant: false
+      }
+    }
+  ];
+  const hospitals = [
+    {
+      ...base11("hosp-arogya-1", "ten-arogya"),
+      name: "Arogya Multispecialty Hospital",
+      code: "AMH",
+      registrationNumber: "GJ/AHM/HOSP/2019/04821",
+      gstin: "24AABCA4321D1Z5",
+      phone: "07926401100",
+      email: "care@arogyacare.in",
+      address: {
+        line1: "14, C.G. Road, Near Swastik Cross Road",
+        line2: "Navrangpura",
+        city: "Ahmedabad",
+        state: "Gujarat",
+        pinCode: "380009"
+      },
+      letterhead: {
+        headerTitle: "Arogya Multispecialty Hospital",
+        headerSubtitle: "A Unit of Arogya Care Hospitals Pvt. Ltd. \xB7 Ahmedabad & Surat",
+        registrationLine: "Reg. No: GJ/AHM/HOSP/2019/04821 | GSTIN: 24AABCA4321D1Z5 | Helpline: 079-2640-1100",
+        footerLine: "14, C.G. Road, Navrangpura, Ahmedabad 380009 \xB7 24x7 Emergency & Trauma Care"
+      }
+    },
+    {
+      ...base11("hosp-surya-1", "ten-surya"),
+      name: "Surya Heart & Trauma Centre",
+      code: "SHTC",
+      registrationNumber: "MH/PUN/HOSP/2021/09114",
+      gstin: "27AADCS8891M1Z2",
+      phone: "02025532200",
+      email: "desk@suryahealth.in",
+      address: {
+        line1: "88, Fergusson College Road",
+        line2: "Shivajinagar",
+        city: "Pune",
+        state: "Maharashtra",
+        pinCode: "411005"
+      },
+      letterhead: {
+        headerTitle: "Surya Heart & Trauma Centre",
+        headerSubtitle: "Surya Health & Research Foundation \xB7 Pune",
+        registrationLine: "Reg. No: MH/PUN/HOSP/2021/09114 | GSTIN: 27AADCS8891M1Z2 | Phone: 020-2553-2200",
+        footerLine: "88, Fergusson College Road, Shivajinagar, Pune 411005"
+      }
+    }
+  ];
+  const branches = [
+    {
+      ...base11("br-ahm", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      name: "Ahmedabad \u2014 Navrangpura (Main)",
+      code: "AHM",
+      phone: "07926401100",
+      email: "ahm@arogyacare.in",
+      address: { line1: "14, C.G. Road, Navrangpura", city: "Ahmedabad", state: "Gujarat", pinCode: "380009" },
+      isMain: true,
+      isActive: true
+    },
+    {
+      ...base11("br-srt", "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      name: "Surat \u2014 Adajan Diagnostics & Care",
+      code: "SRT",
+      phone: "02612784400",
+      email: "surat@arogyacare.in",
+      address: { line1: "21, Honey Park Road, Adajan", city: "Surat", state: "Gujarat", pinCode: "395009" },
+      isMain: false,
+      isActive: true
+    },
+    {
+      ...base11("br-pun", "ten-surya"),
+      hospitalId: "hosp-surya-1",
+      name: "Pune \u2014 Shivajinagar Centre",
+      code: "PUN",
+      phone: "02025532200",
+      email: "pune@suryahealth.in",
+      address: { line1: "88, F.C. Road, Shivajinagar", city: "Pune", state: "Maharashtra", pinCode: "411005" },
+      isMain: true,
+      isActive: true
+    }
+  ];
+  const departments = [
+    { ...base11("dept-ahm-gm", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", name: "General Medicine", code: "GM", type: "clinical", headName: "Dr. Kavita Deshmukh", isActive: true },
+    { ...base11("dept-ahm-paed", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", name: "Paediatrics", code: "PAED", type: "clinical", headName: "Dr. Rohan Mehta", isActive: true },
+    { ...base11("dept-ahm-card", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", name: "Cardiology", code: "CARD", type: "clinical", headName: "Dr. Siddharth Nair", isActive: true },
+    { ...base11("dept-ahm-ortho", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", name: "Orthopaedics", code: "ORTHO", type: "clinical", headName: "Dr. Vikramjeet Gill", isActive: true },
+    { ...base11("dept-ahm-lab", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", name: "Pathology & Microbiology", code: "PATH", type: "diagnostic", headName: "Dr. Ananya Banerjee", isActive: true },
+    { ...base11("dept-ahm-pharm", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-ahm", name: "Clinical Pharmacy", code: "PHARM", type: "support", headName: "Manish Joshi", isActive: true },
+    { ...base11("dept-srt-gm", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-srt", name: "General Medicine", code: "GM", type: "clinical", headName: "Dr. Pratik Shah", isActive: true },
+    { ...base11("dept-srt-obg", "ten-arogya"), hospitalId: "hosp-arogya-1", branchId: "br-srt", name: "Obstetrics & Gynaecology", code: "OBG", type: "clinical", headName: "Dr. Nidhi Desai", isActive: true },
+    { ...base11("dept-pun-card", "ten-surya"), hospitalId: "hosp-surya-1", branchId: "br-pun", name: "Interventional Cardiology", code: "ICARD", type: "clinical", headName: "Dr. Arvind Kulkarni", isActive: true },
+    { ...base11("dept-pun-er", "ten-surya"), hospitalId: "hosp-surya-1", branchId: "br-pun", name: "Emergency & Trauma", code: "ER", type: "clinical", headName: "Dr. Sameer Joshi", isActive: true },
+    { ...base11("dept-pun-lab", "ten-surya"), hospitalId: "hosp-surya-1", branchId: "br-pun", name: "Central Diagnostics Lab", code: "LAB", type: "diagnostic", headName: "Dr. Pallavi Gokhale", isActive: true }
+  ];
+  const beds = [
+    ...Array.from({ length: 8 }, (_, i) => ({
+      ...base11(`bed-ahm-gw-${i + 1}`, "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      departmentId: "dept-ahm-gm",
+      wardName: "Sardar General Ward",
+      wardType: "general",
+      roomNumber: "GW-101",
+      bedCode: `AHM-GW-${String(i + 1).padStart(2, "0")}`,
+      status: i < 3 ? "occupied" : i === 3 ? "cleaning" : "available",
+      dailyRatePaise: 18e4
+    })),
+    ...Array.from({ length: 6 }, (_, i) => ({
+      ...base11(`bed-ahm-icu-${i + 1}`, "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      departmentId: "dept-ahm-card",
+      wardName: "Cardiac ICU",
+      wardType: "icu",
+      roomNumber: `ICU-${i + 1}`,
+      bedCode: `AHM-ICU-${String(i + 1).padStart(2, "0")}`,
+      status: i < 2 ? "occupied" : i === 2 ? "reserved" : "available",
+      dailyRatePaise: 85e4
+    })),
+    ...Array.from({ length: 4 }, (_, i) => ({
+      ...base11(`bed-srt-pvt-${i + 1}`, "ten-arogya"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-srt",
+      departmentId: "dept-srt-obg",
+      wardName: "Matrushri Deluxe Suite",
+      wardType: "private",
+      roomNumber: `PVT-20${i + 1}`,
+      bedCode: `SRT-PVT-${String(i + 1).padStart(2, "0")}`,
+      status: i === 0 ? "occupied" : "available",
+      dailyRatePaise: 52e4
+    })),
+    ...Array.from({ length: 6 }, (_, i) => ({
+      ...base11(`bed-pun-icu-${i + 1}`, "ten-surya"),
+      hospitalId: "hosp-surya-1",
+      branchId: "br-pun",
+      departmentId: "dept-pun-card",
+      wardName: "Surya Coronary Care Unit",
+      wardType: "icu",
+      roomNumber: `CCU-${i + 1}`,
+      bedCode: `PUN-CCU-${String(i + 1).padStart(2, "0")}`,
+      status: i < 2 ? "occupied" : "available",
+      dailyRatePaise: 92e4
+    }))
+  ];
+  const roles = [
+    {
+      ...base11("role-platform-super", "platform"),
+      code: ROLE_TEMPLATES.super_admin.code,
+      name: ROLE_TEMPLATES.super_admin.name,
+      description: ROLE_TEMPLATES.super_admin.description,
+      isSystem: true,
+      permissions: ROLE_TEMPLATES.super_admin.permissions
+    },
+    ...["ten-arogya", "ten-surya"].flatMap(
+      (tid) => Object.entries(ROLE_TEMPLATES).filter(([k]) => k !== "super_admin").map(([key, tpl]) => ({
+        ...base11(`role-${tid}-${key}`, tid),
+        code: tpl.code,
+        name: tpl.name,
+        description: tpl.description,
+        isSystem: true,
+        permissions: [...tpl.permissions]
+      }))
+    )
+  ];
+  const users = [
+    { ...base11("usr-founder-super", "platform"), fullName: "TAQVION Founder", email: "taqvion91@gmail.com", username: "taqvion.founder", mobile: "9900000000", passwordDemo: "__SERVER_MANAGED__", designation: "Founder & Platform Super Admin", isSuperAdmin: true, isActive: true, isDemoAccount: false },
+    { ...base11("usr-arogya-owner", "ten-arogya"), fullName: "Rajeshbhai Patel", email: "owner@arogyacare.in", mobile: "9825011223", passwordDemo: "demo123", designation: "Managing Director", isSuperAdmin: false, isActive: true, isDemoAccount: true },
+    { ...base11("usr-arogya-admin", "ten-arogya"), fullName: "Meera Trivedi", email: "admin@arogyacare.in", mobile: "9825011224", passwordDemo: "demo123", designation: "Medical Superintendent & Admin", isSuperAdmin: false, isActive: true, isDemoAccount: true },
+    { ...base11("usr-arogya-rec", "ten-arogya"), fullName: "Priya Solanki", email: "reception@arogyacare.in", mobile: "9825011225", passwordDemo: "demo123", designation: "Front Desk Coordinator", isSuperAdmin: false, isActive: true, isDemoAccount: true },
+    { ...base11("usr-arogya-doc1", "ten-arogya"), fullName: "Dr. Kavita Deshmukh", email: "doctor@arogyacare.in", mobile: "9825011226", passwordDemo: "demo123", designation: "Senior Physician (MD)", departmentName: "General Medicine", isSuperAdmin: false, isActive: true, isDemoAccount: true },
+    { ...base11("usr-arogya-doc2", "ten-arogya"), fullName: "Dr. Rohan Mehta", email: "rohan.mehta@arogyacare.in", mobile: "9825011227", passwordDemo: "demo123", designation: "Consultant Paediatrician", departmentName: "Paediatrics", isSuperAdmin: false, isActive: true },
+    { ...base11("usr-arogya-doc3", "ten-arogya"), fullName: "Dr. Siddharth Nair", email: "siddharth.nair@arogyacare.in", mobile: "9825011228", passwordDemo: "demo123", designation: "Senior Cardiologist", departmentName: "Cardiology", isSuperAdmin: false, isActive: true },
+    { ...base11("usr-arogya-doc4", "ten-arogya"), fullName: "Dr. Vikramjeet Gill", email: "vikram.gill@arogyacare.in", mobile: "9825011229", passwordDemo: "demo123", designation: "Orthopaedic Surgeon", departmentName: "Orthopaedics", isSuperAdmin: false, isActive: true },
+    { ...base11("usr-arogya-doc5", "ten-arogya"), fullName: "Dr. Nidhi Desai", email: "nidhi.desai@arogyacare.in", mobile: "9825011230", passwordDemo: "demo123", designation: "Consultant OBG", departmentName: "Obstetrics & Gynaecology", isSuperAdmin: false, isActive: true },
+    { ...base11("usr-arogya-resident", "ten-arogya"), fullName: "Dr. Pooja Kulkarni", email: "resident@arogyacare.in", mobile: "9825011238", passwordDemo: "demo123", designation: "Junior Resident (MD Medicine)", departmentName: "General Medicine", isSuperAdmin: false, isActive: true, isDemoAccount: true },
+    { ...base11("usr-arogya-nurse", "ten-arogya"), fullName: "Sister Lincy Thomas", email: "nurse@arogyacare.in", mobile: "9825011231", passwordDemo: "demo123", designation: "Nursing Supervisor", departmentName: "General Medicine", isSuperAdmin: false, isActive: true, isDemoAccount: true },
+    { ...base11("usr-arogya-labtech", "ten-arogya"), fullName: "Harshad Parmar", email: "labtech@arogyacare.in", mobile: "9825011232", passwordDemo: "demo123", designation: "Senior Lab Technologist", departmentName: "Pathology & Microbiology", isSuperAdmin: false, isActive: true, isDemoAccount: true },
+    { ...base11("usr-arogya-path", "ten-arogya"), fullName: "Dr. Ananya Banerjee", email: "pathologist@arogyacare.in", mobile: "9825011233", passwordDemo: "demo123", designation: "Chief Pathologist (MD)", departmentName: "Pathology & Microbiology", isSuperAdmin: false, isActive: true, isDemoAccount: true },
+    { ...base11("usr-arogya-pharm", "ten-arogya"), fullName: "Manish Joshi", email: "pharmacy@arogyacare.in", mobile: "9825011234", passwordDemo: "demo123", designation: "Chief Pharmacist", departmentName: "Clinical Pharmacy", isSuperAdmin: false, isActive: true, isDemoAccount: true },
+    { ...base11("usr-arogya-pharm2", "ten-arogya"), fullName: "Ritu Dave", email: "pharmacy2@arogyacare.in", mobile: "9825011239", passwordDemo: "demo123", designation: "Senior Duty Pharmacist", departmentName: "Clinical Pharmacy", isSuperAdmin: false, isActive: true, isDemoAccount: true },
+    { ...base11("usr-arogya-store", "ten-arogya"), fullName: "Dinesh Rathod", email: "store@arogyacare.in", mobile: "9825011235", passwordDemo: "demo123", designation: "Central Store Manager", isSuperAdmin: false, isActive: true, isDemoAccount: true },
+    { ...base11("usr-arogya-billing", "ten-arogya"), fullName: "Sneha Chawla", email: "billing@arogyacare.in", mobile: "9825011236", passwordDemo: "demo123", designation: "Billing & Revenue Officer", isSuperAdmin: false, isActive: true, isDemoAccount: true },
+    { ...base11("usr-arogya-tpa", "ten-arogya"), fullName: "Karanveer Malhotra", email: "tpa@arogyacare.in", mobile: "9825011237", passwordDemo: "demo123", designation: "Insurance & TPA Coordinator", isSuperAdmin: false, isActive: true, isDemoAccount: true },
+    { ...base11("usr-arogya-patient", "ten-arogya"), fullName: "Aarav Vyas (Patient)", email: "patient@arogyacare.in", mobile: "9825099001", passwordDemo: "demo123", designation: "Patient Portal User", isSuperAdmin: false, isActive: true, isDemoAccount: true },
+    // Surya Tenant Users (including 3 doctors)
+    { ...base11("usr-surya-owner", "ten-surya"), fullName: "Dr. Arvind Kulkarni", email: "owner@suryahealth.in", mobile: "9822044556", passwordDemo: "demo123", designation: "Founder & Chief Cardiologist", departmentName: "Interventional Cardiology", isSuperAdmin: false, isActive: true, isDemoAccount: true },
+    { ...base11("usr-surya-doc2", "ten-surya"), fullName: "Dr. Sameer Joshi", email: "sameer.joshi@suryahealth.in", mobile: "9822044557", passwordDemo: "demo123", designation: "Head of Emergency", departmentName: "Emergency & Trauma", isSuperAdmin: false, isActive: true },
+    { ...base11("usr-surya-doc3", "ten-surya"), fullName: "Dr. Pallavi Gokhale", email: "pallavi.gokhale@suryahealth.in", mobile: "9822044558", passwordDemo: "demo123", designation: "Consultant Pathologist", departmentName: "Central Diagnostics Lab", isSuperAdmin: false, isActive: true }
+  ];
+  const memberships = [
+    { ...base11("mem-founder-super", "platform"), userId: "usr-founder-super", hospitalId: "platform", branchId: "platform", allowedBranchIds: ["platform"], roleIds: ["role-platform-super"], isActive: true },
+    // Multi-role owner (Owner + Hospital Admin)
+    { ...base11("mem-arogya-owner", "ten-arogya"), userId: "usr-arogya-owner", hospitalId: "hosp-arogya-1", branchId: "br-ahm", allowedBranchIds: ["br-ahm", "br-srt"], roleIds: ["role-ten-arogya-hospital_owner", "role-ten-arogya-hospital_admin"], isActive: true },
+    { ...base11("mem-arogya-admin", "ten-arogya"), userId: "usr-arogya-admin", hospitalId: "hosp-arogya-1", branchId: "br-ahm", allowedBranchIds: ["br-ahm", "br-srt"], roleIds: ["role-ten-arogya-hospital_admin"], isActive: true },
+    { ...base11("mem-arogya-rec", "ten-arogya"), userId: "usr-arogya-rec", hospitalId: "hosp-arogya-1", branchId: "br-ahm", allowedBranchIds: ["br-ahm"], roleIds: ["role-ten-arogya-reception"], isActive: true },
+    // Multi-role doctor (Doctor + Hospital Admin) to demonstrate role switcher easily
+    { ...base11("mem-arogya-doc1", "ten-arogya"), userId: "usr-arogya-doc1", hospitalId: "hosp-arogya-1", branchId: "br-ahm", allowedBranchIds: ["br-ahm", "br-srt"], roleIds: ["role-ten-arogya-doctor", "role-ten-arogya-hospital_admin"], isActive: true },
+    { ...base11("mem-arogya-doc2", "ten-arogya"), userId: "usr-arogya-doc2", hospitalId: "hosp-arogya-1", branchId: "br-ahm", allowedBranchIds: ["br-ahm"], roleIds: ["role-ten-arogya-doctor"], isActive: true },
+    { ...base11("mem-arogya-doc3", "ten-arogya"), userId: "usr-arogya-doc3", hospitalId: "hosp-arogya-1", branchId: "br-ahm", allowedBranchIds: ["br-ahm"], roleIds: ["role-ten-arogya-doctor"], isActive: true },
+    { ...base11("mem-arogya-doc4", "ten-arogya"), userId: "usr-arogya-doc4", hospitalId: "hosp-arogya-1", branchId: "br-ahm", allowedBranchIds: ["br-ahm"], roleIds: ["role-ten-arogya-doctor"], isActive: true },
+    { ...base11("mem-arogya-doc5", "ten-arogya"), userId: "usr-arogya-doc5", hospitalId: "hosp-arogya-1", branchId: "br-srt", allowedBranchIds: ["br-srt"], roleIds: ["role-ten-arogya-doctor"], isActive: true },
+    { ...base11("mem-arogya-resident", "ten-arogya"), userId: "usr-arogya-resident", hospitalId: "hosp-arogya-1", branchId: "br-ahm", allowedBranchIds: ["br-ahm"], roleIds: ["role-ten-arogya-resident"], isActive: true },
+    { ...base11("mem-arogya-nurse", "ten-arogya"), userId: "usr-arogya-nurse", hospitalId: "hosp-arogya-1", branchId: "br-ahm", allowedBranchIds: ["br-ahm"], roleIds: ["role-ten-arogya-nurse"], isActive: true },
+    { ...base11("mem-arogya-labtech", "ten-arogya"), userId: "usr-arogya-labtech", hospitalId: "hosp-arogya-1", branchId: "br-ahm", allowedBranchIds: ["br-ahm"], roleIds: ["role-ten-arogya-lab_tech"], isActive: true },
+    { ...base11("mem-arogya-path", "ten-arogya"), userId: "usr-arogya-path", hospitalId: "hosp-arogya-1", branchId: "br-ahm", allowedBranchIds: ["br-ahm", "br-srt"], roleIds: ["role-ten-arogya-pathologist"], isActive: true },
+    { ...base11("mem-arogya-pharm", "ten-arogya"), userId: "usr-arogya-pharm", hospitalId: "hosp-arogya-1", branchId: "br-ahm", allowedBranchIds: ["br-ahm"], roleIds: ["role-ten-arogya-pharmacist"], isActive: true },
+    { ...base11("mem-arogya-pharm2", "ten-arogya"), userId: "usr-arogya-pharm2", hospitalId: "hosp-arogya-1", branchId: "br-ahm", allowedBranchIds: ["br-ahm"], roleIds: ["role-ten-arogya-pharmacist"], isActive: true },
+    { ...base11("mem-arogya-store", "ten-arogya"), userId: "usr-arogya-store", hospitalId: "hosp-arogya-1", branchId: "br-ahm", allowedBranchIds: ["br-ahm", "br-srt"], roleIds: ["role-ten-arogya-store_manager"], isActive: true },
+    { ...base11("mem-arogya-billing", "ten-arogya"), userId: "usr-arogya-billing", hospitalId: "hosp-arogya-1", branchId: "br-ahm", allowedBranchIds: ["br-ahm"], roleIds: ["role-ten-arogya-billing"], isActive: true },
+    { ...base11("mem-arogya-tpa", "ten-arogya"), userId: "usr-arogya-tpa", hospitalId: "hosp-arogya-1", branchId: "br-ahm", allowedBranchIds: ["br-ahm"], roleIds: ["role-ten-arogya-tpa_desk"], isActive: true },
+    { ...base11("mem-arogya-patient", "ten-arogya"), userId: "usr-arogya-patient", hospitalId: "hosp-arogya-1", branchId: "br-ahm", allowedBranchIds: ["br-ahm"], roleIds: ["role-ten-arogya-patient_portal"], isActive: true },
+    // Surya memberships
+    { ...base11("mem-surya-owner", "ten-surya"), userId: "usr-surya-owner", hospitalId: "hosp-surya-1", branchId: "br-pun", allowedBranchIds: ["br-pun"], roleIds: ["role-ten-surya-hospital_owner", "role-ten-surya-doctor"], isActive: true },
+    { ...base11("mem-surya-doc2", "ten-surya"), userId: "usr-surya-doc2", hospitalId: "hosp-surya-1", branchId: "br-pun", allowedBranchIds: ["br-pun"], roleIds: ["role-ten-surya-doctor"], isActive: true },
+    { ...base11("mem-surya-doc3", "ten-surya"), userId: "usr-surya-doc3", hospitalId: "hosp-surya-1", branchId: "br-pun", allowedBranchIds: ["br-pun"], roleIds: ["role-ten-surya-pathologist"], isActive: true }
+  ];
+  const arogyaCatalogSeed = [
+    ["OPD-GM-01", "OPD Consultation \u2014 General Medicine (First Visit)", "consultation", "General Medicine", "999312", 0, 6e4],
+    ["OPD-GM-02", "OPD Consultation \u2014 General Medicine (Follow-up)", "consultation", "General Medicine", "999312", 0, 4e4],
+    ["OPD-CARD-01", "OPD Consultation \u2014 Senior Cardiologist", "consultation", "Cardiology", "999312", 0, 12e4],
+    ["OPD-PAED-01", "OPD Consultation \u2014 Paediatrics", "consultation", "Paediatrics", "999312", 0, 7e4],
+    ["OPD-ORTHO-01", "OPD Consultation \u2014 Orthopaedics", "consultation", "Orthopaedics", "999312", 0, 8e4],
+    ["OPD-OBG-01", "OPD Consultation \u2014 Obstetrics & Gynaecology", "consultation", "Obstetrics & Gynaecology", "999312", 0, 8e4],
+    ["OPD-ER-01", "Emergency Casualty Triage & Assessment", "consultation", "General Medicine", "999312", 0, 1e5],
+    ["LAB-CBC-01", "Complete Blood Count (CBC with ESR)", "laboratory", "Pathology & Microbiology", "999319", 0, 45e3],
+    ["LAB-LFT-01", "Liver Function Test (LFT Profile)", "laboratory", "Pathology & Microbiology", "999319", 0, 95e3],
+    ["LAB-KFT-01", "Kidney Function Test (KFT / RFT)", "laboratory", "Pathology & Microbiology", "999319", 0, 85e3],
+    ["LAB-LIP-01", "Fasting Lipid Profile", "laboratory", "Pathology & Microbiology", "999319", 0, 75e3],
+    ["LAB-HBA1C", "Glycosylated Haemoglobin (HbA1c)", "laboratory", "Pathology & Microbiology", "999319", 0, 65e3],
+    ["LAB-TSH-01", "Thyroid Profile Total (T3, T4, TSH)", "laboratory", "Pathology & Microbiology", "999319", 0, 9e4],
+    ["LAB-FBS-01", "Fasting Blood Sugar (FBS)", "laboratory", "Pathology & Microbiology", "999319", 0, 12e3],
+    ["LAB-PPBS-01", "Post Prandial Blood Sugar (PPBS)", "laboratory", "Pathology & Microbiology", "999319", 0, 12e3],
+    ["LAB-CRP-01", "C-Reactive Protein (CRP Quantitative)", "laboratory", "Pathology & Microbiology", "999319", 0, 55e3],
+    ["LAB-DENG-01", "Dengue NS1 Antigen + IgM/IgG Combo", "laboratory", "Pathology & Microbiology", "999319", 0, 12e4],
+    ["LAB-URINE-01", "Urine Routine & Microscopy", "laboratory", "Pathology & Microbiology", "999319", 0, 22e3],
+    ["LAB-CULT-01", "Blood Culture & Sensitivity (Automated)", "laboratory", "Pathology & Microbiology", "999319", 0, 145e3],
+    ["LAB-TROP-01", "Troponin-I Quantitative (High Sensitivity)", "laboratory", "Pathology & Microbiology", "999319", 0, 16e4],
+    ["LAB-VITD-01", "25-OH Vitamin D3 Assay", "laboratory", "Pathology & Microbiology", "999319", 0, 135e3],
+    ["LAB-VITB12", "Vitamin B12 Cyanocobalamin", "laboratory", "Pathology & Microbiology", "999319", 0, 11e4],
+    ["RAD-XRAY-01", "Digital X-Ray Chest PA View", "radiology", "General Medicine", "999319", 0, 45e3],
+    ["RAD-XRAY-02", "Digital X-Ray Knee AP & Lateral", "radiology", "Orthopaedics", "999319", 0, 65e3],
+    ["RAD-USG-01", "Ultrasound Whole Abdomen & Pelvis", "radiology", "General Medicine", "999319", 0, 16e4],
+    ["RAD-CT-01", "CT Scan Brain Plain (Non-Contrast)", "radiology", "General Medicine", "999319", 0, 32e4],
+    ["RAD-CT-02", "HRCT Chest (High Resolution)", "radiology", "General Medicine", "999319", 0, 48e4],
+    ["RAD-MRI-01", "MRI Brain with Screening", "radiology", "General Medicine", "999319", 0, 75e4],
+    ["RAD-ECHO-01", "2D Echocardiography with Colour Doppler", "radiology", "Cardiology", "999319", 0, 24e4],
+    ["RAD-ECG-01", "12-Lead Resting ECG", "radiology", "Cardiology", "999319", 0, 35e3],
+    ["PROC-NEB-01", "Nebulisation Sitting (With Medication)", "procedure", "General Medicine", "999311", 0, 25e3],
+    ["PROC-DRESS-01", "Sterile Wound Dressing (Minor)", "procedure", "Orthopaedics", "999311", 0, 4e4],
+    ["PROC-PLAST-01", "Below-Knee POP Cast Application", "procedure", "Orthopaedics", "999311", 0, 18e4],
+    ["PROC-IV-01", "IV Cannulation & Infusion Administration", "procedure", "General Medicine", "999311", 0, 3e4],
+    ["PROC-TMT-01", "Treadmill Stress Test (TMT)", "procedure", "Cardiology", "999311", 0, 22e4],
+    ["PROC-CATH-01", "Coronary Angiography (Radial Route)", "procedure", "Cardiology", "999311", 0, 165e4],
+    ["ROOM-GW-01", "General Ward Bed Charges (Per Day)", "room_bed", "General Medicine", "999311", 0, 18e4],
+    ["ROOM-SEMI-01", "Twin-Sharing Semi-Private Room (Per Day)", "room_bed", "General Medicine", "999311", 0, 32e4],
+    ["ROOM-PVT-01", "Private AC Room Charges (Per Day)", "room_bed", "Obstetrics & Gynaecology", "999311", 5, 52e4],
+    ["ROOM-ICU-01", "Cardiac / Medical ICU Bed (Per Day)", "room_bed", "Cardiology", "999311", 0, 85e4],
+    ["PKG-MHC-01", "Arogya Comprehensive Health Checkup", "package", "General Medicine", "999319", 0, 349900],
+    ["PKG-CARD-01", "Executive Cardiac Screening Package", "package", "Cardiology", "999319", 0, 549900],
+    ["PKG-DEL-01", "Normal Delivery Package (3 Days Stay)", "package", "Obstetrics & Gynaecology", "999311", 0, 38e5],
+    ["PKG-LSCS-01", "Caesarean Section (LSCS) Standard Package", "package", "Obstetrics & Gynaecology", "999311", 0, 58e5],
+    ["PKG-TKR-01", "Total Knee Replacement Package (Single)", "package", "Orthopaedics", "999311", 0, 165e5],
+    ["PKG-CAT-01", "Phaco Cataract Surgery Package (Indian IOL)", "package", "General Medicine", "999311", 0, 22e5]
+  ];
+  const suryaCatalogSeed = [
+    ["SY-OPD-CARD", "OPD Consultation \u2014 Interventional Cardiology", "consultation", "Interventional Cardiology", "999312", 0, 15e4],
+    ["SY-OPD-ER", "Trauma & Emergency First Assessment", "consultation", "Emergency & Trauma", "999312", 0, 11e4],
+    ["SY-LAB-CBC", "Complete Blood Count (CBC)", "laboratory", "Central Diagnostics Lab", "999319", 0, 42e3],
+    ["SY-LAB-TROP", "High-Sensitivity Troponin T", "laboratory", "Central Diagnostics Lab", "999319", 0, 18e4],
+    ["SY-LAB-DIMER", "D-Dimer Quantitative", "laboratory", "Central Diagnostics Lab", "999319", 0, 14e4],
+    ["SY-LAB-PTINR", "Coagulation Profile (PT / INR)", "laboratory", "Central Diagnostics Lab", "999319", 0, 55e3],
+    ["SY-LAB-ABG", "Arterial Blood Gas (ABG) Analysis", "laboratory", "Central Diagnostics Lab", "999319", 0, 12e4],
+    ["SY-LAB-KFT", "Renal Function Panel (KFT)", "laboratory", "Central Diagnostics Lab", "999319", 0, 88e3],
+    ["SY-LAB-LFT", "Hepatic Panel (LFT)", "laboratory", "Central Diagnostics Lab", "999319", 0, 92e3],
+    ["SY-LAB-LIPID", "Lipid Profile Extended", "laboratory", "Central Diagnostics Lab", "999319", 0, 8e4],
+    ["SY-RAD-ECG", "12-Lead Digital ECG", "radiology", "Interventional Cardiology", "999319", 0, 4e4],
+    ["SY-RAD-ECHO", "2D Echo + Strain Imaging", "radiology", "Interventional Cardiology", "999319", 0, 28e4],
+    ["SY-RAD-CTANG", "CT Coronary Angiogram (128-Slice)", "radiology", "Interventional Cardiology", "999319", 0, 95e4],
+    ["SY-RAD-XRAY", "Portable Chest X-Ray (ICU)", "radiology", "Emergency & Trauma", "999319", 0, 65e3],
+    ["SY-PROC-CAG", "Coronary Angiography", "procedure", "Interventional Cardiology", "999311", 0, 18e5],
+    ["SY-PROC-PTCA", "Primary Angioplasty (Single Stent DES)", "procedure", "Interventional Cardiology", "999311", 0, 145e5],
+    ["SY-PROC-HOLT", "24-Hour Holter ECG Monitoring", "procedure", "Interventional Cardiology", "999311", 0, 32e4],
+    ["SY-ROOM-CCU", "Coronary Care Unit Bed (Per Day)", "room_bed", "Interventional Cardiology", "999311", 0, 92e4],
+    ["SY-ROOM-PVT", "Deluxe Cardiac Recovery Room (Per Day)", "room_bed", "Interventional Cardiology", "999311", 5, 62e4],
+    ["SY-PKG-HEART", "Surya Preventive Heart Checkup", "package", "Interventional Cardiology", "999319", 0, 65e4]
+  ];
+  const services = [];
+  const priceVersions = [];
+  const priceListMultipliers = {
+    cash: 1,
+    corporate: 0.9,
+    tpa: 1.15,
+    pmjay: 0.7,
+    staff: 0.5
+  };
+  function seedServicesForTenant(tenantId, hospitalId, items) {
+    items.forEach(([code, name, category, departmentName, sacHsnCode, gstPercent, basePaise], idx) => {
+      const sid = `srv-${tenantId}-${idx + 1}`;
+      services.push({
+        ...base11(sid, tenantId),
+        hospitalId,
+        code,
+        name,
+        category,
+        departmentName,
+        sacHsnCode,
+        gstPercent,
+        isActive: true
+      });
+      Object.keys(priceListMultipliers).forEach((plist) => {
+        const amt = Math.round(basePaise * priceListMultipliers[plist] / 100) * 100;
+        priceVersions.push({
+          ...base11(`pv-${sid}-${plist}-v1`, tenantId),
+          serviceId: sid,
+          priceList: plist,
+          amountPaise: amt,
+          effectiveFrom: SEED_TS11,
+          supersededAt: null,
+          changeReason: "Initial FY 2026-27 tariff schedule",
+          isCurrent: true
+        });
+      });
+    });
+  }
+  seedServicesForTenant("ten-arogya", "hosp-arogya-1", arogyaCatalogSeed);
+  seedServicesForTenant("ten-surya", "hosp-surya-1", suryaCatalogSeed);
+  const firstSrv = services[0];
+  const firstPv = priceVersions.find((p) => p.serviceId === firstSrv.id && p.priceList === "cash");
+  const labSrv = services[7];
+  const labPv = priceVersions.find((p) => p.serviceId === labSrv.id && p.priceList === "cash");
+  const invoices = [
+    {
+      ...base11("inv-ahm-0001", "ten-arogya", "usr-arogya-billing"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      invoiceNumber: "INV/AHM/2026-27/00001",
+      patientName: "Aarav Vyas",
+      uhid: "AHM/2026-27/00001",
+      billedAt: "2026-04-02T11:30:00.000Z",
+      status: "paid",
+      totalPaise: firstPv.amountPaise + labPv.amountPaise
+    }
+  ];
+  const invoiceLines = [
+    {
+      ...base11("invl-1", "ten-arogya", "usr-arogya-billing"),
+      invoiceId: "inv-ahm-0001",
+      serviceId: firstSrv.id,
+      serviceName: firstSrv.name,
+      priceVersionId: firstPv.id,
+      priceList: "cash",
+      quantity: 1,
+      unitPricePaise: firstPv.amountPaise,
+      gstPercent: firstSrv.gstPercent,
+      lineTotalPaise: firstPv.amountPaise
+    },
+    {
+      ...base11("invl-2", "ten-arogya", "usr-arogya-billing"),
+      invoiceId: "inv-ahm-0001",
+      serviceId: labSrv.id,
+      serviceName: labSrv.name,
+      priceVersionId: labPv.id,
+      priceList: "cash",
+      quantity: 1,
+      unitPricePaise: labPv.amountPaise,
+      gstPercent: labSrv.gstPercent,
+      lineTotalPaise: labPv.amountPaise
+    }
+  ];
+  const entityTypes = [
+    { type: "uhid", suffix: "", next: 31 },
+    { type: "bill", suffix: "INV-", next: 2 },
+    { type: "opd_bill", suffix: "OPD-", next: 3 },
+    { type: "pharm_bill", suffix: "PHB-", next: 2 },
+    { type: "lab_bill", suffix: "LBB-", next: 1 },
+    { type: "ipd_bill", suffix: "IPB-", next: 3 },
+    { type: "receipt", suffix: "RCPT-", next: 3 },
+    { type: "credit_note", suffix: "CN-", next: 1 },
+    { type: "refund", suffix: "REF-", next: 2 },
+    { type: "cashier_close", suffix: "CLS-", next: 1 },
+    { type: "claim", suffix: "CLM-", next: 6 },
+    { type: "lab_accession", suffix: "LAB-", next: 1 },
+    { type: "ipd", suffix: "IPD-", next: 106 }
+  ];
+  const numberingConfigs = branches.flatMap(
+    (b) => entityTypes.map((et) => ({
+      ...base11(`num-${b.id}-${et.type}`, b.tenantId),
+      hospitalId: b.hospitalId,
+      branchId: b.id,
+      entityType: et.type,
+      prefix: `${et.suffix}${b.code}`,
+      financialYear: "2026-27",
+      padding: 5,
+      nextSequence: et.next
+    }))
+  );
+  const arogyaPatientNames = [
+    "Aarav Vyas",
+    "Diya Parmar",
+    "Kishanbhai Modi",
+    "Bhavna Jadeja",
+    "Pranav Dave",
+    "Riddhi Panchal",
+    "Hitesh Chavda",
+    "Nirali Acharya",
+    "Yashwant Gohil",
+    "Komal Rathod",
+    "Dhruv Kansara",
+    "Sonal Bhatt",
+    "Jignesh Thakkar",
+    "Mitali Soni",
+    "Parthiv Trivedi",
+    "Vaishali Chauhan",
+    "Nikhil Pandya",
+    "Heena Makwana",
+    "Darshan Rajput",
+    "Purvi Zala",
+    "Chirag Kapadia",
+    "Anjali Kothari",
+    "Sanket Vaghela",
+    "Tanvi Sheth",
+    "Mahesh Prajapati",
+    "Krupa Barot",
+    "Rakesh Gandhi",
+    "Shruti Oza"
+  ];
+  const suryaPatientNames = [
+    "Omkar Deshpande",
+    "Snehal Bhosale",
+    "Rutuja Patwardhan",
+    "Abhijit Sawant",
+    "Pradnya Pawar",
+    "Mandar Shinde",
+    "Ashwini Mane",
+    "Tushar Salunkhe",
+    "Gauri Phadke",
+    "Yogesh Kadam",
+    "Tejaswini More",
+    "Swapnil Gaikwad",
+    "Pallavi Chitale",
+    "Nitin Jadhav"
+  ];
+  const bloodGroups = ["O+", "B+", "A+", "AB+", "O-", "B-"];
+  const payerClasses = ["cash", "tpa", "corporate", "pmjay", "cash"];
+  const patients = [
+    ...arogyaPatientNames.map((fullName, i) => {
+      const isSurat = i >= 20;
+      const branchId = isSurat ? "br-srt" : "br-ahm";
+      const code = isSurat ? "SRT" : "AHM";
+      return {
+        ...base11(`pat-arogya-${i + 1}`, "ten-arogya"),
+        hospitalId: "hosp-arogya-1",
+        branchId,
+        uhid: `${code}/2026-27/${String(i + 1).padStart(5, "0")}`,
+        fullName,
+        sex: i % 2 === 0 ? "M" : "F",
+        dob: `${1965 + i % 45}-0${i % 9 + 1}-1${i % 9}`,
+        ageYears: 2026 - (1965 + i % 45),
+        mobile: `98250${String(99001 + i).padStart(5, "0")}`,
+        city: isSurat ? "Surat" : "Ahmedabad",
+        pinCode: isSurat ? "395009" : "380009",
+        abhaNumber: i % 3 === 0 ? `91-4421-8801-${String(1e3 + i)}` : void 0,
+        abhaAddress: i % 3 === 0 ? `${fullName.toLowerCase().replace(/\s+/g, ".")}@abdm` : void 0,
+        bloodGroup: bloodGroups[i % bloodGroups.length],
+        allergies: i % 4 === 0 ? ["Penicillin"] : i % 7 === 0 ? ["Sulfa drugs"] : [],
+        alerts: i % 6 === 0 ? ["Diabetic \u2014 check fasting glucose"] : [],
+        payerClass: payerClasses[i % payerClasses.length],
+        isRestrictedScope: i >= 24
+        // last 4 Surat patients flagged as restricted-scope for Break-Glass testing
+      };
+    }),
+    ...suryaPatientNames.map((fullName, i) => ({
+      ...base11(`pat-surya-${i + 1}`, "ten-surya"),
+      hospitalId: "hosp-surya-1",
+      branchId: "br-pun",
+      uhid: `PUN/2026-27/${String(i + 1).padStart(5, "0")}`,
+      fullName,
+      sex: i % 2 === 0 ? "M" : "F",
+      dob: `${1968 + i % 40}-0${i % 9 + 1}-1${i % 9}`,
+      ageYears: 2026 - (1968 + i % 40),
+      mobile: `98220${String(77001 + i).padStart(5, "0")}`,
+      city: "Pune",
+      pinCode: "411005",
+      abhaNumber: i % 2 === 0 ? `91-5531-7201-${String(2e3 + i)}` : void 0,
+      bloodGroup: bloodGroups[i % bloodGroups.length],
+      allergies: i % 5 === 0 ? ["Aspirin sensitivity"] : [],
+      alerts: i % 4 === 0 ? ["Post-PTCA follow-up"] : [],
+      payerClass: payerClasses[i % payerClasses.length],
+      isRestrictedScope: false
+    }))
+  ];
+  const breakGlassEvents = [
+    {
+      ...base11("bg-1", "ten-arogya", "usr-arogya-doc1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      patientId: "pat-arogya-25",
+      patientName: "Mahesh Prajapati",
+      patientUhid: "SRT/2026-27/00025",
+      actorId: "usr-arogya-doc1",
+      actorName: "Dr. Kavita Deshmukh",
+      actorRole: "Doctor",
+      reason: "Emergency cardiac consult referral from Surat casualty; patient transferred to Ahmedabad.",
+      accessedAt: "2026-04-03T06:45:00.000Z",
+      status: "pending_review"
+    }
+  ];
+  const auditEvents = [
+    {
+      ...base11("aud-1", "ten-arogya", "usr-arogya-doc1"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      actorId: "usr-arogya-doc1",
+      actorName: "Dr. Kavita Deshmukh",
+      actorRole: "Doctor",
+      action: "break_glass",
+      resource: "patients",
+      recordId: "pat-arogya-25",
+      summary: "Break-glass patient view granted for Mahesh Prajapati (SRT/2026-27/00025)",
+      reason: "Emergency cardiac consult referral from Surat casualty; patient transferred to Ahmedabad.",
+      timestamp: "2026-04-03T06:45:00.000Z",
+      sequence: 2
+    },
+    {
+      ...base11("aud-2", "ten-arogya", "usr-arogya-admin"),
+      hospitalId: "hosp-arogya-1",
+      branchId: "br-ahm",
+      actorId: "usr-arogya-admin",
+      actorName: "Meera Trivedi",
+      actorRole: "Hospital Admin",
+      action: "create",
+      resource: "services",
+      recordId: "srv-ten-arogya-1",
+      summary: "Initialised FY 2026-27 Service Catalogue & Price Versions (46 services)",
+      timestamp: SEED_TS11,
+      sequence: 1
+    }
+  ];
+  const step2 = buildStep2SeedData(patients, services, priceVersions);
+  const step3 = buildStep3SeedData(patients, step2.appointments, services, priceVersions);
+  const { extraCharges: step3Charges, ...step3Collections } = step3;
+  step2.charges.push(...step3Charges);
+  const step4 = buildStep4SeedData(services, patients);
+  const step5 = buildStep5SeedData(patients);
+  const { extraCharges: step5Charges, ...step5Collections } = step5;
+  step2.charges.push(...step5Charges);
+  const step6 = buildStep6SeedData(patients);
+  const step7 = buildStep7SeedData(patients);
+  patients.push(step7.unknownErPat);
+  step4.storeItems.push(...step7.extraStoreItems);
+  step4.stockBatches.push(...step7.extraStockBatches);
+  const step8 = buildStep8SeedData(patients);
+  const step9 = buildStep9SeedData();
+  patients.push(...step9.extraPatients);
+  step2.consents.push(...step9.extraConsents);
+  step2.charges.push(...step9.extraCharges);
+  const step9b = buildStep9bSeedData(patients, services, priceVersions);
+  services.push(...step9b.extraServices);
+  priceVersions.push(...step9b.extraPriceVersions);
+  step2.appointments.push(...step9b.extraAppointments);
+  step2.charges.push(...step9b.extraCharges);
+  step5Collections.billingDocuments.push(...step9b.extraBillingDocs);
+  step5Collections.paymentRecords.push(...step9b.extraPayments);
+  const step10 = buildStep10SeedData(patients);
+  patients.push(...step10.extraMinorPatients);
+  return {
+    schemaVersion: 11,
+    auditSequence: 2,
+    tenants,
+    hospitals,
+    branches,
+    departments,
+    beds,
+    roles,
+    users,
+    memberships,
+    services,
+    priceVersions,
+    invoices,
+    invoiceLines,
+    numberingConfigs,
+    patients,
+    ...step2,
+    mergeRequests: [],
+    ...step3Collections,
+    ...step4,
+    ...step5Collections,
+    ...step6,
+    erEncounters: step7.erEncounters,
+    icuFlowsheets: step7.icuFlowsheets,
+    news2Alerts: step7.news2Alerts,
+    otRooms: step7.otRooms,
+    otBookings: step7.otBookings,
+    radReportTemplates: step7.radReportTemplates,
+    radOrders: step7.radOrders,
+    ...step8,
+    aiFeatureConfigs: step9.aiFeatureConfigs,
+    aiInteractionLogs: step9.aiInteractionLogs,
+    scheduledReports: step9.scheduledReports,
+    patientPortalPrefs: step9.patientPortalPrefs,
+    otpChallenges: step9.otpChallenges,
+    teleconsultSchedules: step9b.teleconsultSchedules,
+    teleconsultPolicies: step9b.teleconsultPolicies,
+    teleconsultSessions: step9b.teleconsultSessions,
+    teleconsultMessages: step9b.teleconsultMessages,
+    teleconsultSharedFiles: step9b.teleconsultSharedFiles,
+    teleconsultNotifications: step9b.teleconsultNotifications,
+    abdmCareContexts: step10.abdmCareContexts,
+    abdmConsentArtefacts: step10.abdmConsentArtefacts,
+    dpdpRequests: step10.dpdpRequests,
+    dpdpBreachLogs: step10.dpdpBreachLogs,
+    dpdpRetentionRules: step10.dpdpRetentionRules,
+    offlineSyncQueue: step10.offlineSyncQueue,
+    breakGlassEvents,
+    auditEvents
+  };
+}
+
+// server-api.ts
+var DJANGO_BACKEND_URL = (process.env.DJANGO_BACKEND_URL || "").trim().replace(/\/+$/, "");
+var IS_VERCEL = Boolean(process.env.VERCEL);
+var TOKEN_SECRET = process.env.JWT_SECRET || crypto2.randomBytes(32).toString("hex");
+var DATA_DIR = IS_VERCEL ? path.resolve("/tmp", "taqvion-data") : path.resolve(process.cwd(), ".data");
+var BACKUP_DIR = path.resolve(DATA_DIR, "backups");
+var DB_FILE = path.resolve(DATA_DIR, "taqvion_server_db.json");
+var CREDS_FILE = path.resolve(DATA_DIR, "taqvion_server_creds.json");
+var META_FILE = path.resolve(DATA_DIR, "taqvion_server_meta.json");
+var INTEGRATIONS_FILE = path.resolve(DATA_DIR, "taqvion_server_integrations.json");
+var OTP_STATE_FILE = path.resolve(DATA_DIR, "taqvion_server_otp_state.json");
+var OTP_SECRET = process.env.OTP_HASH_SECRET || "";
+var FOUNDER_USER_ID = "usr-founder-super";
+var FOUNDER_MEMBERSHIP_ID = "mem-founder-super";
+var FOUNDER_USERNAME = "taqvion.founder";
+var warnedShortFounderPassword = false;
+function normalizeEnvValue(raw) {
+  if (typeof raw !== "string") return "";
+  let value = raw.trim();
+  if (value.length >= 2 && (value.startsWith('"') && value.endsWith('"') || value.startsWith("'") && value.endsWith("'"))) {
+    value = value.slice(1, -1).trim();
+  }
+  return value;
+}
+function getFounderEmail() {
+  const configured = normalizeEnvValue(process.env.FOUNDER_EMAIL).toLowerCase();
+  return configured || "taqvion91@gmail.com";
+}
+function getFounderInitialPassword() {
+  return normalizeEnvValue(process.env.FOUNDER_INITIAL_PASSWORD);
+}
+var MAX_ROLLING_BACKUPS = 30;
+var AUTO_BACKUP_MIN_INTERVAL_MS = 2e4;
+var lastAutoBackupRunMs = 0;
+var sseClients = /* @__PURE__ */ new Set();
+var revokedTokenJtis = /* @__PURE__ */ new Set();
+function ensureDataDirs() {
+  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+}
+function writeFileAtomic(targetPath, content) {
+  const resolved = path.resolve(targetPath);
+  if (!resolved.startsWith(DATA_DIR + path.sep)) {
+    throw new Error("Refusing write outside data directory.");
+  }
+  if (resolved === DB_FILE) markPgDirty("db");
+  else if (resolved === CREDS_FILE) markPgDirty("creds");
+  else if (resolved === META_FILE) markPgDirty("meta");
+  else if (resolved === INTEGRATIONS_FILE) markPgDirty("integrations");
+  else if (resolved === OTP_STATE_FILE) markPgDirty("otp_state");
+  try {
+    fs.mkdirSync(path.dirname(resolved), { recursive: true });
+    const tmpPath = `${resolved}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 384 });
+    fs.renameSync(tmpPath, resolved);
+  } catch (err) {
+    if (!isPgEnabled()) {
+      throw err;
+    }
+  }
+}
+function hashPasswordScrypt(password, salt) {
+  const usedSalt = salt || crypto2.randomBytes(16).toString("hex");
+  const derived = crypto2.scryptSync(password, usedSalt, 64).toString("hex");
+  return { salt: usedSalt, hash: derived };
+}
+function isValidCredEntry(entry) {
+  if (!entry || typeof entry.salt !== "string" || typeof entry.hash !== "string") return false;
+  return entry.salt.length >= 16 && /^[0-9a-f]{128}$/i.test(entry.hash);
+}
+function verifyPasswordScrypt(password, salt, storedHash) {
+  if (typeof password !== "string" || password.length === 0) return false;
+  if (typeof salt !== "string" || salt.length === 0) return false;
+  if (typeof storedHash !== "string" || !/^[0-9a-f]{128}$/i.test(storedHash)) return false;
+  try {
+    const derived = crypto2.scryptSync(password, salt, 64);
+    const expected = Buffer.from(storedHash, "hex");
+    if (derived.length !== expected.length) return false;
+    return crypto2.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+function signToken(payload) {
+  const jti = crypto2.randomUUID();
+  const exp = Math.floor(Date.now() / 1e3) + 60 * 60 * 12;
+  const fullPayload = Buffer.from(JSON.stringify({ ...payload, jti, exp })).toString("base64url");
+  const sig = crypto2.createHmac("sha256", TOKEN_SECRET).update(fullPayload).digest("base64url");
+  return { token: `${fullPayload}.${sig}`, jti, exp };
+}
+function verifyToken(token) {
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
+  const expectedSig = crypto2.createHmac("sha256", TOKEN_SECRET).update(body).digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto2.timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+    if (typeof parsed.exp !== "number" || parsed.exp < Math.floor(Date.now() / 1e3)) return null;
+    if (typeof parsed.jti === "string" && revokedTokenJtis.has(parsed.jti)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+var serverDb;
+var serverCreds = {};
+var serverMeta = { revision: 1, updatedAt: (/* @__PURE__ */ new Date()).toISOString(), processedMutations: [] };
+var serverIntegrations = {};
+var serverOtpState = createEmptyOtpState();
+var pgLoaded = false;
+var pgLastCredsUpdatedAt = null;
+var pendingPgDirty = /* @__PURE__ */ new Set();
+function getOtpHashSecret() {
+  const fromEnv = normalizeEnvValue(process.env.OTP_HASH_SECRET);
+  if (fromEnv) return fromEnv;
+  if (!OTP_SECRET) {
+    OTP_SECRET = crypto2.createHash("sha256").update(`otp:${TOKEN_SECRET}`).digest("hex");
+  }
+  return OTP_SECRET;
+}
+function persistOtpState() {
+  pruneOtpState(serverOtpState);
+  writeFileAtomic(OTP_STATE_FILE, JSON.stringify(serverOtpState));
+}
+function markPgDirty(key) {
+  if (isPgEnabled()) pendingPgDirty.add(key);
+}
+async function flushPgWrites() {
+  if (!isPgEnabled() || pendingPgDirty.size === 0) return;
+  const keys = [...pendingPgDirty];
+  pendingPgDirty.clear();
+  const entries = [];
+  for (const k of keys) {
+    if (k === "db" && serverDb) entries.push({ key: "db", value: serverDb });
+    if (k === "creds") entries.push({ key: "creds", value: serverCreds });
+    if (k === "meta") entries.push({ key: "meta", value: serverMeta });
+    if (k === "integrations") entries.push({ key: "integrations", value: serverIntegrations });
+    if (k === "otp_state") entries.push({ key: "otp_state", value: serverOtpState });
+  }
+  try {
+    await savePgEntries(entries);
+  } catch (err) {
+    keys.forEach((k) => pendingPgDirty.add(k));
+    throw err;
+  }
+}
+function getStorageMode() {
+  if (isPgEnabled()) return "postgresql";
+  return IS_VERCEL ? "ephemeral-tmp" : "local-disk";
+}
+function isFounderAccount(u) {
+  if (!u) return false;
+  return u.id === FOUNDER_USER_ID && typeof u.email === "string" && u.email.trim().toLowerCase() === getFounderEmail() && Boolean(u.isSuperAdmin);
+}
+function syncCredsFromUsers(users) {
+  const founderEmail = getFounderEmail();
+  let changed = false;
+  for (const u of users) {
+    const normEmail = u.email.trim().toLowerCase();
+    if (u.id === FOUNDER_USER_ID || normEmail === founderEmail || u.isSuperAdmin) {
+      continue;
+    }
+    if (u.id === "usr-super" || normEmail === "superadmin@taqvion.ai") {
+      if (serverCreds[u.id]) {
+        delete serverCreds[u.id];
+        changed = true;
+      }
+      continue;
+    }
+    const rawPw = typeof u.passwordDemo === "string" ? u.passwordDemo : "";
+    const hasRealIncomingPw = rawPw.length > 0 && rawPw !== "__SERVER_MANAGED__";
+    if (!serverCreds[u.id] && hasRealIncomingPw) {
+      const { salt, hash } = hashPasswordScrypt(rawPw);
+      serverCreds[u.id] = { userId: u.id, email: normEmail, salt, hash, source: "sync", updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
+      changed = true;
+    } else if (!serverCreds[u.id] && !hasRealIncomingPw && u.isActive && u.isDemoAccount && !u.isSuperAdmin) {
+      const { salt, hash } = hashPasswordScrypt("demo123");
+      serverCreds[u.id] = { userId: u.id, email: normEmail, salt, hash, source: "sync", updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
+      changed = true;
+    } else if (serverCreds[u.id] && hasRealIncomingPw && serverCreds[u.id].source !== "changed") {
+      if (!verifyPasswordScrypt(rawPw, serverCreds[u.id].salt, serverCreds[u.id].hash)) {
+        const { salt, hash } = hashPasswordScrypt(rawPw);
+        serverCreds[u.id] = { userId: u.id, email: normEmail, salt, hash, source: "sync", updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
+        changed = true;
+      } else if (serverCreds[u.id].email !== normEmail) {
+        serverCreds[u.id].email = normEmail;
+        changed = true;
+      }
+    } else if (serverCreds[u.id] && serverCreds[u.id].email !== normEmail) {
+      serverCreds[u.id].email = normEmail;
+      changed = true;
+    }
+  }
+  if (changed) {
+    writeFileAtomic(CREDS_FILE, JSON.stringify(serverCreds, null, 2));
+  }
+}
+function reconcileFounderAccount() {
+  const ts = (/* @__PURE__ */ new Date()).toISOString();
+  const founderEmail = getFounderEmail();
+  let dbChanged = false;
+  let credsChanged = false;
+  if (!serverDb.roles.some((r) => r.id === "role-platform-super" && r.deletedAt === null)) {
+    const existingSuperRole = serverDb.roles.find((r) => r.id === "role-platform-super");
+    if (existingSuperRole) {
+      existingSuperRole.deletedAt = null;
+      existingSuperRole.code = "super_admin";
+      existingSuperRole.version = (existingSuperRole.version || 1) + 1;
+      existingSuperRole.updatedAt = ts;
+      dbChanged = true;
+    } else {
+      const template = buildSeedDatabase().roles.find((r) => r.id === "role-platform-super");
+      if (template) {
+        serverDb.roles.push(template);
+        dbChanged = true;
+      }
+    }
+  }
+  let seenFounderId = false;
+  const dedupedUsers = serverDb.users.filter((u) => {
+    if (u.id !== FOUNDER_USER_ID) return true;
+    if (!seenFounderId) {
+      seenFounderId = true;
+      return true;
+    }
+    dbChanged = true;
+    return false;
+  });
+  if (dedupedUsers.length !== serverDb.users.length) {
+    serverDb.users = dedupedUsers;
+  }
+  let founder = serverDb.users.find((u) => u.id === FOUNDER_USER_ID);
+  if (!founder) {
+    const byEmail = serverDb.users.find(
+      (u) => u.email.trim().toLowerCase() === founderEmail && u.deletedAt === null
+    );
+    if (byEmail) {
+      const previousId = byEmail.id;
+      founder = byEmail;
+      founder.id = FOUNDER_USER_ID;
+      founder.tenantId = "platform";
+      founder.email = founderEmail;
+      founder.username = founder.username || FOUNDER_USERNAME;
+      founder.isSuperAdmin = true;
+      founder.isActive = true;
+      founder.isDemoAccount = false;
+      founder.passwordDemo = "__SERVER_MANAGED__";
+      founder.deletedAt = null;
+      founder.version = (founder.version || 1) + 1;
+      founder.updatedAt = ts;
+      if (previousId && previousId !== FOUNDER_USER_ID) {
+        const oldCred = serverCreds[previousId];
+        if (!isValidCredEntry(serverCreds[FOUNDER_USER_ID]) && isValidCredEntry(oldCred)) {
+          serverCreds[FOUNDER_USER_ID] = { ...oldCred, userId: FOUNDER_USER_ID, email: founderEmail };
+          credsChanged = true;
+        }
+        if (serverCreds[previousId]) {
+          delete serverCreds[previousId];
+          credsChanged = true;
+        }
+        for (const m of serverDb.memberships) {
+          if (m.userId === previousId) {
+            m.userId = FOUNDER_USER_ID;
+            m.updatedAt = ts;
+            m.version = (m.version || 1) + 1;
+          }
+        }
+      }
+      dbChanged = true;
+    } else {
+      founder = {
+        id: FOUNDER_USER_ID,
+        tenantId: "platform",
+        fullName: "TAQVION Founder",
+        email: founderEmail,
+        username: FOUNDER_USERNAME,
+        mobile: "9900000000",
+        passwordDemo: "__SERVER_MANAGED__",
+        designation: "Founder & Platform Super Admin",
+        isSuperAdmin: true,
+        isActive: true,
+        isDemoAccount: false,
+        passwordResetRequired: false,
+        createdAt: ts,
+        createdBy: "system",
+        updatedAt: ts,
+        updatedBy: "system",
+        version: 1,
+        deletedAt: null
+      };
+      serverDb.users.unshift(founder);
+      dbChanged = true;
+    }
+  } else {
+    if (founder.email.trim().toLowerCase() !== founderEmail || founder.tenantId !== "platform" || !founder.isSuperAdmin || !founder.isActive || founder.isDemoAccount || founder.deletedAt !== null || founder.passwordDemo !== "__SERVER_MANAGED__") {
+      founder.email = founderEmail;
+      founder.tenantId = "platform";
+      founder.isSuperAdmin = true;
+      founder.isActive = true;
+      founder.isDemoAccount = false;
+      founder.deletedAt = null;
+      founder.passwordDemo = "__SERVER_MANAGED__";
+      founder.version = (founder.version || 1) + 1;
+      founder.updatedAt = ts;
+      dbChanged = true;
+    }
+  }
+  for (const u of serverDb.users) {
+    if (u.id === FOUNDER_USER_ID) continue;
+    const normEmail = u.email.trim().toLowerCase();
+    const isLegacyDemoSuper = u.id === "usr-super" || normEmail === "superadmin@taqvion.ai";
+    const isDuplicateFounderEmail = normEmail === founderEmail;
+    const isUnauthorizedSuper = Boolean(u.isSuperAdmin);
+    if (isLegacyDemoSuper || isDuplicateFounderEmail || isUnauthorizedSuper) {
+      if (u.isSuperAdmin || u.isActive || u.isDemoAccount || u.passwordDemo !== "__SERVER_MANAGED__") {
+        u.isSuperAdmin = false;
+        u.isActive = false;
+        u.isDemoAccount = false;
+        u.passwordDemo = "__SERVER_MANAGED__";
+        u.version = (u.version || 1) + 1;
+        u.updatedAt = ts;
+        dbChanged = true;
+      }
+      if (serverCreds[u.id]) {
+        delete serverCreds[u.id];
+        credsChanged = true;
+      }
+      for (const m of serverDb.memberships) {
+        if (m.userId === u.id && (m.isActive || m.status !== "revoked")) {
+          m.isActive = false;
+          m.status = "revoked";
+          m.revokedAt = ts;
+          m.revokedReason = isDuplicateFounderEmail ? "Duplicate founder email account revoked" : "Legacy demo super admin access revoked";
+          m.version = (m.version || 1) + 1;
+          m.updatedAt = ts;
+          dbChanged = true;
+        }
+      }
+    }
+  }
+  let founderMem = serverDb.memberships.find((m) => m.id === FOUNDER_MEMBERSHIP_ID);
+  if (!founderMem) {
+    founderMem = {
+      id: FOUNDER_MEMBERSHIP_ID,
+      tenantId: "platform",
+      userId: FOUNDER_USER_ID,
+      hospitalId: "platform",
+      branchId: "platform",
+      allowedBranchIds: ["platform"],
+      roleIds: ["role-platform-super"],
+      isActive: true,
+      status: "active",
+      createdAt: ts,
+      createdBy: "system",
+      updatedAt: ts,
+      updatedBy: "system",
+      version: 1,
+      deletedAt: null
+    };
+    serverDb.memberships.unshift(founderMem);
+    dbChanged = true;
+  } else if (founderMem.deletedAt !== null || !founderMem.isActive || founderMem.status === "inactive" || founderMem.status === "revoked" || founderMem.userId !== FOUNDER_USER_ID || founderMem.tenantId !== "platform" || !founderMem.roleIds.includes("role-platform-super")) {
+    founderMem.tenantId = "platform";
+    founderMem.userId = FOUNDER_USER_ID;
+    founderMem.hospitalId = "platform";
+    founderMem.branchId = "platform";
+    founderMem.allowedBranchIds = ["platform"];
+    founderMem.isActive = true;
+    founderMem.status = "active";
+    founderMem.deletedAt = null;
+    founderMem.roleIds = ["role-platform-super"];
+    founderMem.version = (founderMem.version || 1) + 1;
+    founderMem.updatedAt = ts;
+    dbChanged = true;
+  }
+  const existingCred = serverCreds[FOUNDER_USER_ID];
+  if (existingCred && !isValidCredEntry(existingCred)) {
+    delete serverCreds[FOUNDER_USER_ID];
+    credsChanged = true;
+  }
+  const envFounderPassword = getFounderInitialPassword();
+  const currentCred = serverCreds[FOUNDER_USER_ID];
+  if (envFounderPassword.length >= 8) {
+    const canSyncFromEnv = !currentCred || currentCred.source === "env" || currentCred.source !== "changed" && currentCred.source !== "setup";
+    if (!currentCred || canSyncFromEnv && !verifyPasswordScrypt(envFounderPassword, currentCred.salt, currentCred.hash)) {
+      const { salt, hash } = hashPasswordScrypt(envFounderPassword);
+      serverCreds[FOUNDER_USER_ID] = {
+        userId: FOUNDER_USER_ID,
+        email: founderEmail,
+        salt,
+        hash,
+        source: "env",
+        updatedAt: ts
+      };
+      credsChanged = true;
+      founder.passwordResetRequired = true;
+      founder.updatedAt = ts;
+      dbChanged = true;
+    } else if (currentCred.email !== founderEmail) {
+      currentCred.email = founderEmail;
+      currentCred.updatedAt = ts;
+      credsChanged = true;
+    }
+  } else {
+    if (envFounderPassword.length > 0 && !warnedShortFounderPassword) {
+      warnedShortFounderPassword = true;
+      console.warn(
+        "[taqvion] FOUNDER_INITIAL_PASSWORD is set but shorter than 8 characters; founder password was not initialized."
+      );
+    }
+    if (currentCred && currentCred.email !== founderEmail) {
+      currentCred.email = founderEmail;
+      currentCred.updatedAt = ts;
+      credsChanged = true;
+    }
+  }
+  if (credsChanged) {
+    writeFileAtomic(CREDS_FILE, JSON.stringify(serverCreds, null, 2));
+  }
+  if (dbChanged) {
+    writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
+  }
+  return dbChanged || credsChanged;
+}
+function sanitizeDbForClient(db) {
+  return {
+    ...db,
+    otpChallenges: [],
+    users: (db.users || []).map((u) => ({
+      ...u,
+      passwordDemo: "__SERVER_MANAGED__"
+    }))
+  };
+}
+function listBackupFiles() {
+  try {
+    if (!fs.existsSync(BACKUP_DIR)) return [];
+    return fs.readdirSync(BACKUP_DIR).filter((f) => f.endsWith(".json")).sort().reverse();
+  } catch {
+    return [];
+  }
+}
+function sha256Hex(content) {
+  return crypto2.createHash("sha256").update(content, "utf8").digest("hex");
+}
+function createBackupSnapshot(prefix = "auto", force = false) {
+  if (IS_VERCEL && prefix === "auto") {
+    return null;
+  }
+  const now = Date.now();
+  if (!force && prefix === "auto" && now - lastAutoBackupRunMs < AUTO_BACKUP_MIN_INTERVAL_MS) {
+    return null;
+  }
+  ensureDataDirs();
+  const payload = JSON.stringify({
+    meta: {
+      revision: serverMeta.revision,
+      exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      type: prefix
+    },
+    db: serverDb
+  });
+  const checksum = sha256Hex(payload);
+  const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
+  const fileName = `${prefix}-rev${serverMeta.revision}-${stamp}.json`;
+  const target = path.resolve(BACKUP_DIR, fileName);
+  writeFileAtomic(target, payload);
+  const bytes = Buffer.byteLength(payload, "utf8");
+  const createdAt = (/* @__PURE__ */ new Date()).toISOString();
+  const files = listBackupFiles();
+  if (files.length > MAX_ROLLING_BACKUPS) {
+    for (const stale of files.slice(MAX_ROLLING_BACKUPS)) {
+      try {
+        const stalePath = path.resolve(BACKUP_DIR, stale);
+        if (stalePath.startsWith(BACKUP_DIR + path.sep)) {
+          fs.unlinkSync(stalePath);
+        }
+      } catch {
+      }
+    }
+  }
+  lastAutoBackupRunMs = now;
+  serverMeta.lastBackupAt = createdAt;
+  serverMeta.lastBackupFile = fileName;
+  serverMeta.lastBackupBytes = bytes;
+  serverMeta.lastBackupChecksum = checksum;
+  serverMeta.backupCount = listBackupFiles().length;
+  writeFileAtomic(META_FILE, JSON.stringify(serverMeta, null, 2));
+  return { file: fileName, bytes, checksum, createdAt };
+}
+function getBackupStatusSummary() {
+  const files = listBackupFiles();
+  return {
+    autoBackupEnabled: true,
+    revision: serverMeta.revision,
+    lastBackupAt: serverMeta.lastBackupAt ?? null,
+    lastBackupFile: serverMeta.lastBackupFile ?? (files[0] || null),
+    lastBackupBytes: serverMeta.lastBackupBytes ?? 0,
+    lastBackupChecksum: serverMeta.lastBackupChecksum ?? null,
+    backupCount: files.length,
+    maxRollingBackups: MAX_ROLLING_BACKUPS,
+    recentBackups: files.slice(0, 8).map((name) => {
+      try {
+        const st = fs.statSync(path.resolve(BACKUP_DIR, name));
+        return { name, bytes: st.size, createdAt: st.mtime.toISOString() };
+      } catch {
+        return { name, bytes: 0, createdAt: "" };
+      }
+    })
+  };
+}
+function loadServerState() {
+  ensureDataDirs();
+  if (fs.existsSync(CREDS_FILE)) {
+    try {
+      serverCreds = JSON.parse(fs.readFileSync(CREDS_FILE, "utf8"));
+    } catch {
+      serverCreds = {};
+    }
+  } else {
+    serverCreds = {};
+  }
+  if (fs.existsSync(INTEGRATIONS_FILE)) {
+    try {
+      serverIntegrations = JSON.parse(fs.readFileSync(INTEGRATIONS_FILE, "utf8"));
+    } catch {
+      serverIntegrations = {};
+    }
+  } else {
+    serverIntegrations = {};
+  }
+  if (fs.existsSync(OTP_STATE_FILE)) {
+    try {
+      const rawOtp = JSON.parse(fs.readFileSync(OTP_STATE_FILE, "utf8"));
+      serverOtpState = {
+        version: 1,
+        challenges: Array.isArray(rawOtp.challenges) ? rawOtp.challenges : [],
+        mobileLimits: rawOtp.mobileLimits && typeof rawOtp.mobileLimits === "object" ? rawOtp.mobileLimits : {},
+        ipLimits: rawOtp.ipLimits && typeof rawOtp.ipLimits === "object" ? rawOtp.ipLimits : {},
+        dailyCounter: rawOtp.dailyCounter && typeof rawOtp.dailyCounter.dateKey === "string" ? rawOtp.dailyCounter : { dateKey: todayDateKey(), count: 0 }
+      };
+    } catch {
+      serverOtpState = createEmptyOtpState();
+    }
+  } else {
+    serverOtpState = createEmptyOtpState();
+  }
+  if (fs.existsSync(META_FILE)) {
+    try {
+      serverMeta = JSON.parse(fs.readFileSync(META_FILE, "utf8"));
+      if (!serverMeta.tombstones) serverMeta.tombstones = {};
+      if (!Array.isArray(serverMeta.processedMutations)) serverMeta.processedMutations = [];
+    } catch {
+      serverMeta = { revision: 1, updatedAt: (/* @__PURE__ */ new Date()).toISOString(), processedMutations: [], tombstones: {} };
+    }
+  }
+  if (fs.existsSync(DB_FILE)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
+      if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
+        serverDb = parsed;
+        syncCredsFromUsers(serverDb.users);
+        reconcileFounderAccount();
+        if (listBackupFiles().length === 0) {
+          createBackupSnapshot("auto", true);
+        }
+        return;
+      }
+    } catch {
+    }
+  }
+  serverDb = buildSeedDatabase();
+  syncCredsFromUsers(serverDb.users);
+  reconcileFounderAccount();
+  writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
+  writeFileAtomic(META_FILE, JSON.stringify(serverMeta, null, 2));
+  createBackupSnapshot("auto", true);
+}
+async function ensurePgStateLoaded(forceCheck = true) {
+  if (!isPgEnabled()) return;
+  try {
+    ensureDataDirs();
+  } catch {
+  }
+  if (!process.env.JWT_SECRET) {
+    TOKEN_SECRET = await loadOrCreatePgSecret("jwt_secret", TOKEN_SECRET);
+  }
+  if (!pgLoaded) {
+    const bundle = await loadPgBundle();
+    if (bundle) {
+      const parsed = bundle.db;
+      if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
+        serverDb = parsed;
+        serverCreds = bundle.creds || {};
+        if (bundle.integrations && typeof bundle.integrations === "object") {
+          serverIntegrations = bundle.integrations;
+        }
+        if (bundle.otp_state && typeof bundle.otp_state === "object") {
+          const rawOtp = bundle.otp_state;
+          serverOtpState = {
+            version: 1,
+            challenges: Array.isArray(rawOtp.challenges) ? rawOtp.challenges : [],
+            mobileLimits: rawOtp.mobileLimits && typeof rawOtp.mobileLimits === "object" ? rawOtp.mobileLimits : {},
+            ipLimits: rawOtp.ipLimits && typeof rawOtp.ipLimits === "object" ? rawOtp.ipLimits : {},
+            dailyCounter: rawOtp.dailyCounter && typeof rawOtp.dailyCounter.dateKey === "string" ? rawOtp.dailyCounter : { dateKey: todayDateKey(), count: 0 }
+          };
+        }
+        const m = bundle.meta || {};
+        serverMeta = {
+          revision: typeof m.revision === "number" ? m.revision : 1,
+          updatedAt: typeof m.updatedAt === "string" ? m.updatedAt : (/* @__PURE__ */ new Date()).toISOString(),
+          processedMutations: Array.isArray(m.processedMutations) ? m.processedMutations : [],
+          tombstones: m.tombstones && typeof m.tombstones === "object" ? m.tombstones : {},
+          lastBackupAt: m.lastBackupAt ?? null,
+          lastBackupFile: m.lastBackupFile ?? null,
+          lastBackupBytes: m.lastBackupBytes ?? 0,
+          lastBackupChecksum: m.lastBackupChecksum ?? null,
+          backupCount: m.backupCount ?? 0
+        };
+        const reconciled = reconcileFounderAccount();
+        if (reconciled) {
+          await flushPgWrites();
+        }
+        const info2 = await getPgMetaRevision();
+        pgLastCredsUpdatedAt = info2?.credsUpdatedAt ?? null;
+        pgLoaded = true;
+        return;
+      }
+    }
+    serverDb = buildSeedDatabase();
+    serverCreds = {};
+    serverMeta = { revision: 1, updatedAt: (/* @__PURE__ */ new Date()).toISOString(), processedMutations: [], tombstones: {} };
+    syncCredsFromUsers(serverDb.users);
+    reconcileFounderAccount();
+    markPgDirty("db");
+    markPgDirty("creds");
+    markPgDirty("meta");
+    await flushPgWrites();
+    const info = await getPgMetaRevision();
+    pgLastCredsUpdatedAt = info?.credsUpdatedAt ?? null;
+    pgLoaded = true;
+    return;
+  }
+  if (forceCheck) {
+    const info = await getPgMetaRevision();
+    if (info && (info.revision > serverMeta.revision || info.credsUpdatedAt && info.credsUpdatedAt !== pgLastCredsUpdatedAt)) {
+      const bundle = await loadPgBundle();
+      if (bundle) {
+        const parsed = bundle.db;
+        if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
+          serverDb = parsed;
+          serverCreds = bundle.creds || {};
+          if (bundle.integrations && typeof bundle.integrations === "object") {
+            serverIntegrations = bundle.integrations;
+          }
+          if (bundle.otp_state && typeof bundle.otp_state === "object") {
+            const rawOtp = bundle.otp_state;
+            serverOtpState = {
+              version: 1,
+              challenges: Array.isArray(rawOtp.challenges) ? rawOtp.challenges : [],
+              mobileLimits: rawOtp.mobileLimits && typeof rawOtp.mobileLimits === "object" ? rawOtp.mobileLimits : {},
+              ipLimits: rawOtp.ipLimits && typeof rawOtp.ipLimits === "object" ? rawOtp.ipLimits : {},
+              dailyCounter: rawOtp.dailyCounter && typeof rawOtp.dailyCounter.dateKey === "string" ? rawOtp.dailyCounter : { dateKey: todayDateKey(), count: 0 }
+            };
+          }
+          const m = bundle.meta || {};
+          serverMeta = {
+            ...serverMeta,
+            ...m,
+            processedMutations: Array.isArray(m.processedMutations) ? m.processedMutations : [],
+            tombstones: m.tombstones && typeof m.tombstones === "object" ? m.tombstones : {}
+          };
+          pgLastCredsUpdatedAt = info.credsUpdatedAt ?? pgLastCredsUpdatedAt;
+          const reconciled = reconcileFounderAccount();
+          if (reconciled) {
+            await flushPgWrites();
+            const refreshed = await getPgMetaRevision();
+            pgLastCredsUpdatedAt = refreshed?.credsUpdatedAt ?? pgLastCredsUpdatedAt;
+          }
+        }
+      }
+    }
+  }
+}
+function persistServerState(sourceClientId, affectedTenantIds, forceBackup = false) {
+  serverMeta.revision += 1;
+  serverMeta.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
+  writeFileAtomic(META_FILE, JSON.stringify(serverMeta, null, 2));
+  createBackupSnapshot("auto", forceBackup);
+  broadcastRevision(sourceClientId, affectedTenantIds);
+}
+function broadcastRevision(sourceClientId, affectedTenantIds) {
+  const payload = JSON.stringify({
+    type: "revision",
+    revision: serverMeta.revision,
+    updatedAt: serverMeta.updatedAt,
+    sourceClientId: sourceClientId || null,
+    lastBackupAt: serverMeta.lastBackupAt ?? null,
+    backupCount: serverMeta.backupCount ?? listBackupFiles().length,
+    backend: DJANGO_BACKEND_URL ? "django-postgresql-rls-proxy" : "express-transactional-store"
+  });
+  for (const client of sseClients) {
+    if (!client.isSuperAdmin && affectedTenantIds && affectedTenantIds.size > 0 && ![...affectedTenantIds].some((tid) => client.allowedTenantIds.has(tid))) {
+      continue;
+    }
+    try {
+      client.res.write(`data: ${payload}
+
+`);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+function analyzeDb(db) {
+  const collectionCounts = {};
+  let totalRecords = 0;
+  for (const [k, v] of Object.entries(db)) {
+    if (Array.isArray(v)) {
+      collectionCounts[k] = v.length;
+      totalRecords += v.length;
+    }
+  }
+  const emailCounts = /* @__PURE__ */ new Map();
+  for (const u of db.users || []) {
+    if (u.deletedAt !== null) continue;
+    const norm = u.email.trim().toLowerCase();
+    emailCounts.set(norm, (emailCounts.get(norm) ?? 0) + 1);
+  }
+  const duplicateEmails = [...emailCounts.entries()].filter(([, c]) => c > 1).map(([e]) => e);
+  const tenantIds = new Set((db.tenants || []).map((t) => t.id));
+  const userIds = new Set((db.users || []).map((u) => u.id));
+  const orphanMemberships = (db.memberships || []).filter((m) => m.tenantId !== "platform" && !tenantIds.has(m.tenantId) || !userIds.has(m.userId)).map((m) => m.id);
+  const invalidScheduleDoctorRefs = (db.doctorSchedules || []).filter((s) => s.deletedAt === null && !userIds.has(s.doctorId)).map((s) => s.id);
+  return {
+    schemaVersion: db.schemaVersion,
+    totalRecords,
+    collectionCounts,
+    duplicateEmails,
+    orphanMemberships,
+    invalidScheduleDoctorRefs
+  };
+}
+function getAllowedTenantsForClaims(claims) {
+  if (claims.isSuperAdmin) return null;
+  const set = /* @__PURE__ */ new Set();
+  for (const m of serverDb.memberships || []) {
+    if (m.userId === claims.sub && m.deletedAt === null && m.isActive && m.status !== "revoked" && m.status !== "inactive") {
+      set.add(m.tenantId);
+    }
+  }
+  if (claims.tenantId) set.add(claims.tenantId);
+  return set;
+}
+function extractAuthClaims(req, allowQueryToken = false) {
+  const auth = String(req.headers.authorization || "");
+  let token = "";
+  if (auth.startsWith("Bearer ")) {
+    token = auth.slice(7).trim();
+  } else if (allowQueryToken && typeof req.query.token === "string") {
+    token = req.query.token.trim();
+  }
+  if (!token) return null;
+  const parsed = verifyToken(token);
+  if (!parsed || typeof parsed.sub !== "string") return null;
+  if (parsed.kind === "guest_consult" || parsed.kind === "patient_select") return null;
+  if (parsed.kind === "patient_otp") {
+    const patientId = typeof parsed.patientId === "string" ? parsed.patientId : parsed.sub;
+    const tenantId = String(parsed.tenantId || "");
+    const hospitalId = String(parsed.hospitalId || "");
+    const livePatient = (serverDb.patients || []).find(
+      (p) => p.id === patientId && p.tenantId === tenantId && p.hospitalId === hospitalId && p.deletedAt === null && !p.mergedIntoPatientId
+    );
+    if (!livePatient) return null;
+    return {
+      sub: parsed.sub,
+      email: typeof parsed.email === "string" ? parsed.email : livePatient.email || `${livePatient.uhid}@portal.taqvion.in`,
+      tenantId: livePatient.tenantId,
+      hospitalId: livePatient.hospitalId,
+      isSuperAdmin: false,
+      isPatientPortal: true,
+      patientId: livePatient.id,
+      patientMobile: livePatient.mobile,
+      jti: typeof parsed.jti === "string" ? parsed.jti : void 0,
+      exp: typeof parsed.exp === "number" ? parsed.exp : void 0
+    };
+  }
+  const liveUser = (serverDb.users || []).find((u) => u.id === parsed.sub && u.deletedAt === null);
+  if (!liveUser || !liveUser.isActive) return null;
+  return {
+    sub: liveUser.id,
+    email: liveUser.email,
+    tenantId: String(parsed.tenantId || ""),
+    hospitalId: String(parsed.hospitalId || ""),
+    isSuperAdmin: isFounderAccount(liveUser),
+    jti: typeof parsed.jti === "string" ? parsed.jti : void 0,
+    exp: typeof parsed.exp === "number" ? parsed.exp : void 0
+  };
+}
+function filterDbForPatientSession(db, claims) {
+  const sanitized = sanitizeDbForClient(db);
+  const tid = claims.tenantId;
+  const mobile = claims.patientMobile || "";
+  const selfPatient = (sanitized.patients || []).find(
+    (p) => p.id === claims.patientId && p.tenantId === tid && p.deletedAt === null && !p.mergedIntoPatientId
+  );
+  const allowedPatients = selfPatient ? (sanitized.patients || []).filter(
+    (p) => p.tenantId === tid && p.deletedAt === null && !p.mergedIntoPatientId && (p.id === selfPatient.id || mobile && p.mobile === mobile)
+  ) : [];
+  const allowedPatientIds = new Set(allowedPatients.map((p) => p.id));
+  const out = {
+    schemaVersion: sanitized.schemaVersion,
+    auditSequence: sanitized.auditSequence,
+    otpChallenges: [],
+    tenants: (sanitized.tenants || []).filter((t) => t.id === tid && t.deletedAt === null),
+    hospitals: (sanitized.hospitals || []).filter((h) => h.tenantId === tid && h.deletedAt === null),
+    branches: (sanitized.branches || []).filter((b) => b.tenantId === tid && b.deletedAt === null),
+    departments: (sanitized.departments || []).filter((d) => d.tenantId === tid && d.deletedAt === null),
+    roles: (sanitized.roles || []).filter((r) => r.tenantId === tid && r.code === "patient_portal" && r.deletedAt === null),
+    users: (sanitized.users || []).filter((u) => u.id === claims.sub && u.tenantId === tid && u.deletedAt === null).map((u) => ({ ...u, passwordDemo: "__SERVER_MANAGED__", isSuperAdmin: false })),
+    memberships: (sanitized.memberships || []).filter((m) => m.userId === claims.sub && m.tenantId === tid && m.deletedAt === null),
+    patients: allowedPatients,
+    doctorSchedules: (sanitized.doctorSchedules || []).filter((s) => s.tenantId === tid && s.deletedAt === null),
+    doctorLeaves: (sanitized.doctorLeaves || []).filter((l) => l.tenantId === tid && l.deletedAt === null),
+    appointments: (sanitized.appointments || []).filter((a) => a.tenantId === tid && allowedPatientIds.has(a.patientId) && a.deletedAt === null),
+    queueTokens: (sanitized.queueTokens || []).filter((q) => q.tenantId === tid && allowedPatientIds.has(q.patientId) && q.deletedAt === null),
+    labReportVersions: (sanitized.labReportVersions || []).filter(
+      (r) => r.tenantId === tid && allowedPatientIds.has(r.patientId) && r.status === "released" && r.deletedAt === null
+    ),
+    radOrders: (sanitized.radOrders || []).filter(
+      (r) => r.tenantId === tid && allowedPatientIds.has(r.patientId) && r.status === "final" && r.deletedAt === null
+    ),
+    prescriptions: (sanitized.prescriptions || []).filter(
+      (rx) => rx.tenantId === tid && allowedPatientIds.has(rx.patientId) && rx.status === "signed" && rx.deletedAt === null
+    ),
+    dischargeSummaries: (sanitized.dischargeSummaries || []).filter(
+      (ds) => ds.tenantId === tid && allowedPatientIds.has(ds.patientId) && ds.status === "signed" && ds.deletedAt === null
+    ),
+    billingDocuments: (sanitized.billingDocuments || []).filter(
+      (b) => b.tenantId === tid && allowedPatientIds.has(b.patientId) && b.deletedAt === null
+    ),
+    paymentRecords: (sanitized.paymentRecords || []).filter(
+      (p) => p.tenantId === tid && allowedPatientIds.has(p.patientId) && p.deletedAt === null
+    ),
+    consents: (sanitized.consents || []).filter(
+      (c) => c.tenantId === tid && allowedPatientIds.has(c.patientId) && c.deletedAt === null
+    ),
+    grievanceTickets: (sanitized.grievanceTickets || []).filter(
+      (g) => g.tenantId === tid && g.patientId && allowedPatientIds.has(g.patientId) && g.deletedAt === null
+    ),
+    patientPortalPrefs: (sanitized.patientPortalPrefs || []).filter((pr) => allowedPatientIds.has(pr.patientId)),
+    teleconsultSessions: (sanitized.teleconsultSessions || []).filter(
+      (tc) => tc.tenantId === tid && allowedPatientIds.has(tc.patientId) && tc.deletedAt === null
+    ),
+    auditEvents: []
+  };
+  for (const [key, val] of Object.entries(sanitized)) {
+    if (!(key in out) && Array.isArray(val)) {
+      out[key] = [];
+    }
+  }
+  return out;
+}
+function requireAuth(req, res, allowQueryToken = false) {
+  const claims = extractAuthClaims(req, allowQueryToken);
+  if (!claims) {
+    res.status(401).json({ code: "UNAUTHORIZED", message: "Valid session token required." });
+    return null;
+  }
+  return claims;
+}
+function appendServerAudit(actor, action, resource, recordId, summary) {
+  const ts = (/* @__PURE__ */ new Date()).toISOString();
+  serverDb.auditSequence = (serverDb.auditSequence || 0) + 1;
+  serverDb.auditEvents = serverDb.auditEvents || [];
+  serverDb.auditEvents.unshift({
+    id: `aud-${crypto2.randomBytes(6).toString("hex")}`,
+    tenantId: actor.tenantId,
+    hospitalId: actor.hospitalId,
+    branchId: actor.branchId,
+    actorId: actor.userId,
+    actorName: actor.userName,
+    actorRole: actor.actorRole,
+    action,
+    resource,
+    recordId,
+    summary,
+    timestamp: ts,
+    sequence: serverDb.auditSequence,
+    createdAt: ts,
+    createdBy: actor.userId,
+    updatedAt: ts,
+    updatedBy: actor.userId,
+    version: 1,
+    deletedAt: null
+  });
+}
+function filterDbForAllowedTenants(db, allowedTenantIds) {
+  const sanitized = sanitizeDbForClient(db);
+  if (allowedTenantIds === null) return sanitized;
+  const branchToTenant = /* @__PURE__ */ new Map();
+  for (const br of sanitized.branches || []) {
+    if (br?.id && br?.tenantId) branchToTenant.set(br.id, br.tenantId);
+  }
+  const allowedUserIds = /* @__PURE__ */ new Set();
+  for (const m of sanitized.memberships || []) {
+    if (allowedTenantIds.has(m.tenantId) && m.userId) allowedUserIds.add(m.userId);
+  }
+  const filtered = {
+    schemaVersion: sanitized.schemaVersion,
+    auditSequence: sanitized.auditSequence
+  };
+  for (const [key, value] of Object.entries(sanitized)) {
+    if (!Array.isArray(value)) continue;
+    if (key === "tenants") {
+      filtered[key] = value.filter((t) => allowedTenantIds.has(t.id || ""));
+    } else if (key === "users") {
+      filtered[key] = value.filter((u) => {
+        const usr = u;
+        return usr.tenantId && allowedTenantIds.has(usr.tenantId) || usr.id && allowedUserIds.has(usr.id);
+      });
+    } else if (key === "otRooms") {
+      filtered[key] = value.filter((r) => {
+        const room = r;
+        const tid = room.tenantId || (room.branchId ? branchToTenant.get(room.branchId) : void 0);
+        return tid ? allowedTenantIds.has(tid) : false;
+      });
+    } else {
+      filtered[key] = value.filter((row) => {
+        const rec = row;
+        if (typeof rec.tenantId === "string") {
+          return allowedTenantIds.has(rec.tenantId) || rec.tenantId === "platform";
+        }
+        if (typeof rec.branchId === "string") {
+          const tid = branchToTenant.get(rec.branchId);
+          return tid ? allowedTenantIds.has(tid) : false;
+        }
+        return true;
+      });
+    }
+  }
+  return filtered;
+}
+function recordBelongsToAllowedTenants(collection, row, allowedTenantIds, branchToTenant) {
+  if (allowedTenantIds === null) return true;
+  if (collection === "tenants") {
+    return typeof row.id === "string" && allowedTenantIds.has(row.id);
+  }
+  if (collection === "users") {
+    const tidOk = typeof row.tenantId === "string" && allowedTenantIds.has(row.tenantId);
+    const notFounder = row.id !== FOUNDER_USER_ID && row.id !== "usr-super" && !row.isSuperAdmin && (typeof row.email !== "string" || row.email.trim().toLowerCase() !== getFounderEmail());
+    return tidOk && notFounder;
+  }
+  if (collection === "memberships") {
+    if (row.tenantId === "platform" || row.id === FOUNDER_MEMBERSHIP_ID) return false;
+    return typeof row.tenantId === "string" && allowedTenantIds.has(row.tenantId);
+  }
+  if (collection === "roles") {
+    if (row.tenantId === "platform" || row.code === "super_admin") return false;
+    return typeof row.tenantId === "string" && allowedTenantIds.has(row.tenantId);
+  }
+  if (typeof row.tenantId === "string") {
+    return allowedTenantIds.has(row.tenantId);
+  }
+  if (typeof row.branchId === "string") {
+    const tid = branchToTenant.get(row.branchId);
+    return Boolean(tid && allowedTenantIds.has(tid));
+  }
+  return false;
+}
+function recordTime(row) {
+  const s = row.updatedAt || row.timestamp || row.createdAt || "";
+  const t = Date.parse(s);
+  return Number.isNaN(t) ? 0 : t;
+}
+function mergeArrayById(existing, incoming, tombstoneIds, canOverwrite) {
+  const map = /* @__PURE__ */ new Map();
+  for (const row of existing) {
+    if (!row?.id) continue;
+    if (tombstoneIds && tombstoneIds[row.id]) continue;
+    map.set(row.id, row);
+  }
+  let importedCount = 0;
+  let conflictsResolved = 0;
+  for (const row of incoming) {
+    if (!row?.id) continue;
+    if (tombstoneIds && tombstoneIds[row.id]) continue;
+    if (canOverwrite && !canOverwrite(row)) continue;
+    const prev = map.get(row.id);
+    if (!prev) {
+      map.set(row.id, row);
+      importedCount += 1;
+      continue;
+    }
+    const prevVer = prev.version ?? 0;
+    const nextVer = row.version ?? 0;
+    const prevTime = recordTime(prev);
+    const nextTime = recordTime(row);
+    if (row.deletedAt && !prev.deletedAt && nextVer >= prevVer) {
+      map.set(row.id, row);
+      importedCount += 1;
+      continue;
+    }
+    if (prev.deletedAt && !row.deletedAt && prevVer >= nextVer) {
+      continue;
+    }
+    if (nextVer > prevVer) {
+      map.set(row.id, row);
+      importedCount += 1;
+    } else if (nextVer === prevVer) {
+      if (nextTime > prevTime) {
+        map.set(row.id, row);
+        importedCount += 1;
+      } else if (JSON.stringify(row) !== JSON.stringify(prev)) {
+        conflictsResolved += 1;
+      }
+    } else if (nextVer < prevVer && nextTime > prevTime) {
+      conflictsResolved += 1;
+    }
+  }
+  return { merged: [...map.values()], importedCount, conflictsResolved };
+}
+function mergeTombstones(incomingTombstones) {
+  if (!incomingTombstones || typeof incomingTombstones !== "object") return;
+  if (!serverMeta.tombstones) serverMeta.tombstones = {};
+  for (const [collection, idMap] of Object.entries(incomingTombstones)) {
+    if (!idMap || typeof idMap !== "object") continue;
+    if (!serverMeta.tombstones[collection]) serverMeta.tombstones[collection] = {};
+    for (const [id, deletedAt] of Object.entries(idMap)) {
+      if (typeof id === "string" && typeof deletedAt === "string") {
+        serverMeta.tombstones[collection][id] = deletedAt;
+      }
+    }
+    const entries = Object.entries(serverMeta.tombstones[collection]);
+    if (entries.length > 500) {
+      serverMeta.tombstones[collection] = Object.fromEntries(entries.slice(-500));
+    }
+  }
+}
+function isAdminClaims(claims) {
+  if (claims.isSuperAdmin) return true;
+  const mems = (serverDb.memberships || []).filter(
+    (m) => m.userId === claims.sub && m.deletedAt === null && m.isActive && m.status !== "revoked"
+  );
+  for (const m of mems) {
+    for (const rid of m.roleIds || []) {
+      const role = (serverDb.roles || []).find((r) => r.id === rid && r.deletedAt === null);
+      if (role && (role.code === "hospital_admin" || role.code === "hospital_owner" || role.code === "super_admin")) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+async function createApiApp() {
+  if (isPgEnabled()) {
+    await ensurePgStateLoaded(false);
+  } else {
+    loadServerState();
+  }
+  const app = express();
+  app.disable("x-powered-by");
+  app.use(
+    express.json({
+      limit: "25mb",
+      verify: (req, _res, buf) => {
+        if (buf && buf.length > 0 && String(req.url || "").includes("/webhooks/sms/")) {
+          req.rawBody = buf.toString("utf8");
+        }
+      }
+    })
+  );
+  app.use((req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    const origin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+    const allowedOrigins = normalizeEnvValue(process.env.FRONTEND_URL).split(",").map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean);
+    const appUrl = normalizeEnvValue(process.env.APP_URL).replace(/\/+$/, "");
+    if (appUrl && !allowedOrigins.includes(appUrl)) allowedOrigins.push(appUrl);
+    if (origin && allowedOrigins.includes(origin.replace(/\/+$/, ""))) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization,X-Client-Id,X-Requested-With");
+      res.setHeader("Access-Control-Allow-Credentials", "true");
+      if (req.method === "OPTIONS") {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
+  if (isPgEnabled() && !DJANGO_BACKEND_URL) {
+    app.use("/api/v1", async (req, res, next) => {
+      try {
+        if (req.path !== "/sync/events") {
+          await ensurePgStateLoaded(true);
+        }
+        const origJson = res.json.bind(res);
+        res.json = ((body) => {
+          if (pendingPgDirty.size === 0) {
+            return origJson(body);
+          }
+          flushPgWrites().then(async () => {
+            const info = await getPgMetaRevision().catch(() => null);
+            if (info?.credsUpdatedAt) pgLastCredsUpdatedAt = info.credsUpdatedAt;
+            origJson(body);
+          }).catch((err) => {
+            console.error("[taqvion] pg flush error:", err);
+            if (!res.headersSent) {
+              res.status(500);
+              origJson({ code: "STORAGE_ERROR", message: "Failed to persist changes to database." });
+            }
+          });
+          return res;
+        });
+        next();
+      } catch (err) {
+        console.error("[taqvion] pg sync error:", err);
+        res.status(503).json({ code: "DATABASE_UNAVAILABLE", message: "Database temporarily unavailable. Please try again." });
+      }
+    });
+  }
+  if (DJANGO_BACKEND_URL) {
+    app.use("/api/v1", async (req, res) => {
+      try {
+        const target = `${DJANGO_BACKEND_URL}/api/v1${req.url}`;
+        const headers = { "content-type": "application/json" };
+        if (typeof req.headers.authorization === "string") {
+          headers.authorization = req.headers.authorization;
+        }
+        const upstream = await fetch(target, {
+          method: req.method,
+          headers,
+          body: req.method !== "GET" && req.method !== "HEAD" ? JSON.stringify(req.body) : void 0
+        });
+        const text = await upstream.text();
+        res.status(upstream.status).type(upstream.headers.get("content-type") || "application/json").send(text);
+      } catch (err) {
+        res.status(502).json({
+          code: "BACKEND_UNAVAILABLE",
+          message: err instanceof Error ? err.message : "Django backend unreachable."
+        });
+      }
+    });
+  } else {
+    app.get("/api/v1/health", (_req, res) => {
+      const backup = getBackupStatusSummary();
+      res.json({
+        status: "ok",
+        backend: isPgEnabled() ? "vercel-postgresql-store" : "express-transactional-store",
+        storageMode: getStorageMode(),
+        revision: serverMeta.revision,
+        updatedAt: serverMeta.updatedAt,
+        lastBackupAt: backup.lastBackupAt,
+        backupCount: backup.backupCount,
+        connectedClients: sseClients.size
+      });
+    });
+    app.get("/api/v1/sync/revision", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const backup = getBackupStatusSummary();
+      res.json({
+        revision: serverMeta.revision,
+        updatedAt: serverMeta.updatedAt,
+        lastBackupAt: backup.lastBackupAt,
+        backupCount: backup.backupCount,
+        lastBackupChecksum: backup.lastBackupChecksum,
+        backend: "express-transactional-store"
+      });
+    });
+    app.get("/api/v1/sync/events", (req, res) => {
+      const claims = requireAuth(req, res, true);
+      if (!claims) return;
+      const allowed = getAllowedTenantsForClaims(claims);
+      res.setHeader("Content-Type", "text/event-stream");
+      res.setHeader("Cache-Control", "no-cache");
+      res.setHeader("Connection", "keep-alive");
+      res.setHeader("X-Accel-Buffering", "no");
+      res.flushHeaders?.();
+      const client = {
+        id: crypto2.randomUUID(),
+        res,
+        userId: claims.sub,
+        isSuperAdmin: claims.isSuperAdmin,
+        allowedTenantIds: allowed ?? /* @__PURE__ */ new Set()
+      };
+      sseClients.add(client);
+      res.write(
+        `data: ${JSON.stringify({
+          type: "connected",
+          revision: serverMeta.revision,
+          updatedAt: serverMeta.updatedAt,
+          lastBackupAt: serverMeta.lastBackupAt ?? null,
+          backupCount: serverMeta.backupCount ?? listBackupFiles().length,
+          backend: "express-transactional-store"
+        })}
+
+`
+      );
+      if (IS_VERCEL) {
+        res.end();
+        sseClients.delete(client);
+        return;
+      }
+      const keepAlive = setInterval(() => {
+        try {
+          res.write(": keepalive\n\n");
+        } catch {
+          clearInterval(keepAlive);
+          sseClients.delete(client);
+        }
+      }, 2e4);
+      req.on("close", () => {
+        clearInterval(keepAlive);
+        sseClients.delete(client);
+      });
+    });
+    app.get("/api/v1/auth/founder-status", (_req, res) => {
+      const founderEmail = getFounderEmail();
+      const envSet = getFounderInitialPassword().length >= 8;
+      const hasCred = isValidCredEntry(serverCreds[FOUNDER_USER_ID]);
+      res.json({
+        needsSetup: !envSet && !hasCred,
+        founderEmail,
+        storageMode: getStorageMode()
+      });
+    });
+    app.post("/api/v1/auth/founder-setup", (req, res) => {
+      const founderEmail = getFounderEmail();
+      const envSet = getFounderInitialPassword().length >= 8;
+      if (envSet || isValidCredEntry(serverCreds[FOUNDER_USER_ID])) {
+        res.status(409).json({
+          code: "ALREADY_CONFIGURED",
+          message: "Founder account is already configured. Please sign in normally."
+        });
+        return;
+      }
+      const email = String(req.body?.email || "").trim().toLowerCase();
+      const password = String(req.body?.password || "");
+      if (email !== founderEmail) {
+        res.status(403).json({
+          code: "FORBIDDEN",
+          message: "Only the authorized TAQVION founder email can complete initial setup."
+        });
+        return;
+      }
+      if (password.length < 10) {
+        res.status(400).json({
+          code: "WEAK_PASSWORD",
+          message: "Founder password must be at least 10 characters."
+        });
+        return;
+      }
+      reconcileFounderAccount();
+      const founder = serverDb.users.find((u) => u.id === FOUNDER_USER_ID);
+      const mem = serverDb.memberships.find((m) => m.id === FOUNDER_MEMBERSHIP_ID && m.deletedAt === null);
+      const role = serverDb.roles.find((r) => r.id === "role-platform-super" && r.deletedAt === null);
+      if (!founder || !mem || !role) {
+        res.status(500).json({ code: "FOUNDER_MISSING", message: "Founder account initialization failed." });
+        return;
+      }
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const { salt, hash } = hashPasswordScrypt(password);
+      serverCreds[FOUNDER_USER_ID] = {
+        userId: FOUNDER_USER_ID,
+        email: founderEmail,
+        salt,
+        hash,
+        source: "setup",
+        updatedAt: ts
+      };
+      writeFileAtomic(CREDS_FILE, JSON.stringify(serverCreds, null, 2));
+      founder.passwordResetRequired = false;
+      founder.lastPasswordResetAt = ts;
+      founder.updatedAt = ts;
+      founder.version = (founder.version || 1) + 1;
+      appendServerAudit(
+        { userId: founder.id, userName: founder.fullName, actorRole: role.name, tenantId: "platform", hospitalId: "platform", branchId: "platform" },
+        "update",
+        "auth",
+        founder.id,
+        "Completed one-time private founder password setup"
+      );
+      persistServerState(void 0, null, true);
+      const { token, exp } = signToken({
+        sub: founder.id,
+        email: founder.email,
+        tenantId: mem.tenantId,
+        hospitalId: mem.hospitalId,
+        isSuperAdmin: true
+      });
+      res.status(201).json({
+        accessToken: token,
+        expiresAt: new Date(exp * 1e3).toISOString(),
+        session: {
+          userId: founder.id,
+          userName: founder.fullName,
+          userEmail: founder.email,
+          tenantId: mem.tenantId,
+          hospitalId: mem.hospitalId,
+          branchId: mem.branchId,
+          allowedBranchIds: [...mem.allowedBranchIds],
+          activeRoleId: role.id,
+          activeRoleCode: role.code,
+          activeRoleName: role.name,
+          availableRoleIds: [...mem.roleIds],
+          permissions: [...role.permissions],
+          isSuperAdmin: true,
+          loginAt: ts,
+          sessionToken: token,
+          availableHospitals: [
+            {
+              membershipId: mem.id,
+              tenantId: mem.tenantId,
+              tenantName: "TAQVION Platform",
+              hospitalId: mem.hospitalId,
+              hospitalName: "Platform Console",
+              branchId: mem.branchId,
+              roleIds: [...mem.roleIds]
+            }
+          ],
+          passwordResetRequired: false
+        }
+      });
+    });
+    app.post("/api/v1/auth/login", (req, res) => {
+      const identifier = String(req.body?.email || req.body?.identifier || req.body?.username || "").trim().toLowerCase();
+      const password = String(req.body?.password || "");
+      const preferredTenantId = String(req.body?.tenantId || "").trim() || void 0;
+      if (!identifier || !password) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Email/username and password are required." });
+        return;
+      }
+      if (identifier === "superadmin@taqvion.ai") {
+        res.status(401).json({ code: "INVALID_CREDENTIALS", message: "Invalid email or password." });
+        return;
+      }
+      const founderEmail = getFounderEmail();
+      const isFounderAttempt = identifier === founderEmail || identifier === FOUNDER_USERNAME;
+      if (isFounderAttempt) {
+        reconcileFounderAccount();
+      }
+      const candidates = serverDb.users.filter(
+        (u) => u.deletedAt === null && (u.email.trim().toLowerCase() === identifier || (u.username ? u.username.trim().toLowerCase() === identifier : false))
+      ).sort((a, b) => {
+        if (a.id === FOUNDER_USER_ID) return -1;
+        if (b.id === FOUNDER_USER_ID) return 1;
+        const aChanged = serverCreds[a.id]?.source === "changed" ? 1 : 0;
+        const bChanged = serverCreds[b.id]?.source === "changed" ? 1 : 0;
+        if (aChanged !== bChanged) return bChanged - aChanged;
+        return (Date.parse(b.updatedAt || "") || 0) - (Date.parse(a.updatedAt || "") || 0);
+      });
+      if (candidates.length === 0) {
+        res.status(401).json({ code: "INVALID_CREDENTIALS", message: "Invalid email/username or password." });
+        return;
+      }
+      const scannable = isFounderAttempt ? candidates.filter((u) => u.id === FOUNDER_USER_ID) : candidates;
+      const matchedUsers = scannable.filter((u) => {
+        const cred = serverCreds[u.id];
+        return isValidCredEntry(cred) ? verifyPasswordScrypt(password, cred.salt, cred.hash) : false;
+      });
+      const user = matchedUsers.find((u) => u.isActive) ?? matchedUsers[0];
+      if (!user) {
+        res.status(401).json({ code: "INVALID_CREDENTIALS", message: "Invalid email/username or password." });
+        return;
+      }
+      if (!user.isActive) {
+        res.status(403).json({ code: "ACCOUNT_INACTIVE", message: "This user account is deactivated." });
+        return;
+      }
+      const verifiedSuperAdmin = isFounderAccount(user);
+      const allMemberships = serverDb.memberships.filter(
+        (m) => m.userId === user.id && m.deletedAt === null
+      );
+      const usableMems = allMemberships.filter((m) => {
+        if (!m.isActive || m.status === "inactive" || m.status === "revoked") return false;
+        if (!Array.isArray(m.roleIds) || m.roleIds.length === 0) return false;
+        if (verifiedSuperAdmin) return true;
+        if (m.tenantId === "platform") return false;
+        const tenant = serverDb.tenants.find((t) => t.id === m.tenantId && t.deletedAt === null);
+        return Boolean(tenant && tenant.subscriptionStatus !== "suspended");
+      });
+      if (usableMems.length === 0) {
+        if (allMemberships.length > 0 && allMemberships.every((m) => m.status === "revoked")) {
+          res.status(403).json({
+            code: "MEMBERSHIP_REVOKED",
+            message: "Your hospital access has been revoked. Contact the hospital administrator."
+          });
+          return;
+        }
+        if (!verifiedSuperAdmin && allMemberships.some((m) => m.isActive && m.status !== "revoked")) {
+          res.status(403).json({
+            code: "TENANT_SUSPENDED",
+            message: "Tenant subscription is suspended. Contact TAQVION Platform Admin."
+          });
+          return;
+        }
+        res.status(403).json({
+          code: "NO_ACTIVE_MEMBERSHIP",
+          message: "No active branch or role membership assigned to this user."
+        });
+        return;
+      }
+      const mem = (preferredTenantId ? usableMems.find((m) => m.tenantId === preferredTenantId) : void 0) ?? usableMems[0];
+      const activeRole = serverDb.roles.find(
+        (r) => r.id === mem.roleIds[0] && r.deletedAt === null
+      );
+      if (!activeRole) {
+        res.status(403).json({ code: "ROLE_MISSING", message: "Assigned role definition is missing." });
+        return;
+      }
+      if (activeRole.code === "super_admin" && !verifiedSuperAdmin) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Platform Super Admin access is restricted." });
+        return;
+      }
+      const { token, exp } = signToken({
+        sub: user.id,
+        email: user.email,
+        tenantId: mem.tenantId,
+        hospitalId: mem.hospitalId,
+        isSuperAdmin: verifiedSuperAdmin
+      });
+      appendServerAudit(
+        { userId: user.id, userName: user.fullName, actorRole: activeRole.name, tenantId: mem.tenantId, hospitalId: mem.hospitalId, branchId: mem.branchId },
+        "login",
+        "session",
+        user.id,
+        `Authenticated sign-in for ${user.email}`
+      );
+      writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
+      const availableHospitals = usableMems.map((m) => {
+        const tenant = serverDb.tenants.find((t) => t.id === m.tenantId);
+        const hospital = serverDb.hospitals.find((h) => h.id === m.hospitalId);
+        return {
+          membershipId: m.id,
+          tenantId: m.tenantId,
+          tenantName: m.tenantId === "platform" ? "TAQVION Platform" : tenant?.name ?? m.tenantId,
+          hospitalId: m.hospitalId,
+          hospitalName: m.hospitalId === "platform" ? "Platform Console" : hospital?.name ?? m.hospitalId,
+          branchId: m.branchId,
+          roleIds: [...m.roleIds]
+        };
+      });
+      const session = {
+        userId: user.id,
+        userName: user.fullName,
+        userEmail: user.email,
+        tenantId: mem.tenantId,
+        hospitalId: mem.hospitalId,
+        branchId: mem.branchId,
+        allowedBranchIds: [...mem.allowedBranchIds],
+        activeRoleId: activeRole.id,
+        activeRoleCode: activeRole.code,
+        activeRoleName: activeRole.name,
+        availableRoleIds: [...mem.roleIds],
+        permissions: [...activeRole.permissions],
+        isSuperAdmin: verifiedSuperAdmin,
+        loginAt: (/* @__PURE__ */ new Date()).toISOString(),
+        sessionToken: token,
+        availableHospitals,
+        passwordResetRequired: Boolean(user.passwordResetRequired)
+      };
+      res.json({
+        accessToken: token,
+        expiresAt: new Date(exp * 1e3).toISOString(),
+        userId: user.id,
+        tenantId: mem.tenantId,
+        session
+      });
+    });
+    const isAllowedHospitalDemoUser = (u) => {
+      if (u.deletedAt !== null || !u.isActive || !u.isDemoAccount) return false;
+      if (u.isSuperAdmin || isFounderAccount(u)) return false;
+      const normEmail = u.email.trim().toLowerCase();
+      if (normEmail === getFounderEmail() || normEmail === "superadmin@taqvion.ai") return false;
+      if (u.tenantId === "platform") return false;
+      return true;
+    };
+    const getUsableHospitalMemberships = (userId) => serverDb.memberships.filter((m) => {
+      if (m.userId !== userId || m.deletedAt !== null) return false;
+      if (!m.isActive || m.status === "inactive" || m.status === "revoked") return false;
+      if (!Array.isArray(m.roleIds) || m.roleIds.length === 0) return false;
+      if (m.tenantId === "platform") return false;
+      const tenant = serverDb.tenants.find((t) => t.id === m.tenantId && t.deletedAt === null);
+      return Boolean(tenant && tenant.subscriptionStatus !== "suspended");
+    });
+    app.get("/api/v1/auth/demo-accounts", (_req, res) => {
+      const accounts = serverDb.users.filter((u) => isAllowedHospitalDemoUser(u)).map((u) => {
+        const usableMems = getUsableHospitalMemberships(u.id);
+        const mem = usableMems[0];
+        if (!mem) return null;
+        const roles = mem.roleIds.map((rid) => serverDb.roles.find((r) => r.id === rid && r.deletedAt === null)).filter((r) => Boolean(r));
+        if (roles.some((r) => r.code === "super_admin")) return null;
+        const tenant = serverDb.tenants.find((t) => t.id === mem.tenantId);
+        return {
+          userId: u.id,
+          fullName: u.fullName,
+          email: u.email,
+          roleLabel: roles.map((r) => r.name).join(" / ") || u.designation,
+          tenantName: tenant?.name ?? mem.tenantId
+        };
+      }).filter((x) => Boolean(x));
+      res.json({
+        accounts,
+        founderLocked: true,
+        founderEmail: getFounderEmail()
+      });
+    });
+    app.post("/api/v1/auth/demo-login", (req, res) => {
+      const email = String(req.body?.email || "").trim().toLowerCase();
+      if (!email) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Demo account email is required." });
+        return;
+      }
+      if (email === getFounderEmail() || email === "superadmin@taqvion.ai") {
+        res.status(403).json({
+          code: "FOUNDER_LOCKED",
+          message: "Platform Super Admin is locked. Sign in with your founder email and password."
+        });
+        return;
+      }
+      const user = serverDb.users.find(
+        (u) => u.deletedAt === null && u.email.trim().toLowerCase() === email
+      );
+      if (!user || !isAllowedHospitalDemoUser(user)) {
+        res.status(403).json({
+          code: "DEMO_ACCESS_DENIED",
+          message: "This account is not available for demo sign-in. Please use email and password."
+        });
+        return;
+      }
+      const usableMems = getUsableHospitalMemberships(user.id);
+      if (usableMems.length === 0) {
+        res.status(403).json({
+          code: "NO_ACTIVE_MEMBERSHIP",
+          message: "No active hospital membership found for this demo account."
+        });
+        return;
+      }
+      const mem = usableMems[0];
+      const activeRole = serverDb.roles.find(
+        (r) => r.id === mem.roleIds[0] && r.deletedAt === null
+      );
+      if (!activeRole || activeRole.code === "super_admin") {
+        res.status(403).json({
+          code: "FORBIDDEN",
+          message: "Demo sign-in is restricted to hospital roles only."
+        });
+        return;
+      }
+      const { token, exp } = signToken({
+        sub: user.id,
+        email: user.email,
+        tenantId: mem.tenantId,
+        hospitalId: mem.hospitalId,
+        isSuperAdmin: false
+      });
+      appendServerAudit(
+        {
+          userId: user.id,
+          userName: user.fullName,
+          actorRole: activeRole.name,
+          tenantId: mem.tenantId,
+          hospitalId: mem.hospitalId,
+          branchId: mem.branchId
+        },
+        "login",
+        "session",
+        user.id,
+        `Demo panel sign-in for ${user.email}`
+      );
+      writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
+      const availableHospitals = usableMems.map((m) => {
+        const tenant = serverDb.tenants.find((t) => t.id === m.tenantId);
+        const hospital = serverDb.hospitals.find((h) => h.id === m.hospitalId);
+        return {
+          membershipId: m.id,
+          tenantId: m.tenantId,
+          tenantName: tenant?.name ?? m.tenantId,
+          hospitalId: m.hospitalId,
+          hospitalName: hospital?.name ?? m.hospitalId,
+          branchId: m.branchId,
+          roleIds: [...m.roleIds]
+        };
+      });
+      const session = {
+        userId: user.id,
+        userName: user.fullName,
+        userEmail: user.email,
+        tenantId: mem.tenantId,
+        hospitalId: mem.hospitalId,
+        branchId: mem.branchId,
+        allowedBranchIds: [...mem.allowedBranchIds],
+        activeRoleId: activeRole.id,
+        activeRoleCode: activeRole.code,
+        activeRoleName: activeRole.name,
+        availableRoleIds: [...mem.roleIds],
+        permissions: [...activeRole.permissions],
+        isSuperAdmin: false,
+        loginAt: (/* @__PURE__ */ new Date()).toISOString(),
+        sessionToken: token,
+        availableHospitals,
+        passwordResetRequired: false
+      };
+      res.json({
+        accessToken: token,
+        expiresAt: new Date(exp * 1e3).toISOString(),
+        userId: user.id,
+        tenantId: mem.tenantId,
+        session
+      });
+    });
+    app.post("/api/v1/auth/change-password", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const currentPassword = String(req.body?.currentPassword || "");
+      const newPassword = String(req.body?.newPassword || "");
+      if (newPassword.length < 8) {
+        res.status(400).json({ code: "WEAK_PASSWORD", message: "New password must be at least 8 characters." });
+        return;
+      }
+      const user = serverDb.users.find((u) => u.id === claims.sub && u.deletedAt === null);
+      const cred = serverCreds[claims.sub];
+      if (!user || !cred) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Account not found." });
+        return;
+      }
+      if (!user.passwordResetRequired) {
+        if (!currentPassword || !verifyPasswordScrypt(currentPassword, cred.salt, cred.hash)) {
+          res.status(401).json({ code: "INVALID_PASSWORD", message: "Current password is incorrect." });
+          return;
+        }
+      }
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const { salt, hash } = hashPasswordScrypt(newPassword);
+      serverCreds[user.id] = {
+        userId: user.id,
+        email: user.email.trim().toLowerCase(),
+        salt,
+        hash,
+        source: "changed",
+        updatedAt: ts
+      };
+      writeFileAtomic(CREDS_FILE, JSON.stringify(serverCreds, null, 2));
+      user.passwordDemo = "__SERVER_MANAGED__";
+      user.passwordResetRequired = false;
+      user.lastPasswordResetAt = ts;
+      user.updatedAt = ts;
+      user.version = (user.version || 1) + 1;
+      appendServerAudit(
+        { userId: user.id, userName: user.fullName, actorRole: claims.isSuperAdmin ? "Platform Super Admin" : "User", tenantId: claims.tenantId, hospitalId: claims.hospitalId },
+        "update",
+        "auth",
+        user.id,
+        "User changed account password"
+      );
+      persistServerState(void 0, claims.isSuperAdmin ? null : /* @__PURE__ */ new Set([claims.tenantId]), true);
+      res.json({ ok: true, changedAt: ts });
+    });
+    app.post("/api/v1/auth/admin-reset-password", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!isAdminClaims(claims)) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Administrator privilege required." });
+        return;
+      }
+      const targetUserId = String(req.body?.userId || "").trim();
+      const targetEmail = String(req.body?.email || "").trim().toLowerCase();
+      const newPassword = String(req.body?.newPassword || "");
+      const requireChangeOnNextLogin = req.body?.requireChangeOnNextLogin !== false;
+      if (!targetUserId && !targetEmail || newPassword.length < 8) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Target user and password (min 8 chars) required." });
+        return;
+      }
+      let target = targetUserId ? serverDb.users.find((u) => u.id === targetUserId && u.deletedAt === null) : void 0;
+      if (!target && targetEmail) {
+        target = serverDb.users.find(
+          (u) => u.deletedAt === null && u.id !== FOUNDER_USER_ID && !u.isSuperAdmin && u.email.trim().toLowerCase() === targetEmail
+        ) ?? serverDb.users.find(
+          (u) => u.deletedAt === null && u.email.trim().toLowerCase() === targetEmail
+        );
+      }
+      if (!target) {
+        res.status(404).json({ code: "NOT_FOUND", message: "User not found." });
+        return;
+      }
+      if (target.id === FOUNDER_USER_ID && !claims.isSuperAdmin) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Cannot reset Platform Super Admin password." });
+        return;
+      }
+      if (!claims.isSuperAdmin) {
+        if (target.isSuperAdmin || target.id === FOUNDER_USER_ID) {
+          res.status(403).json({ code: "FORBIDDEN", message: "Cannot reset Platform Super Admin password." });
+          return;
+        }
+        const allowed = getAllowedTenantsForClaims(claims) || /* @__PURE__ */ new Set();
+        const sameTenant = serverDb.memberships.some(
+          (m) => m.userId === target.id && allowed.has(m.tenantId) && m.deletedAt === null
+        );
+        if (!sameTenant && !allowed.has(target.tenantId)) {
+          res.status(403).json({ code: "FORBIDDEN", message: "Cross-tenant password reset blocked." });
+          return;
+        }
+      }
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const { salt, hash } = hashPasswordScrypt(newPassword);
+      serverCreds[target.id] = {
+        userId: target.id,
+        email: target.email.trim().toLowerCase(),
+        salt,
+        hash,
+        source: "changed",
+        updatedAt: ts
+      };
+      writeFileAtomic(CREDS_FILE, JSON.stringify(serverCreds, null, 2));
+      target.passwordDemo = "__SERVER_MANAGED__";
+      target.passwordResetRequired = requireChangeOnNextLogin;
+      target.lastPasswordResetAt = ts;
+      target.updatedAt = ts;
+      target.version = (target.version || 1) + 1;
+      appendServerAudit(
+        { userId: claims.sub, userName: claims.email, actorRole: claims.isSuperAdmin ? "Platform Super Admin" : "Hospital Admin", tenantId: claims.tenantId, hospitalId: claims.hospitalId },
+        "update",
+        "users",
+        target.id,
+        `Reset password for ${target.email}`
+      );
+      persistServerState(void 0, claims.isSuperAdmin ? null : /* @__PURE__ */ new Set([claims.tenantId]), true);
+      res.json({ ok: true, userId: target.id, resetAt: ts });
+    });
+    app.post("/api/v1/auth/logout", (req, res) => {
+      const auth = String(req.headers.authorization || "");
+      if (auth.startsWith("Bearer ")) {
+        const claims = verifyToken(auth.slice(7).trim());
+        if (claims && typeof claims.jti === "string") {
+          revokedTokenJtis.add(claims.jti);
+        }
+      }
+      res.json({ ok: true });
+    });
+    const getClientIpKey = (req) => {
+      const forwarded = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+      const ip = forwarded || req.ip || req.socket?.remoteAddress || "unknown";
+      return hashIdentifier(`ip:${ip}`, getOtpHashSecret());
+    };
+    const findEligiblePatientsByMobile = (mobile10) => (serverDb.patients || []).filter(
+      (p) => p.deletedAt === null && !p.mergedIntoPatientId && normalizeIndianMobile(p.mobile).mobile10 === mobile10
+    );
+    const buildPatientPortalSessionPayload = (patient) => {
+      const portalRole = (serverDb.roles || []).find(
+        (r) => r.tenantId === patient.tenantId && r.code === "patient_portal" && r.deletedAt === null
+      );
+      if (!portalRole) {
+        return null;
+      }
+      const patMobile10 = normalizeIndianMobile(patient.mobile).mobile10;
+      const linkedUser = (serverDb.users || []).find(
+        (u) => u.tenantId === patient.tenantId && u.deletedAt === null && u.isActive && !u.isSuperAdmin && normalizeIndianMobile(u.mobile).mobile10 === patMobile10
+      );
+      const userEmail = linkedUser?.email ?? patient.email ?? `${patient.uhid}@portal.taqvion.in`;
+      const subjectId = patient.id;
+      const { token, exp } = signToken({
+        kind: "patient_otp",
+        sub: subjectId,
+        patientId: patient.id,
+        email: userEmail,
+        tenantId: patient.tenantId,
+        hospitalId: patient.hospitalId,
+        isSuperAdmin: false
+      });
+      const tenant = (serverDb.tenants || []).find((t) => t.id === patient.tenantId);
+      const hospital = (serverDb.hospitals || []).find((h) => h.id === patient.hospitalId);
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const session = {
+        userId: subjectId,
+        userName: `${patient.fullName} (Portal)`,
+        userEmail,
+        tenantId: patient.tenantId,
+        hospitalId: patient.hospitalId,
+        branchId: patient.branchId,
+        allowedBranchIds: [patient.branchId],
+        activeRoleId: portalRole.id,
+        activeRoleCode: portalRole.code,
+        activeRoleName: portalRole.name,
+        availableRoleIds: [portalRole.id],
+        permissions: [...portalRole.permissions],
+        isSuperAdmin: false,
+        loginAt: ts,
+        sessionToken: token,
+        availableHospitals: [
+          {
+            membershipId: `portal-${patient.id}`,
+            tenantId: patient.tenantId,
+            tenantName: tenant?.name ?? patient.tenantId,
+            hospitalId: patient.hospitalId,
+            hospitalName: hospital?.name ?? patient.hospitalId,
+            branchId: patient.branchId,
+            roleIds: [portalRole.id]
+          }
+        ],
+        passwordResetRequired: false
+      };
+      return { token, exp, session };
+    };
+    const handlePatientSendOrResendOtp = async (req, res, isResend) => {
+      const cfg = loadOtpConfig();
+      const secret = getOtpHashSecret();
+      const ipKey = getClientIpKey(req);
+      const norm = normalizeIndianMobile(req.body?.mobile);
+      if (!norm.valid) {
+        safeOtpLog("warn", "otp_validation_failed", { reason: "invalid_indian_mobile" });
+        res.status(400).json({
+          code: "INVALID_MOBILE",
+          message: "Please enter a valid 10-digit Indian mobile number."
+        });
+        return;
+      }
+      const provider = createSmsProvider(cfg);
+      if (!provider || !provider.isConfigured()) {
+        safeOtpLog("error", "otp_provider_unconfigured", { provider: cfg.providerName });
+        res.status(503).json({
+          code: "SMS_UNAVAILABLE",
+          message: "SMS service is currently unavailable. Please contact the hospital."
+        });
+        return;
+      }
+      const nowMs = Date.now();
+      pruneOtpState(serverOtpState, nowMs);
+      const mobileKey = hashIdentifier(`mob:${norm.mobileE164}`, secret);
+      const mobileLast4 = norm.mobile10.slice(-4);
+      const existingBucket = serverOtpState.mobileLimits[mobileKey];
+      if (existingBucket?.lockedUntil && existingBucket.lockedUntil > nowMs) {
+        const retryAfterSeconds = Math.max(1, Math.ceil((existingBucket.lockedUntil - nowMs) / 1e3));
+        safeOtpLog("warn", "otp_rate_limited", { mobileLast4, reason: "locked" });
+        res.status(429).json({
+          code: "TOO_MANY_ATTEMPTS",
+          message: "Too many attempts. Please try again later.",
+          retryAfterSeconds
+        });
+        return;
+      }
+      const latestForMobile = serverOtpState.challenges.find(
+        (c) => c.mobileHash === mobileKey && c.status !== "provider_failed"
+      );
+      if (latestForMobile) {
+        const elapsedSec = Math.floor((nowMs - (Date.parse(latestForMobile.lastSentAt) || 0)) / 1e3);
+        if (elapsedSec < cfg.resendCooldownSeconds) {
+          const retryAfterSeconds = cfg.resendCooldownSeconds - elapsedSec;
+          safeOtpLog("warn", "otp_resend_cooldown", { mobileLast4, reason: "cooldown_active" });
+          res.status(429).json({
+            code: "RESEND_COOLDOWN",
+            message: `Please wait ${retryAfterSeconds} seconds before requesting a new OTP.`,
+            retryAfterSeconds
+          });
+          return;
+        }
+      }
+      const ipCheck = checkAndRecordRateLimit(
+        serverOtpState.ipLimits,
+        ipKey,
+        cfg.perIpWindowSeconds,
+        cfg.perIpWindowMax,
+        nowMs
+      );
+      if (!ipCheck.allowed) {
+        persistOtpState();
+        safeOtpLog("warn", "otp_rate_limited", { reason: "ip_limit" });
+        res.status(429).json({
+          code: "RATE_LIMITED",
+          message: "Too many attempts. Please try again later.",
+          retryAfterSeconds: ipCheck.retryAfterSeconds
+        });
+        return;
+      }
+      const mobCheck = checkAndRecordRateLimit(
+        serverOtpState.mobileLimits,
+        mobileKey,
+        cfg.perMobileWindowSeconds,
+        cfg.perMobileWindowMax,
+        nowMs
+      );
+      if (!mobCheck.allowed) {
+        persistOtpState();
+        safeOtpLog("warn", "otp_rate_limited", { mobileLast4, reason: "mobile_limit" });
+        res.status(429).json({
+          code: "RATE_LIMITED",
+          message: "Too many attempts. Please try again later.",
+          retryAfterSeconds: mobCheck.retryAfterSeconds
+        });
+        return;
+      }
+      if (serverOtpState.dailyCounter.count >= cfg.dailySmsLimit) {
+        persistOtpState();
+        safeOtpLog("error", "otp_daily_limit_reached", { dailyCount: serverOtpState.dailyCounter.count });
+        res.status(429).json({
+          code: "DAILY_LIMIT_EXCEEDED",
+          message: "SMS service is currently unavailable. Please contact the hospital."
+        });
+        return;
+      }
+      for (const ch of serverOtpState.challenges) {
+        if (ch.mobileHash === mobileKey && ch.status === "pending") {
+          ch.status = "invalidated";
+        }
+      }
+      const matchedPatients = findEligiblePatientsByMobile(norm.mobile10);
+      const challengeId = `potp-${crypto2.randomUUID()}`;
+      const ts = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + cfg.expirySeconds * 1e3).toISOString();
+      if (matchedPatients.length === 0) {
+        const decoyChallenge = {
+          id: challengeId,
+          mobileHash: mobileKey,
+          mobileLast4,
+          mobileE164: norm.mobileE164,
+          provider: provider.name,
+          providerMode: provider.mode,
+          deliveryStatus: "pending_provider",
+          tenantId: "",
+          hospitalId: "",
+          patientIds: [],
+          isDecoy: true,
+          status: "pending",
+          attempts: 0,
+          maxAttempts: cfg.maxAttempts,
+          resendCount: isResend ? (latestForMobile?.resendCount ?? 0) + 1 : 0,
+          createdAt: ts,
+          lastSentAt: ts,
+          expiresAt
+        };
+        serverOtpState.challenges.unshift(decoyChallenge);
+        persistOtpState();
+        safeOtpLog("info", "otp_request_received", {
+          challengeId,
+          mobileLast4,
+          isDecoy: true,
+          matchedCount: 0,
+          provider: provider.name
+        });
+        res.json({
+          ok: true,
+          challengeId,
+          message: "OTP has been sent to your registered mobile number.",
+          expiresInSeconds: cfg.expirySeconds,
+          resendCooldownSeconds: cfg.resendCooldownSeconds,
+          deliveryStatus: "accepted_by_provider"
+        });
+        return;
+      }
+      const otpCode = provider.mode === "server_generated" ? generateSecureOtp() : void 0;
+      const otpHash = otpCode ? hashOtpValue(challengeId, norm.mobileE164, otpCode, secret) : void 0;
+      const sendResult = await provider.sendOtp({
+        mobileE164: norm.mobileE164,
+        mobile10: norm.mobile10,
+        otpCode,
+        expirySeconds: cfg.expirySeconds
+      });
+      const primary = matchedPatients[0];
+      const record = {
+        id: challengeId,
+        mobileHash: mobileKey,
+        mobileLast4,
+        mobileE164: norm.mobileE164,
+        otpHash,
+        provider: provider.name,
+        providerMode: provider.mode,
+        providerRequestId: sendResult.providerRequestId,
+        deliveryStatus: sendResult.deliveryStatus,
+        tenantId: primary.tenantId,
+        hospitalId: primary.hospitalId,
+        patientIds: matchedPatients.map((p) => p.id),
+        isDecoy: false,
+        status: sendResult.accepted ? "pending" : "provider_failed",
+        attempts: 0,
+        maxAttempts: cfg.maxAttempts,
+        resendCount: isResend ? (latestForMobile?.resendCount ?? 0) + 1 : 0,
+        createdAt: ts,
+        lastSentAt: ts,
+        expiresAt
+      };
+      serverOtpState.challenges.unshift(record);
+      if (!sendResult.accepted) {
+        persistOtpState();
+        safeOtpLog("error", sendResult.errorCode === "PROVIDER_TIMEOUT" ? "otp_provider_timeout" : "otp_provider_rejected", {
+          challengeId,
+          mobileLast4,
+          provider: provider.name,
+          errorCode: sendResult.errorCode,
+          deliveryStatus: sendResult.deliveryStatus
+        });
+        res.status(503).json({
+          code: "SMS_DELIVERY_FAILED",
+          message: "SMS service is currently unavailable. Please contact the hospital."
+        });
+        return;
+      }
+      serverOtpState.dailyCounter.count += 1;
+      persistOtpState();
+      safeOtpLog("info", "otp_provider_accepted", {
+        challengeId,
+        mobileLast4,
+        provider: provider.name,
+        tenantId: primary.tenantId,
+        hospitalId: primary.hospitalId,
+        matchedCount: matchedPatients.length,
+        expirySeconds: cfg.expirySeconds,
+        deliveryStatus: "accepted_by_provider"
+      });
+      res.json({
+        ok: true,
+        challengeId,
+        message: "OTP has been sent to your registered mobile number.",
+        expiresInSeconds: cfg.expirySeconds,
+        resendCooldownSeconds: cfg.resendCooldownSeconds,
+        deliveryStatus: "accepted_by_provider"
+      });
+    };
+    app.post("/api/v1/auth/patient/send-otp", async (req, res) => {
+      await handlePatientSendOrResendOtp(req, res, false);
+    });
+    app.post("/api/v1/auth/patient/resend-otp", async (req, res) => {
+      await handlePatientSendOrResendOtp(req, res, true);
+    });
+    app.post("/api/v1/auth/patient/verify-otp", async (req, res) => {
+      const secret = getOtpHashSecret();
+      const nowMs = Date.now();
+      pruneOtpState(serverOtpState, nowMs);
+      const selectionToken = typeof req.body?.selectionToken === "string" ? req.body.selectionToken.trim() : "";
+      const selectedPatientId = typeof req.body?.patientId === "string" ? req.body.patientId.trim() : "";
+      if (selectionToken && selectedPatientId) {
+        const selClaims = verifyToken(selectionToken);
+        if (!selClaims || selClaims.kind !== "patient_select" || typeof selClaims.jti !== "string" || !Array.isArray(selClaims.allowedPatientIds)) {
+          res.status(401).json({
+            code: "INVALID_SELECTION_TOKEN",
+            message: "Your verification session has expired. Please request a new OTP."
+          });
+          return;
+        }
+        const allowedIds = selClaims.allowedPatientIds.map((x) => String(x));
+        if (!allowedIds.includes(selectedPatientId)) {
+          res.status(403).json({
+            code: "FORBIDDEN",
+            message: "You are not authorized to open this patient profile."
+          });
+          return;
+        }
+        const patient2 = (serverDb.patients || []).find(
+          (p) => p.id === selectedPatientId && p.deletedAt === null && !p.mergedIntoPatientId
+        );
+        if (!patient2) {
+          res.status(404).json({ code: "PATIENT_NOT_FOUND", message: "Patient profile not found." });
+          return;
+        }
+        const built2 = buildPatientPortalSessionPayload(patient2);
+        if (!built2) {
+          res.status(403).json({
+            code: "ROLE_MISSING",
+            message: "Patient Portal is not configured for this hospital."
+          });
+          return;
+        }
+        revokedTokenJtis.add(selClaims.jti);
+        appendServerAudit(
+          {
+            userId: built2.session.userId,
+            userName: patient2.fullName,
+            actorRole: "Patient Portal",
+            tenantId: patient2.tenantId,
+            hospitalId: patient2.hospitalId,
+            branchId: patient2.branchId
+          },
+          "login",
+          "patient_portal",
+          patient2.id,
+          "Patient Portal SMS OTP login verified (profile selected)"
+        );
+        writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
+        safeOtpLog("info", "otp_session_created", {
+          tenantId: patient2.tenantId,
+          hospitalId: patient2.hospitalId
+        });
+        res.json({
+          ok: true,
+          message: "Verification successful. Opening your Patient Portal.",
+          accessToken: built2.token,
+          expiresAt: new Date(built2.exp * 1e3).toISOString(),
+          session: built2.session
+        });
+        return;
+      }
+      const norm = normalizeIndianMobile(req.body?.mobile);
+      const otpCode = String(req.body?.otp || req.body?.otpCode || "").trim();
+      const challengeId = typeof req.body?.challengeId === "string" ? req.body.challengeId.trim() : "";
+      if (!norm.valid) {
+        res.status(400).json({
+          code: "INVALID_MOBILE",
+          message: "Please enter a valid 10-digit Indian mobile number."
+        });
+        return;
+      }
+      if (!/^\d{6}$/.test(otpCode)) {
+        res.status(400).json({
+          code: "INVALID_OTP_FORMAT",
+          message: "The OTP entered is incorrect. Please try again."
+        });
+        return;
+      }
+      const cfg = loadOtpConfig();
+      const mobileKey = hashIdentifier(`mob:${norm.mobileE164}`, secret);
+      const mobileLast4 = norm.mobile10.slice(-4);
+      const bucket = serverOtpState.mobileLimits[mobileKey];
+      if (bucket?.lockedUntil && bucket.lockedUntil > nowMs) {
+        safeOtpLog("warn", "otp_rate_limited", { mobileLast4, reason: "locked_verify" });
+        res.status(429).json({
+          code: "TOO_MANY_ATTEMPTS",
+          message: "Too many attempts. Please try again later."
+        });
+        return;
+      }
+      const challenge = serverOtpState.challenges.find((c) => {
+        if (challengeId && c.id !== challengeId) return false;
+        return c.mobileHash === mobileKey && c.status !== "invalidated" && c.status !== "provider_failed";
+      });
+      if (!challenge) {
+        safeOtpLog("warn", "otp_verify_failed", { mobileLast4, reason: "no_challenge" });
+        res.status(400).json({
+          code: "OTP_EXPIRED",
+          message: "Your OTP has expired. Please request a new OTP."
+        });
+        return;
+      }
+      if (challenge.status === "consumed" || challenge.status === "consuming") {
+        safeOtpLog("warn", "otp_verify_failed", { challengeId: challenge.id, mobileLast4, reason: "already_consumed" });
+        res.status(400).json({
+          code: "OTP_ALREADY_USED",
+          message: "Your OTP has expired. Please request a new OTP."
+        });
+        return;
+      }
+      if (challenge.status === "locked" || challenge.attempts >= challenge.maxAttempts) {
+        challenge.status = "locked";
+        serverOtpState.mobileLimits[mobileKey] = {
+          timestamps: bucket?.timestamps || [],
+          lockedUntil: nowMs + cfg.lockoutSeconds * 1e3
+        };
+        persistOtpState();
+        safeOtpLog("warn", "otp_rate_limited", { challengeId: challenge.id, mobileLast4, reason: "max_attempts" });
+        res.status(429).json({
+          code: "TOO_MANY_ATTEMPTS",
+          message: "Too many attempts. Please try again later."
+        });
+        return;
+      }
+      if ((Date.parse(challenge.expiresAt) || 0) < nowMs) {
+        challenge.status = "expired";
+        persistOtpState();
+        safeOtpLog("info", "otp_expired", { challengeId: challenge.id, mobileLast4 });
+        res.status(400).json({
+          code: "OTP_EXPIRED",
+          message: "Your OTP has expired. Please request a new OTP."
+        });
+        return;
+      }
+      challenge.status = "consuming";
+      let verified = false;
+      let providerExpired = false;
+      if (challenge.isDecoy) {
+        verified = false;
+      } else if (challenge.providerMode === "provider_managed") {
+        const provider = createSmsProvider(cfg);
+        if (!provider?.verifyOtp) {
+          challenge.status = "pending";
+          persistOtpState();
+          res.status(503).json({
+            code: "SMS_UNAVAILABLE",
+            message: "SMS service is currently unavailable. Please contact the hospital."
+          });
+          return;
+        }
+        const check = await provider.verifyOtp({ mobileE164: norm.mobileE164, otpCode });
+        verified = check.verified;
+        providerExpired = check.reason === "expired";
+      } else {
+        const candidateHash = hashOtpValue(challenge.id, norm.mobileE164, otpCode, secret);
+        verified = Boolean(challenge.otpHash && timingSafeEqualHex(candidateHash, challenge.otpHash));
+      }
+      if (!verified) {
+        if (providerExpired) {
+          challenge.status = "expired";
+          persistOtpState();
+          res.status(400).json({
+            code: "OTP_EXPIRED",
+            message: "Your OTP has expired. Please request a new OTP."
+          });
+          return;
+        }
+        challenge.attempts += 1;
+        if (challenge.attempts >= challenge.maxAttempts) {
+          challenge.status = "locked";
+          serverOtpState.mobileLimits[mobileKey] = {
+            timestamps: bucket?.timestamps || [],
+            lockedUntil: nowMs + cfg.lockoutSeconds * 1e3
+          };
+          persistOtpState();
+          safeOtpLog("warn", "otp_verify_failed", { challengeId: challenge.id, mobileLast4, attempts: challenge.attempts, reason: "locked" });
+          res.status(429).json({
+            code: "TOO_MANY_ATTEMPTS",
+            message: "Too many attempts. Please try again later."
+          });
+          return;
+        }
+        challenge.status = "pending";
+        persistOtpState();
+        safeOtpLog("warn", "otp_verify_failed", { challengeId: challenge.id, mobileLast4, attempts: challenge.attempts, reason: "incorrect" });
+        res.status(401).json({
+          code: "INVALID_OTP",
+          message: "The OTP entered is incorrect. Please try again."
+        });
+        return;
+      }
+      challenge.status = "consumed";
+      challenge.consumedAt = new Date(nowMs).toISOString();
+      challenge.otpHash = void 0;
+      if (serverOtpState.mobileLimits[mobileKey]) {
+        delete serverOtpState.mobileLimits[mobileKey].lockedUntil;
+      }
+      persistOtpState();
+      const matchedPatients = challenge.patientIds.map(
+        (id) => (serverDb.patients || []).find(
+          (p) => p.id === id && p.deletedAt === null && !p.mergedIntoPatientId
+        )
+      ).filter((p) => Boolean(p));
+      if (matchedPatients.length === 0) {
+        res.status(401).json({
+          code: "INVALID_OTP",
+          message: "The OTP entered is incorrect. Please try again."
+        });
+        return;
+      }
+      safeOtpLog("info", "otp_verified", {
+        challengeId: challenge.id,
+        mobileLast4,
+        matchedCount: matchedPatients.length,
+        provider: challenge.provider
+      });
+      if (matchedPatients.length > 1) {
+        const { token: selToken, exp: selExp } = signToken({
+          kind: "patient_select",
+          sub: challenge.id,
+          mobileE164: norm.mobileE164,
+          allowedPatientIds: matchedPatients.map((p) => p.id),
+          exp: Math.floor(Date.now() / 1e3) + 300
+        });
+        const profiles = matchedPatients.map((p) => {
+          const hosp = (serverDb.hospitals || []).find((h) => h.id === p.hospitalId);
+          return {
+            patientId: p.id,
+            fullName: p.fullName,
+            uhid: p.uhid,
+            ageYears: p.ageYears,
+            relationLabel: p.ageYears < 18 ? "Minor / Dependent" : "Patient",
+            hospitalName: hosp?.name ?? "Hospital"
+          };
+        });
+        res.json({
+          ok: true,
+          requiresSelection: true,
+          selectionToken: selToken,
+          expiresAt: new Date(selExp * 1e3).toISOString(),
+          message: "Verification successful. Please select the patient profile to open.",
+          profiles
+        });
+        return;
+      }
+      const patient = matchedPatients[0];
+      const built = buildPatientPortalSessionPayload(patient);
+      if (!built) {
+        res.status(403).json({
+          code: "ROLE_MISSING",
+          message: "Patient Portal is not configured for this hospital."
+        });
+        return;
+      }
+      appendServerAudit(
+        {
+          userId: built.session.userId,
+          userName: patient.fullName,
+          actorRole: "Patient Portal",
+          tenantId: patient.tenantId,
+          hospitalId: patient.hospitalId,
+          branchId: patient.branchId
+        },
+        "login",
+        "patient_portal",
+        patient.id,
+        "Patient Portal SMS OTP login verified"
+      );
+      writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
+      safeOtpLog("info", "otp_session_created", {
+        challengeId: challenge.id,
+        tenantId: patient.tenantId,
+        hospitalId: patient.hospitalId
+      });
+      res.json({
+        ok: true,
+        message: "Verification successful. Opening your Patient Portal.",
+        accessToken: built.token,
+        expiresAt: new Date(built.exp * 1e3).toISOString(),
+        session: built.session
+      });
+    });
+    app.get("/api/v1/auth/patient/session", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!claims.isPatientPortal || !claims.patientId) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Patient Portal session required." });
+        return;
+      }
+      const patient = (serverDb.patients || []).find(
+        (p) => p.id === claims.patientId && p.tenantId === claims.tenantId && p.deletedAt === null && !p.mergedIntoPatientId
+      );
+      if (!patient) {
+        res.status(401).json({ code: "SESSION_INVALID", message: "Patient profile no longer active." });
+        return;
+      }
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === patient.hospitalId);
+      res.json({
+        authenticated: true,
+        patientId: patient.id,
+        uhid: patient.uhid,
+        fullName: patient.fullName,
+        tenantId: patient.tenantId,
+        hospitalId: patient.hospitalId,
+        hospitalName: hosp?.name ?? patient.hospitalId,
+        expiresAt: claims.exp ? new Date(claims.exp * 1e3).toISOString() : null
+      });
+    });
+    app.post("/api/v1/auth/patient/logout", (req, res) => {
+      const auth = String(req.headers.authorization || "");
+      if (auth.startsWith("Bearer ")) {
+        const claims = verifyToken(auth.slice(7).trim());
+        if (claims && typeof claims.jti === "string") {
+          revokedTokenJtis.add(claims.jti);
+        }
+      }
+      res.json({ ok: true });
+    });
+    app.post("/api/v1/webhooks/sms/delivery", (req, res) => {
+      const cfg = loadOtpConfig();
+      const rawBody = req.rawBody ?? JSON.stringify(req.body || {});
+      const sigHeader = String(
+        req.headers["x-sms-signature"] || req.headers["x-webhook-signature"] || ""
+      ).trim();
+      if (!cfg.webhookSecret || !verifyWebhookSignature(rawBody, sigHeader, cfg.webhookSecret)) {
+        safeOtpLog("warn", "otp_delivery_webhook_rejected", { reason: "invalid_signature" });
+        res.status(401).json({ code: "INVALID_SIGNATURE", message: "Invalid webhook signature." });
+        return;
+      }
+      const reqId = String(req.body?.request_id || req.body?.requestId || req.body?.sid || "").trim();
+      const rawStatus = String(req.body?.status || req.body?.deliveryStatus || "").trim().toLowerCase();
+      if (!reqId) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Provider request ID required." });
+        return;
+      }
+      const record = serverOtpState.challenges.find((c) => c.providerRequestId === reqId);
+      if (record) {
+        if (rawStatus === "delivered" || rawStatus === "delivrd") {
+          record.deliveryStatus = "delivered";
+        } else if (rawStatus === "failed" || rawStatus === "undelivered" || rawStatus === "rejected") {
+          record.deliveryStatus = "failed";
+        }
+        record.deliveryUpdatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        persistOtpState();
+        safeOtpLog("info", "otp_delivery_callback_received", {
+          challengeId: record.id,
+          deliveryStatus: record.deliveryStatus,
+          provider: record.provider
+        });
+      }
+      res.json({ ok: true });
+    });
+    app.get("/api/v1/state/snapshot", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const backup = getBackupStatusSummary();
+      if (claims.isPatientPortal) {
+        res.json({
+          revision: serverMeta.revision,
+          updatedAt: serverMeta.updatedAt,
+          backend: "express-transactional-store",
+          lastBackupAt: null,
+          backupCount: 0,
+          lastBackupChecksum: null,
+          db: filterDbForPatientSession(serverDb, claims)
+        });
+        return;
+      }
+      const allowed = getAllowedTenantsForClaims(claims);
+      res.json({
+        revision: serverMeta.revision,
+        updatedAt: serverMeta.updatedAt,
+        backend: "express-transactional-store",
+        lastBackupAt: backup.lastBackupAt,
+        backupCount: backup.backupCount,
+        lastBackupChecksum: backup.lastBackupChecksum,
+        db: filterDbForAllowedTenants(serverDb, allowed)
+      });
+    });
+    app.post("/api/v1/state/sync", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (claims.isPatientPortal) {
+        res.status(403).json({
+          code: "FORBIDDEN",
+          message: "Patient Portal sessions cannot sync full hospital datasets."
+        });
+        return;
+      }
+      const allowed = getAllowedTenantsForClaims(claims);
+      const mutationId = String(req.body?.clientMutationId || "").trim();
+      const sourceClientId = String(req.body?.clientId || req.headers["x-client-id"] || "").trim();
+      const incoming = req.body?.db;
+      const incomingTombstones = req.body?.tombstones;
+      if (!incoming || incoming.schemaVersion !== 11 || !Array.isArray(incoming.tenants)) {
+        res.status(400).json({ code: "INVALID_PAYLOAD", message: "Expected valid HmsDatabase v11 payload." });
+        return;
+      }
+      if (mutationId && serverMeta.processedMutations.includes(mutationId)) {
+        const backup2 = getBackupStatusSummary();
+        res.json({
+          revision: serverMeta.revision,
+          updatedAt: serverMeta.updatedAt,
+          deduplicated: true,
+          conflictsResolved: 0,
+          lastBackupAt: backup2.lastBackupAt,
+          backupCount: backup2.backupCount,
+          lastBackupChecksum: backup2.lastBackupChecksum,
+          db: filterDbForAllowedTenants(serverDb, allowed)
+        });
+        return;
+      }
+      const branchToTenant = /* @__PURE__ */ new Map();
+      for (const br of [...serverDb.branches || [], ...incoming.branches || []]) {
+        if (br?.id && br?.tenantId) branchToTenant.set(br.id, br.tenantId);
+      }
+      const scopedTombstones = {};
+      if (incomingTombstones && typeof incomingTombstones === "object") {
+        for (const [col, idMap] of Object.entries(incomingTombstones)) {
+          if (!idMap || typeof idMap !== "object") continue;
+          const currentCol = Array.isArray(serverDb[col]) ? serverDb[col] : [];
+          for (const [id, deletedAt] of Object.entries(idMap)) {
+            if (typeof id !== "string" || typeof deletedAt !== "string") continue;
+            const existingRow = currentCol.find((r) => r?.id === id);
+            if (!existingRow || recordBelongsToAllowedTenants(col, existingRow, allowed, branchToTenant)) {
+              if (!scopedTombstones[col]) scopedTombstones[col] = {};
+              scopedTombstones[col][id] = deletedAt;
+            }
+          }
+        }
+      }
+      mergeTombstones(scopedTombstones);
+      const existingUsersById = new Map((serverDb.users || []).map((u) => [u.id, u]));
+      const nextDb = {
+        ...serverDb,
+        schemaVersion: 11,
+        auditSequence: Math.max(serverDb.auditSequence || 0, incoming.auditSequence || 0)
+      };
+      let totalMerged = 0;
+      let totalConflictsResolved = 0;
+      let credsOrUsersChanged = false;
+      const affectedTenants = /* @__PURE__ */ new Set();
+      for (const [key, value] of Object.entries(incoming)) {
+        if (!Array.isArray(value)) continue;
+        const currentArr = Array.isArray(serverDb[key]) ? serverDb[key] : [];
+        const incomingArr = key === "users" ? value.map((u) => {
+          const prev = u?.id ? existingUsersById.get(u.id) : void 0;
+          const safeSuper = u.id === FOUNDER_USER_ID && u.email.trim().toLowerCase() === getFounderEmail() ? true : false;
+          const sanitizedIncoming = {
+            ...u,
+            isSuperAdmin: safeSuper
+          };
+          if (u.id === FOUNDER_USER_ID && prev) {
+            return prev;
+          }
+          if (u.passwordDemo === "__SERVER_MANAGED__" && prev && prev.passwordDemo !== "__SERVER_MANAGED__") {
+            return { ...sanitizedIncoming, passwordDemo: prev.passwordDemo };
+          }
+          if (!prev || prev.passwordDemo !== u.passwordDemo || prev.email !== u.email) {
+            credsOrUsersChanged = true;
+          }
+          return sanitizedIncoming;
+        }) : value;
+        const { merged, importedCount, conflictsResolved } = mergeArrayById(
+          currentArr,
+          incomingArr,
+          serverMeta.tombstones?.[key],
+          (row) => {
+            const ok = recordBelongsToAllowedTenants(key, row, allowed, branchToTenant);
+            if (ok) {
+              const tid = key === "tenants" ? row.id || "" : row.tenantId || (row.branchId ? branchToTenant.get(row.branchId) || "" : "");
+              if (tid) affectedTenants.add(tid);
+            }
+            return ok;
+          }
+        );
+        nextDb[key] = merged;
+        totalMerged += importedCount;
+        totalConflictsResolved += conflictsResolved;
+      }
+      for (const [col, idMap] of Object.entries(serverMeta.tombstones || {})) {
+        const arr = nextDb[col];
+        if (Array.isArray(arr) && idMap) {
+          const before = arr.length;
+          nextDb[col] = arr.filter((r) => !(r && typeof r.id === "string" && idMap[r.id]));
+          if (nextDb[col].length !== before) {
+            totalMerged += before - nextDb[col].length;
+          }
+        }
+      }
+      serverDb = nextDb;
+      syncCredsFromUsers(serverDb.users || []);
+      if (mutationId) {
+        serverMeta.processedMutations = [...serverMeta.processedMutations.slice(-500), mutationId];
+      }
+      if (totalMerged > 0 || Object.keys(scopedTombstones).length > 0 || totalConflictsResolved > 0) {
+        persistServerState(sourceClientId, allowed === null ? null : affectedTenants, credsOrUsersChanged);
+      }
+      const backup = getBackupStatusSummary();
+      res.json({
+        revision: serverMeta.revision,
+        updatedAt: serverMeta.updatedAt,
+        deduplicated: false,
+        mergedCount: totalMerged,
+        conflictsResolved: totalConflictsResolved,
+        lastBackupAt: backup.lastBackupAt,
+        backupCount: backup.backupCount,
+        lastBackupChecksum: backup.lastBackupChecksum,
+        db: filterDbForAllowedTenants(serverDb, allowed)
+      });
+    });
+    app.get("/api/v1/backups/status", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const summary = getBackupStatusSummary();
+      if (!claims.isSuperAdmin) {
+        res.json({
+          ...summary,
+          lastBackupFile: null,
+          recentBackups: []
+        });
+        return;
+      }
+      res.json(summary);
+    });
+    app.post("/api/v1/backups/run", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!isAdminClaims(claims)) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Only Hospital Admin, Owner, or Super Admin can run backups." });
+        return;
+      }
+      const created = createBackupSnapshot("manual", true);
+      res.json({
+        ok: true,
+        backup: created,
+        status: getBackupStatusSummary()
+      });
+    });
+    app.post("/api/v1/backups/verify", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!isAdminClaims(claims)) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Only Hospital Admin, Owner, or Super Admin can verify backups." });
+        return;
+      }
+      const summary = getBackupStatusSummary();
+      if (!summary.lastBackupFile) {
+        res.status(404).json({ ok: false, message: "No backup file found yet." });
+        return;
+      }
+      const target = path.resolve(BACKUP_DIR, path.basename(summary.lastBackupFile));
+      if (!target.startsWith(BACKUP_DIR + path.sep) || !fs.existsSync(target)) {
+        res.status(404).json({ ok: false, message: "Latest backup file is missing from disk." });
+        return;
+      }
+      const raw = fs.readFileSync(target, "utf8");
+      const actualChecksum = sha256Hex2(raw);
+      const parsed = JSON.parse(raw);
+      const valid = Boolean(parsed?.db?.schemaVersion === 11 && Array.isArray(parsed.db.tenants));
+      const checksumMatch = !summary.lastBackupChecksum || actualChecksum === summary.lastBackupChecksum;
+      res.json({
+        ok: valid && checksumMatch,
+        file: claims.isSuperAdmin ? summary.lastBackupFile : "tenant-scoped-snapshot",
+        checksumMatch,
+        checksum: actualChecksum,
+        bytes: Buffer.byteLength(raw, "utf8"),
+        verifiedAt: (/* @__PURE__ */ new Date()).toISOString()
+      });
+    });
+    app.get("/api/v1/backups/download", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!isAdminClaims(claims)) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Only Hospital Admin, Owner, or Super Admin can download backups." });
+        return;
+      }
+      const allowed = getAllowedTenantsForClaims(claims);
+      const scopedDb = filterDbForAllowedTenants(serverDb, allowed);
+      const exportPayload = JSON.stringify({
+        meta: {
+          exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
+          revision: serverMeta.revision,
+          scope: allowed === null ? "platform_full" : [...allowed]
+        },
+        db: scopedDb
+      }, null, 2);
+      const filename = `taqvion-hms-cloud-backup-rev${serverMeta.revision}-${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}.json`;
+      res.setHeader("Content-Type", "application/json");
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+      res.send(exportPayload);
+    });
+    app.post("/api/v1/migration/import", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!isAdminClaims(claims)) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Only Hospital Admin, Owner, or Super Admin can migrate data." });
+        return;
+      }
+      const allowed = getAllowedTenantsForClaims(claims);
+      const incoming = req.body?.db;
+      const sourceClientId = String(req.body?.clientId || "").trim();
+      if (!incoming || incoming.schemaVersion !== 11 || !Array.isArray(incoming.tenants)) {
+        res.status(400).json({
+          code: "INVALID_BACKUP",
+          message: "Backup payload must be a valid TAQVION HMS schemaVersion 11 object."
+        });
+        return;
+      }
+      const analysis = analyzeDb(incoming);
+      if (analysis.duplicateEmails.length > 0) {
+        res.status(409).json({
+          code: "DUPLICATE_EMAILS",
+          message: `Duplicate normalized emails found: ${analysis.duplicateEmails.join(", ")}`,
+          analysis
+        });
+        return;
+      }
+      const preBackup = createBackupSnapshot("pre-migration", true);
+      const branchToTenant = /* @__PURE__ */ new Map();
+      for (const br of [...serverDb.branches || [], ...incoming.branches || []]) {
+        if (br?.id && br?.tenantId) branchToTenant.set(br.id, br.tenantId);
+      }
+      const importedCounts = {};
+      const nextDb = {
+        ...serverDb,
+        schemaVersion: 11,
+        auditSequence: Math.max(serverDb.auditSequence || 0, incoming.auditSequence || 0)
+      };
+      const existingUsersById = new Map((serverDb.users || []).map((u) => [u.id, u]));
+      for (const [key, value] of Object.entries(incoming)) {
+        if (!Array.isArray(value)) continue;
+        const currentArr = Array.isArray(serverDb[key]) ? serverDb[key] : [];
+        const incomingArr = key === "users" ? value.map((u) => {
+          const prev = u?.id ? existingUsersById.get(u.id) : void 0;
+          if (u.id === FOUNDER_USER_ID && prev) {
+            return prev;
+          }
+          const sanitized = {
+            ...u,
+            isSuperAdmin: u.id === FOUNDER_USER_ID && u.email.trim().toLowerCase() === getFounderEmail()
+          };
+          if (u.passwordDemo === "__SERVER_MANAGED__" && prev && prev.passwordDemo !== "__SERVER_MANAGED__") {
+            return { ...sanitized, passwordDemo: prev.passwordDemo };
+          }
+          return sanitized;
+        }) : value;
+        const { merged, importedCount } = mergeArrayById(
+          currentArr,
+          incomingArr,
+          serverMeta.tombstones?.[key],
+          (row) => recordBelongsToAllowedTenants(key, row, allowed, branchToTenant)
+        );
+        nextDb[key] = merged;
+        importedCounts[key] = importedCount;
+      }
+      serverDb = nextDb;
+      syncCredsFromUsers(serverDb.users || []);
+      persistServerState(sourceClientId, allowed, true);
+      const postAnalysis = analyzeDb(filterDbForAllowedTenants(serverDb, allowed));
+      res.json({
+        status: "completed",
+        backupFile: preBackup?.file,
+        revision: serverMeta.revision,
+        analysis,
+        importedCounts,
+        verifiedTotalServerRecords: postAnalysis.totalRecords,
+        timestamp: serverMeta.updatedAt
+      });
+    });
+    const DEFAULT_WA_TEMPLATES = {
+      appointment_confirmation: "hms_appointment_confirmation",
+      appointment_rescheduled: "hms_appointment_rescheduled",
+      appointment_cancelled: "hms_appointment_cancelled",
+      appointment_reminder: "hms_appointment_reminder",
+      doctor_ready: "hms_doctor_ready",
+      join_teleconsultation: "hms_join_teleconsultation",
+      consultation_completed: "hms_consultation_completed",
+      guest_invite: "hms_guest_teleconsult_invite",
+      guest_otp: "hms_guest_otp_code"
+    };
+    const canAccessHospital = (claims, hospitalId) => {
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.deletedAt === null);
+      if (!hosp) return { ok: false };
+      if (claims.isSuperAdmin) return { ok: true, tenantId: hosp.tenantId };
+      const allowed = getAllowedTenantsForClaims(claims);
+      if (allowed && !allowed.has(hosp.tenantId)) return { ok: false };
+      return { ok: true, tenantId: hosp.tenantId };
+    };
+    const buildPublicIntegrationConfig = (hospitalId, tenantId) => {
+      const rec = serverIntegrations[hospitalId];
+      const envWaToken = (process.env.WHATSAPP_ACCESS_TOKEN || "").trim();
+      const envWaPhoneId = (process.env.WHATSAPP_PHONE_NUMBER_ID || "").trim();
+      const envWaBizId = (process.env.WHATSAPP_BUSINESS_ACCOUNT_ID || "").trim();
+      const envWaVersion = (process.env.WHATSAPP_API_VERSION || "v21.0").trim();
+      const envWaVerify = (process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || "").trim();
+      const waToken = rec?.whatsapp?.accessToken || envWaToken;
+      const waSource = rec?.whatsapp?.accessToken ? "hospital" : envWaToken ? "env" : "none";
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId);
+      const envGClientId = (process.env.GOOGLE_CLIENT_ID || "").trim();
+      const envGSecret = (process.env.GOOGLE_CLIENT_SECRET || "").trim();
+      const envGRefresh = (process.env.GOOGLE_REFRESH_TOKEN || "").trim();
+      const envGCalId = (process.env.GOOGLE_CALENDAR_ID || "primary").trim();
+      const gClientId = rec?.google?.clientId || envGClientId;
+      const gSecret = rec?.google?.clientSecret || envGSecret;
+      const gRefresh = rec?.google?.refreshToken || envGRefresh;
+      const gSource = rec?.google?.refreshToken || rec?.google?.clientId ? "hospital" : envGRefresh ? "env" : "none";
+      const gConnected = Boolean(gClientId && gSecret && gRefresh);
+      return {
+        hospitalId,
+        tenantId,
+        whatsapp: {
+          enabled: rec?.whatsapp ? rec.whatsapp.enabled : Boolean(envWaToken && envWaPhoneId),
+          phoneNumberId: rec?.whatsapp?.phoneNumberId || envWaPhoneId || "",
+          businessAccountId: rec?.whatsapp?.businessAccountId || envWaBizId || "",
+          apiVersion: rec?.whatsapp?.apiVersion || envWaVersion || "v21.0",
+          senderName: rec?.whatsapp?.senderName || hosp?.name || "Hospital",
+          receptionWhatsAppNumber: rec?.whatsapp?.receptionWhatsAppNumber || hosp?.phone || "",
+          hasAccessToken: Boolean(waToken),
+          tokenLast4: waToken ? waToken.slice(-4) : "",
+          webhookVerifyTokenSet: Boolean(rec?.whatsapp?.webhookVerifyToken || envWaVerify),
+          templates: { ...DEFAULT_WA_TEMPLATES, ...rec?.whatsapp?.templates || {} },
+          source: waSource,
+          updatedAt: rec?.whatsapp?.updatedAt
+        },
+        google: {
+          connected: gConnected,
+          accountEmail: rec?.google?.accountEmail || "",
+          calendarId: rec?.google?.calendarId || envGCalId || "primary",
+          hasClientId: Boolean(gClientId),
+          hasClientSecret: Boolean(gSecret),
+          hasRefreshToken: Boolean(gRefresh),
+          videoProviderMode: rec?.google?.videoProviderMode || "google_meet",
+          source: gSource,
+          lastConnectedAt: rec?.google?.lastConnectedAt,
+          updatedAt: rec?.google?.updatedAt
+        }
+      };
+    };
+    const isHospitalStaffClaims = (claims, hospitalId) => {
+      if (claims.isSuperAdmin) return true;
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.deletedAt === null);
+      if (!hosp) return false;
+      const mems = (serverDb.memberships || []).filter(
+        (m) => m.userId === claims.sub && m.tenantId === hosp.tenantId && m.deletedAt === null && m.isActive && m.status !== "revoked"
+      );
+      if (mems.length === 0) return false;
+      const roleIds = new Set(mems.flatMap((m) => m.roleIds));
+      const roles = (serverDb.roles || []).filter((r) => roleIds.has(r.id) && r.deletedAt === null);
+      return roles.some((r) => r.code !== "patient_portal");
+    };
+    const normalizePhoneE164 = (raw, fallbackCountryCode = "91") => {
+      const trimmed = String(raw || "").trim();
+      const digits = trimmed.replace(/\D+/g, "");
+      if (!digits) return "";
+      if (trimmed.startsWith("+") || trimmed.startsWith("00")) {
+        const clean = digits.startsWith("00") ? digits.slice(2) : digits;
+        return clean.replace(/^0+/, "");
+      }
+      const noLeadingZero = digits.replace(/^0+/, "");
+      const cc = fallbackCountryCode.replace(/\D+/g, "") || "91";
+      if (noLeadingZero.length === 10) {
+        return `${cc}${noLeadingZero}`;
+      }
+      return noLeadingZero;
+    };
+    const isValidWhatsAppE164 = (digits) => {
+      return /^[1-9]\d{6,14}$/.test(digits);
+    };
+    const sha256Hex2 = (value) => crypto2.createHash("sha256").update(value).digest("hex");
+    const safeEqualsHex = (a, b) => {
+      const bufA = Buffer.from(a, "utf8");
+      const bufB = Buffer.from(b, "utf8");
+      if (bufA.length !== bufB.length) return false;
+      return crypto2.timingSafeEqual(bufA, bufB);
+    };
+    const getOriginForLinks = (req) => {
+      const appUrl = (process.env.APP_URL || "").trim().replace(/\/+$/, "");
+      if (appUrl && /^https?:\/\//i.test(appUrl)) return appUrl;
+      const proto = String(req.headers["x-forwarded-proto"] || req.protocol || "https").split(",")[0].trim();
+      const host = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim();
+      if (host && /^[a-z0-9.:-]+$/i.test(host)) {
+        return `${proto === "http" ? "http" : "https"}://${host}`;
+      }
+      return "";
+    };
+    const findGuestInviteByToken = (rawToken, field) => {
+      if (!rawToken || rawToken.length < 16) return null;
+      const targetHash = sha256Hex2(rawToken);
+      for (const [hospitalId, rec] of Object.entries(serverIntegrations)) {
+        const list = rec.guestInvites || [];
+        for (const invite of list) {
+          if (invite[field] && safeEqualsHex(invite[field], targetHash)) {
+            return { hospitalId, rec, invite };
+          }
+        }
+      }
+      return null;
+    };
+    const formatPreviewMessage = (templateKey, vars) => {
+      const hosp = vars.hospitalName || "Hospital";
+      const pat = vars.patientName || "Guest";
+      const doc = vars.doctorName || "Doctor";
+      const when = `${vars.date || ""} ${vars.time || ""}`.trim();
+      const aptId = vars.appointmentId ? ` [${vars.appointmentId}]` : "";
+      const link = vars.meetingUrl ? ` Link: ${vars.meetingUrl}` : vars.trackingUrl ? ` Track: ${vars.trackingUrl}` : "";
+      switch (templateKey) {
+        case "appointment_confirmation":
+          return `${hosp}: Confirmed appointment${aptId} for ${pat} with ${doc} on ${when} (${vars.type || "In-Person"}).${link}`;
+        case "appointment_rescheduled":
+          return `${hosp}: Appointment${aptId} rescheduled for ${pat} with ${doc} to ${when}.${link}`;
+        case "appointment_cancelled":
+          return `${hosp}: Appointment${aptId} for ${pat} with ${doc} on ${when} has been cancelled.`;
+        case "appointment_reminder":
+          return `${hosp}: Reminder for ${pat}'s upcoming appointment with ${doc} on ${when}.${link}`;
+        case "doctor_ready":
+          return `${hosp}: ${doc} is ready for your consultation${aptId}.${link}`;
+        case "join_teleconsultation":
+          return `${hosp}: Please join your online consultation with ${doc}.${link}`;
+        case "guest_invite":
+          return `${hosp}: Secure consultation invite${aptId} for ${pat} with ${doc} on ${when}. Open link & verify with OTP to enter waiting room.${link}`;
+        case "guest_otp":
+          return `${hosp}: Your one-time verification code for consultation access is ${vars.otpCode || "******"}. Valid for 10 minutes. Do not share.`;
+        case "consultation_completed":
+          return `${hosp}: Your consultation${aptId} with ${doc} is completed. Thank you for visiting ${hosp}.`;
+        default:
+          return `${hosp}: Notification for ${pat} regarding ${doc} (${when}).${link}`;
+      }
+    };
+    const executeWhatsAppCloudSend = async (hospitalId, log) => {
+      const rec = serverIntegrations[hospitalId];
+      const enabled = rec?.whatsapp ? rec.whatsapp.enabled : Boolean(process.env.WHATSAPP_ACCESS_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID);
+      const token = (rec?.whatsapp?.accessToken || process.env.WHATSAPP_ACCESS_TOKEN || "").trim();
+      const phoneNumberId = (rec?.whatsapp?.phoneNumberId || process.env.WHATSAPP_PHONE_NUMBER_ID || "").trim();
+      const apiVersion = (rec?.whatsapp?.apiVersion || process.env.WHATSAPP_API_VERSION || "v21.0").trim();
+      if (!enabled || !token || !phoneNumberId) {
+        return {
+          ok: false,
+          status: "failed",
+          error: "WhatsApp Business Cloud API is not configured for this hospital yet. Configure Access Token & Phone Number ID in Admin \u2192 Branding & Integrations."
+        };
+      }
+      const toDigits = normalizePhoneE164(log.recipientPhone);
+      if (!isValidWhatsAppE164(toDigits)) {
+        return { ok: false, status: "failed", error: "Recipient WhatsApp number must be a valid international number with country code (7\u201315 digits)." };
+      }
+      const paramsList = Object.values(log.variables || {}).filter((v) => String(v || "").trim().length > 0).slice(0, 6).map((text) => ({ type: "text", text: String(text).slice(0, 120) }));
+      const bodyPayload = {
+        messaging_product: "whatsapp",
+        to: toDigits,
+        type: "template",
+        template: {
+          name: log.templateName || DEFAULT_WA_TEMPLATES[log.templateKey] || "hms_appointment_confirmation",
+          language: { code: "en" },
+          ...paramsList.length > 0 ? { components: [{ type: "body", parameters: paramsList }] } : {}
+        }
+      };
+      try {
+        const resp = await fetch(`https://graph.facebook.com/${encodeURIComponent(apiVersion)}/${encodeURIComponent(phoneNumberId)}/messages`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify(bodyPayload)
+        });
+        const json = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          return {
+            ok: false,
+            status: "failed",
+            error: json?.error?.message || `Meta WhatsApp API error (HTTP ${resp.status})`
+          };
+        }
+        return {
+          ok: true,
+          status: "sent",
+          providerMessageId: json?.messages?.[0]?.id
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          status: "failed",
+          error: err instanceof Error ? err.message : "Network error calling WhatsApp Cloud API."
+        };
+      }
+    };
+    app.get("/api/v1/auth/public-hospitals", (_req, res) => {
+      const hospitals = (serverDb.hospitals || []).filter((h) => h.deletedAt === null).map((h) => ({
+        id: h.id,
+        tenantId: h.tenantId,
+        name: h.name,
+        city: h.address?.city || "",
+        logoDataUrl: h.letterhead?.logoDataUrl && (h.letterhead.logoDataUrl.startsWith("data:image/") || h.letterhead.logoDataUrl.startsWith("https://")) ? h.letterhead.logoDataUrl : void 0
+      }));
+      res.json({ hospitals });
+    });
+    app.post("/api/v1/auth/patient-register", (req, res) => {
+      const hospitalId = String(req.body?.hospitalId || "").trim();
+      const fullName = String(req.body?.fullName || "").trim();
+      const mobile = String(req.body?.mobile || "").replace(/\D+/g, "");
+      const email = String(req.body?.email || "").trim().toLowerCase();
+      const password = String(req.body?.password || "");
+      const gender = req.body?.gender === "female" ? "female" : req.body?.gender === "other" ? "other" : "male";
+      const ageYears = Math.max(0, Math.min(125, Number(req.body?.ageYears) || 25));
+      if (!hospitalId || fullName.length < 2 || !/^\d{10}$/.test(mobile) || !email.includes("@") || password.length < 8) {
+        res.status(400).json({
+          code: "VALIDATION_ERROR",
+          message: "Please provide hospital, full name, 10-digit mobile, valid email, and password (min 8 chars)."
+        });
+        return;
+      }
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.deletedAt === null);
+      if (!hosp) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Selected hospital not found." });
+        return;
+      }
+      const branch = (serverDb.branches || []).find(
+        (b) => b.tenantId === hosp.tenantId && b.hospitalId === hosp.id && b.deletedAt === null && b.isActive
+      ) || (serverDb.branches || []).find((b) => b.tenantId === hosp.tenantId && b.deletedAt === null);
+      if (!branch) {
+        res.status(400).json({ code: "NO_BRANCH", message: "Hospital has no active branch configured." });
+        return;
+      }
+      const dupUser = (serverDb.users || []).find(
+        (u) => u.deletedAt === null && u.email.trim().toLowerCase() === email
+      );
+      if (dupUser) {
+        res.status(409).json({ code: "DUPLICATE_EMAIL", message: "An account with this email already exists. Please sign in." });
+        return;
+      }
+      const patientRole = (serverDb.roles || []).find(
+        (r) => r.tenantId === hosp.tenantId && r.code === "patient_portal" && r.deletedAt === null
+      );
+      if (!patientRole) {
+        res.status(400).json({ code: "ROLE_MISSING", message: "Patient Portal role is not enabled for this hospital." });
+        return;
+      }
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const userId = `usr-pat-${crypto2.randomUUID().slice(0, 8)}`;
+      const memId = `mem-pat-${crypto2.randomUUID().slice(0, 8)}`;
+      const patId = `pat-reg-${crypto2.randomUUID().slice(0, 8)}`;
+      const uhidSeq = (serverDb.patients || []).filter((p) => p.tenantId === hosp.tenantId).length + 1;
+      const uhid = `${branch.code}/PT/${String(uhidSeq).padStart(5, "0")}`;
+      const newUser = {
+        id: userId,
+        tenantId: hosp.tenantId,
+        fullName,
+        email,
+        username: email.split("@")[0] + "." + mobile.slice(-4),
+        mobile,
+        passwordDemo: "__SERVER_MANAGED__",
+        designation: "Patient Portal Member",
+        isSuperAdmin: false,
+        isActive: true,
+        isDemoAccount: false,
+        passwordResetRequired: false,
+        createdAt: ts,
+        createdBy: userId,
+        updatedAt: ts,
+        updatedBy: userId,
+        version: 1,
+        deletedAt: null
+      };
+      const newMembership = {
+        id: memId,
+        tenantId: hosp.tenantId,
+        hospitalId: hosp.id,
+        branchId: branch.id,
+        userId,
+        roleIds: [patientRole.id],
+        allowedBranchIds: [branch.id],
+        isActive: true,
+        status: "active",
+        createdAt: ts,
+        createdBy: userId,
+        updatedAt: ts,
+        updatedBy: userId,
+        version: 1,
+        deletedAt: null
+      };
+      const newPatient = {
+        id: patId,
+        tenantId: hosp.tenantId,
+        hospitalId: hosp.id,
+        branchId: branch.id,
+        uhid,
+        fullName,
+        mobile,
+        email,
+        gender,
+        ageYears,
+        payerClass: "cash",
+        bloodGroup: "unknown",
+        address: { line1: "Self-registered via Portal", city: hosp.address?.city || "", state: hosp.address?.state || "", pinCode: hosp.address?.pinCode || "000000" },
+        emergencyContact: { name: fullName, relation: "Self", mobile },
+        idProofs: [],
+        createdAt: ts,
+        createdBy: userId,
+        updatedAt: ts,
+        updatedBy: userId,
+        version: 1,
+        deletedAt: null
+      };
+      const { salt, hash } = hashPasswordScrypt(password);
+      serverCreds[userId] = { userId, email, salt, hash, source: "setup", updatedAt: ts };
+      serverDb.users.unshift(newUser);
+      serverDb.memberships.unshift(newMembership);
+      serverDb.patients.unshift(newPatient);
+      writeFileAtomic(CREDS_FILE, JSON.stringify(serverCreds, null, 2));
+      persistServerState("patient-register", /* @__PURE__ */ new Set([hosp.tenantId]), false);
+      const { token } = signToken({
+        sub: userId,
+        email,
+        tenantId: hosp.tenantId,
+        hospitalId: hosp.id,
+        isSuperAdmin: false
+      });
+      res.status(201).json({
+        token,
+        user: newUser,
+        membership: newMembership,
+        role: patientRole,
+        patient: newPatient
+      });
+    });
+    app.get("/api/v1/integrations/config", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.query.hospitalId || claims.hospitalId || "").trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Access denied to this hospital configuration." });
+        return;
+      }
+      res.json(buildPublicIntegrationConfig(hospitalId, access.tenantId));
+    });
+    app.post("/api/v1/integrations/google", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!isAdminClaims(claims)) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Only Hospital Admin or Owner can configure Google Meet." });
+        return;
+      }
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || "").trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Access denied to this hospital." });
+        return;
+      }
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const existing = serverIntegrations[hospitalId] || { hospitalId, tenantId: access.tenantId };
+      if (req.body?.disconnect) {
+        existing.google = {
+          connected: false,
+          accountEmail: "",
+          calendarId: "primary",
+          videoProviderMode: "webrtc_ready",
+          updatedAt: ts
+        };
+      } else {
+        const prev = existing.google;
+        const clientId = String(req.body?.clientId ?? "").trim() || prev?.clientId;
+        const clientSecret = String(req.body?.clientSecret ?? "").trim() || prev?.clientSecret;
+        const refreshToken = String(req.body?.refreshToken ?? "").trim() || prev?.refreshToken;
+        existing.google = {
+          connected: Boolean(clientId && clientSecret && refreshToken),
+          accountEmail: String(req.body?.accountEmail ?? prev?.accountEmail ?? "").trim(),
+          calendarId: String(req.body?.calendarId ?? prev?.calendarId ?? "primary").trim() || "primary",
+          clientId,
+          clientSecret,
+          refreshToken,
+          videoProviderMode: req.body?.videoProviderMode === "webrtc_ready" ? "webrtc_ready" : "google_meet",
+          lastConnectedAt: Boolean(clientId && clientSecret && refreshToken) ? ts : prev?.lastConnectedAt,
+          updatedAt: ts
+        };
+      }
+      serverIntegrations[hospitalId] = existing;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      res.json(buildPublicIntegrationConfig(hospitalId, access.tenantId));
+    });
+    app.post("/api/v1/integrations/google/create-meet", async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || "").trim();
+      const teleconsultId = String(req.body?.teleconsultId || "").trim();
+      const summary = String(req.body?.summary || "TAQVION Teleconsultation").trim();
+      const description = String(req.body?.description || "Online medical consultation").trim();
+      const startIso = String(req.body?.startIso || (/* @__PURE__ */ new Date()).toISOString());
+      const durationMinutes = Math.max(5, Math.min(180, Number(req.body?.durationMinutes) || 20));
+      const attendeeEmails = Array.isArray(req.body?.attendeeEmails) ? req.body.attendeeEmails.filter((e) => typeof e === "string" && e.includes("@")) : [];
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Access denied to this hospital." });
+        return;
+      }
+      let accessToken = String(req.headers["x-google-access-token"] || "").trim();
+      const rec = serverIntegrations[hospitalId]?.google;
+      const clientId = rec?.clientId || (process.env.GOOGLE_CLIENT_ID || "").trim();
+      const clientSecret = rec?.clientSecret || (process.env.GOOGLE_CLIENT_SECRET || "").trim();
+      const refreshToken = rec?.refreshToken || (process.env.GOOGLE_REFRESH_TOKEN || "").trim();
+      const calendarId = rec?.calendarId || (process.env.GOOGLE_CALENDAR_ID || "primary").trim() || "primary";
+      if (!accessToken) {
+        if (!clientId || !clientSecret || !refreshToken) {
+          res.status(422).json({
+            code: "GOOGLE_NOT_CONNECTED",
+            message: "Google Calendar & Meet is not connected for this hospital. Add Google OAuth Client ID, Client Secret, and Refresh Token in Admin \u2192 Branding & Integrations (or env vars). Fake Meet links are never generated."
+          });
+          return;
+        }
+        try {
+          const tokenResp = await fetch("https://oauth2.googleapis.com/token", {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({
+              client_id: clientId,
+              client_secret: clientSecret,
+              refresh_token: refreshToken,
+              grant_type: "refresh_token"
+            })
+          });
+          const tokenJson = await tokenResp.json().catch(() => ({}));
+          if (!tokenResp.ok || !tokenJson.access_token) {
+            res.status(502).json({
+              code: "GOOGLE_AUTH_FAILED",
+              message: tokenJson.error_description || "Failed to exchange Google OAuth refresh token."
+            });
+            return;
+          }
+          accessToken = tokenJson.access_token;
+        } catch (err) {
+          res.status(502).json({
+            code: "GOOGLE_AUTH_ERROR",
+            message: err instanceof Error ? err.message : "Network error reaching Google OAuth."
+          });
+          return;
+        }
+      }
+      const startMs = new Date(startIso).getTime();
+      const validStart = Number.isNaN(startMs) ? /* @__PURE__ */ new Date() : new Date(startMs);
+      const validEnd = new Date(validStart.getTime() + durationMinutes * 6e4);
+      const requestId = `hms-${teleconsultId || crypto2.randomUUID()}-${Date.now()}`;
+      try {
+        const gResp = await fetch(
+          `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?conferenceDataVersion=1`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+              summary,
+              description,
+              start: { dateTime: validStart.toISOString() },
+              end: { dateTime: validEnd.toISOString() },
+              attendees: attendeeEmails.map((email) => ({ email })),
+              conferenceData: {
+                createRequest: {
+                  requestId,
+                  conferenceSolutionKey: { type: "hangoutsMeet" }
+                }
+              }
+            })
+          }
+        );
+        const eventJson = await gResp.json().catch(() => ({}));
+        if (!gResp.ok) {
+          res.status(502).json({
+            code: "GOOGLE_API_ERROR",
+            message: eventJson?.error?.message || `Google Calendar API error (HTTP ${gResp.status})`
+          });
+          return;
+        }
+        const meetingUrl = eventJson.hangoutLink || eventJson.conferenceData?.entryPoints?.find((ep) => ep.entryPointType === "video")?.uri;
+        if (!meetingUrl) {
+          res.status(502).json({
+            code: "GOOGLE_MEET_MISSING",
+            message: "Google Calendar event was created, but no Meet link was returned."
+          });
+          return;
+        }
+        const tc = (serverDb.teleconsultSessions || []).find((t) => t.id === teleconsultId && t.tenantId === access.tenantId);
+        if (tc) {
+          tc.videoProvider = "google_meet";
+          tc.meetingUrl = meetingUrl;
+          tc.meetingId = eventJson.conferenceData?.conferenceId;
+          tc.calendarEventId = eventJson.id;
+          tc.meetingProviderStatus = "created";
+          tc.meetingProviderError = void 0;
+          tc.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+          tc.version = (tc.version || 1) + 1;
+          persistServerState("google-meet", /* @__PURE__ */ new Set([access.tenantId]), false);
+        }
+        res.json({
+          meetingUrl,
+          meetingId: eventJson.conferenceData?.conferenceId,
+          calendarEventId: eventJson.id || "",
+          provider: "google_meet"
+        });
+      } catch (err) {
+        res.status(502).json({
+          code: "GOOGLE_API_ERROR",
+          message: err instanceof Error ? err.message : "Network error calling Google Calendar API."
+        });
+      }
+    });
+    app.post("/api/v1/integrations/whatsapp", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!isAdminClaims(claims)) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Only Hospital Admin or Owner can configure WhatsApp." });
+        return;
+      }
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || "").trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Access denied to this hospital." });
+        return;
+      }
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const existing = serverIntegrations[hospitalId] || { hospitalId, tenantId: access.tenantId };
+      const prev = existing.whatsapp;
+      const incomingToken = String(req.body?.accessToken ?? "").trim();
+      const incomingVerify = String(req.body?.webhookVerifyToken ?? "").trim();
+      existing.whatsapp = {
+        enabled: Boolean(req.body?.enabled),
+        phoneNumberId: String(req.body?.phoneNumberId ?? prev?.phoneNumberId ?? "").trim(),
+        businessAccountId: String(req.body?.businessAccountId ?? prev?.businessAccountId ?? "").trim(),
+        apiVersion: String(req.body?.apiVersion ?? prev?.apiVersion ?? "v21.0").trim() || "v21.0",
+        senderName: String(req.body?.senderName ?? prev?.senderName ?? "").trim(),
+        receptionWhatsAppNumber: String(req.body?.receptionWhatsAppNumber ?? prev?.receptionWhatsAppNumber ?? "").trim(),
+        accessToken: incomingToken || prev?.accessToken,
+        webhookVerifyToken: incomingVerify || prev?.webhookVerifyToken,
+        templates: {
+          ...DEFAULT_WA_TEMPLATES,
+          ...prev?.templates || {},
+          ...req.body?.templates && typeof req.body.templates === "object" ? req.body.templates : {}
+        },
+        updatedAt: ts
+      };
+      serverIntegrations[hospitalId] = existing;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      res.json(buildPublicIntegrationConfig(hospitalId, access.tenantId));
+    });
+    app.get("/api/v1/integrations/whatsapp/logs", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.query.hospitalId || "").trim();
+      const allowed = getAllowedTenantsForClaims(claims);
+      const logs = (serverDb.whatsappLogs || []).filter((l) => {
+        if (allowed && !allowed.has(l.tenantId)) return false;
+        if (hospitalId && l.hospitalId !== hospitalId) return false;
+        return l.deletedAt === null;
+      });
+      res.json({ logs: logs.slice(0, 150) });
+    });
+    app.post("/api/v1/integrations/whatsapp/send", async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || "").trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Access denied to this hospital." });
+        return;
+      }
+      const allowedRoles = ["patient", "doctor", "reception", "admin", "staff", "guest", "external"];
+      const templateKey = String(req.body?.templateKey || "appointment_confirmation").trim();
+      const rawRole = String(req.body?.recipientRole || "patient").trim();
+      const recipientRole = allowedRoles.includes(rawRole) ? rawRole : "external";
+      const recipientName = String(req.body?.recipientName || "Recipient").trim();
+      const recipientPhone = String(req.body?.recipientPhone || "").trim();
+      const appointmentId = req.body?.appointmentId ? String(req.body.appointmentId).trim() : void 0;
+      const teleconsultId = req.body?.teleconsultId ? String(req.body.teleconsultId).trim() : void 0;
+      const variables = req.body?.variables && typeof req.body.variables === "object" ? req.body.variables : {};
+      if (!serverDb.whatsappLogs) serverDb.whatsappLogs = [];
+      const idempotencyKey = `${hospitalId}:${appointmentId || teleconsultId || recipientPhone}:${templateKey}:${recipientRole}`;
+      const existing = serverDb.whatsappLogs.find(
+        (l) => l.idempotencyKey === idempotencyKey && (l.status === "sent" || l.status === "delivered" || l.status === "read")
+      );
+      if (existing) {
+        res.json({ log: existing, delivered: true, deduplicated: true });
+        return;
+      }
+      const rec = serverIntegrations[hospitalId];
+      const templateName = rec?.whatsapp?.templates?.[templateKey] || DEFAULT_WA_TEMPLATES[templateKey] || templateKey;
+      const messagePreview = formatPreviewMessage(templateKey, variables);
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const result = await executeWhatsAppCloudSend(hospitalId, {
+        templateKey,
+        templateName,
+        recipientName,
+        recipientPhone,
+        messagePreview,
+        variables
+      });
+      const logEntry = {
+        id: `wa-${crypto2.randomUUID().slice(0, 10)}`,
+        tenantId: access.tenantId,
+        hospitalId,
+        branchId: req.body?.branchId ? String(req.body.branchId) : void 0,
+        idempotencyKey,
+        templateKey,
+        templateName,
+        recipientRole,
+        recipientName,
+        recipientPhone,
+        appointmentId,
+        teleconsultId,
+        messagePreview,
+        status: result.status,
+        providerMessageId: result.providerMessageId,
+        attempts: 1,
+        lastError: result.error,
+        lastAttemptAt: ts,
+        createdAt: ts,
+        createdBy: claims.sub,
+        updatedAt: ts,
+        updatedBy: claims.sub,
+        version: 1,
+        deletedAt: null
+      };
+      serverDb.whatsappLogs.unshift(logEntry);
+      if (serverDb.whatsappLogs.length > 500) {
+        serverDb.whatsappLogs = serverDb.whatsappLogs.slice(0, 500);
+      }
+      persistServerState("whatsapp", /* @__PURE__ */ new Set([access.tenantId]), false);
+      res.json({ log: logEntry, delivered: result.ok });
+    });
+    app.post("/api/v1/integrations/whatsapp/retry/:logId", async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const logId = String(req.params.logId || "").trim();
+      const log = (serverDb.whatsappLogs || []).find((l) => l.id === logId && l.deletedAt === null);
+      if (!log) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Notification log not found." });
+        return;
+      }
+      const access = canAccessHospital(claims, log.hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Access denied." });
+        return;
+      }
+      if ((log.attempts || 0) >= 3) {
+        res.status(429).json({ code: "MAX_RETRIES", message: "Maximum 3 delivery attempts reached." });
+        return;
+      }
+      const result = await executeWhatsAppCloudSend(log.hospitalId, {
+        templateKey: log.templateKey,
+        templateName: log.templateName,
+        recipientName: log.recipientName,
+        recipientPhone: log.recipientPhone,
+        messagePreview: log.messagePreview
+      });
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      log.attempts = (log.attempts || 0) + 1;
+      log.status = result.status;
+      log.providerMessageId = result.providerMessageId ?? log.providerMessageId;
+      log.lastError = result.error;
+      log.lastAttemptAt = ts;
+      log.updatedAt = ts;
+      log.version = (log.version || 1) + 1;
+      persistServerState("whatsapp-retry", /* @__PURE__ */ new Set([access.tenantId]), false);
+      res.json({ log, delivered: result.ok });
+    });
+    app.get("/api/v1/webhooks/whatsapp", (req, res) => {
+      const mode = String(req.query["hub.mode"] || "");
+      const verifyToken2 = String(req.query["hub.verify_token"] || "");
+      const challenge = String(req.query["hub.challenge"] || "");
+      const expectedEnv = (process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || "").trim();
+      const matchesHospital = Object.values(serverIntegrations).some(
+        (rec) => rec.whatsapp?.webhookVerifyToken && rec.whatsapp.webhookVerifyToken === verifyToken2
+      );
+      if (mode === "subscribe" && verifyToken2 && (verifyToken2 === expectedEnv || matchesHospital)) {
+        res.status(200).send(challenge);
+        return;
+      }
+      res.status(403).send("Verification failed");
+    });
+    app.post("/api/v1/webhooks/whatsapp", (req, res) => {
+      try {
+        const entries = Array.isArray(req.body?.entry) ? req.body.entry : [];
+        let touched = false;
+        const ts = (/* @__PURE__ */ new Date()).toISOString();
+        for (const entry of entries) {
+          const changes = Array.isArray(entry?.changes) ? entry.changes : [];
+          for (const ch of changes) {
+            const statuses = Array.isArray(ch?.value?.statuses) ? ch.value.statuses : [];
+            for (const st of statuses) {
+              const msgId = String(st?.id || "");
+              const state = String(st?.status || "");
+              if (!msgId || !["sent", "delivered", "read", "failed"].includes(state)) continue;
+              const log = (serverDb.whatsappLogs || []).find((l) => l.providerMessageId === msgId);
+              if (log) {
+                log.status = state;
+                if (state === "delivered") log.deliveredAt = ts;
+                if (state === "read") log.readAt = ts;
+                if (state === "failed") {
+                  log.lastError = st?.errors?.[0]?.title || st?.errors?.[0]?.message || "Delivery failed";
+                }
+                log.updatedAt = ts;
+                log.version = (log.version || 1) + 1;
+                touched = true;
+              }
+            }
+          }
+        }
+        if (touched) {
+          persistServerState("whatsapp-webhook", null, false);
+        }
+      } catch {
+      }
+      res.sendStatus(200);
+    });
+    const logAndSendUniversalWhatsApp = async (input) => {
+      if (!serverDb.whatsappLogs) serverDb.whatsappLogs = [];
+      const normalizedPhone = normalizePhoneE164(input.recipientPhone);
+      const idempotencyKey = `${input.hospitalId}:${input.appointmentId || input.teleconsultId || normalizedPhone}:${input.templateKey}:${input.recipientRole}:${normalizedPhone}`;
+      if (!input.forceSend) {
+        const existing = serverDb.whatsappLogs.find(
+          (l) => l.idempotencyKey === idempotencyKey && (l.status === "sent" || l.status === "delivered" || l.status === "read")
+        );
+        if (existing) return { log: existing, delivered: true, deduplicated: true };
+      }
+      const rec = serverIntegrations[input.hospitalId];
+      const templateName = rec?.whatsapp?.templates?.[input.templateKey] || DEFAULT_WA_TEMPLATES[input.templateKey] || input.templateKey;
+      const messagePreview = formatPreviewMessage(input.templateKey, input.variables);
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const result = await executeWhatsAppCloudSend(input.hospitalId, {
+        templateKey: input.templateKey,
+        templateName,
+        recipientName: input.recipientName,
+        recipientPhone: normalizedPhone,
+        messagePreview,
+        variables: input.variables
+      });
+      const logEntry = {
+        id: `wa-${crypto2.randomUUID().slice(0, 10)}`,
+        tenantId: input.tenantId,
+        hospitalId: input.hospitalId,
+        branchId: input.branchId,
+        idempotencyKey,
+        templateKey: input.templateKey,
+        templateName,
+        recipientRole: input.recipientRole,
+        recipientName: input.recipientName,
+        recipientPhone: normalizedPhone ? `+${normalizedPhone}` : input.recipientPhone,
+        appointmentId: input.appointmentId,
+        teleconsultId: input.teleconsultId,
+        messagePreview,
+        status: result.status,
+        providerMessageId: result.providerMessageId,
+        attempts: 1,
+        lastError: result.error,
+        lastAttemptAt: ts,
+        createdAt: ts,
+        createdBy: input.actorId,
+        updatedAt: ts,
+        updatedBy: input.actorId,
+        version: 1,
+        deletedAt: null
+      };
+      serverDb.whatsappLogs.unshift(logEntry);
+      if (serverDb.whatsappLogs.length > 500) {
+        serverDb.whatsappLogs = serverDb.whatsappLogs.slice(0, 500);
+      }
+      persistServerState("whatsapp-universal", /* @__PURE__ */ new Set([input.tenantId]), false);
+      return { log: logEntry, delivered: result.ok, deduplicated: false };
+    };
+    app.post("/api/v1/integrations/whatsapp/send-any", async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || "").trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId || !isHospitalStaffClaims(claims, hospitalId)) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Only authorized hospital staff can send universal WhatsApp notifications." });
+        return;
+      }
+      const recipientPhone = String(req.body?.recipientPhone || "").trim();
+      const normalized = normalizePhoneE164(recipientPhone);
+      if (!isValidWhatsAppE164(normalized)) {
+        res.status(400).json({
+          code: "INVALID_PHONE",
+          message: "Enter a valid WhatsApp number with country code (e.g. +919876543210, 7\u201315 digits)."
+        });
+        return;
+      }
+      if (req.body?.consentConfirmed !== true) {
+        res.status(400).json({
+          code: "CONSENT_REQUIRED",
+          message: "Recipient WhatsApp messaging consent must be confirmed before sending."
+        });
+        return;
+      }
+      const allowedRoles = ["patient", "doctor", "reception", "admin", "staff", "guest", "external"];
+      const rawRole = String(req.body?.recipientRole || "external").trim();
+      const recipientRole = allowedRoles.includes(rawRole) ? rawRole : "external";
+      const templateKey = String(req.body?.templateKey || "appointment_confirmation").trim();
+      const recipientName = String(req.body?.recipientName || "Recipient").trim();
+      const variables = req.body?.variables && typeof req.body.variables === "object" ? req.body.variables : {};
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId);
+      const result = await logAndSendUniversalWhatsApp({
+        hospitalId,
+        tenantId: access.tenantId,
+        branchId: req.body?.branchId ? String(req.body.branchId) : void 0,
+        templateKey,
+        recipientRole,
+        recipientName,
+        recipientPhone: `+${normalized}`,
+        appointmentId: req.body?.appointmentId ? String(req.body.appointmentId).trim() : void 0,
+        teleconsultId: req.body?.teleconsultId ? String(req.body.teleconsultId).trim() : void 0,
+        variables: {
+          hospitalName: hosp?.name || "Hospital",
+          hospitalPhone: hosp?.phone || "",
+          ...variables
+        },
+        actorId: claims.sub,
+        forceSend: true
+      });
+      res.json(result);
+    });
+    app.get("/api/v1/public/hospitals/:hospitalId/doctors", (req, res) => {
+      const hospitalId = String(req.params.hospitalId || "").trim();
+      const dateStr = String(req.query.date || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)).slice(0, 10);
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.deletedAt === null);
+      if (!hosp) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Hospital not found." });
+        return;
+      }
+      const branches = (serverDb.branches || []).filter(
+        (b) => b.tenantId === hosp.tenantId && b.hospitalId === hosp.id && b.deletedAt === null && b.isActive
+      );
+      const roleIds = new Set(
+        (serverDb.roles || []).filter((r) => r.tenantId === hosp.tenantId && r.deletedAt === null && (r.code === "doctor" || r.code === "resident")).map((r) => r.id)
+      );
+      const docUserIds = new Set(
+        (serverDb.memberships || []).filter((m) => m.tenantId === hosp.tenantId && m.hospitalId === hosp.id && m.deletedAt === null && m.isActive && m.roleIds.some((rid) => roleIds.has(rid))).map((m) => m.userId)
+      );
+      const defaultSlots = ["09:30", "10:00", "10:30", "11:00", "11:30", "12:00", "14:30", "15:00", "15:30", "16:00", "16:30", "17:00"];
+      const doctors = (serverDb.users || []).filter((u) => u.deletedAt === null && u.isActive && docUserIds.has(u.id)).map((doc) => {
+        const opdSch = (serverDb.doctorSchedules || []).find(
+          (s) => s.tenantId === hosp.tenantId && s.doctorId === doc.id && s.deletedAt === null && s.isActive
+        );
+        const teleSch = (serverDb.teleconsultSchedules || []).find(
+          (s) => s.tenantId === hosp.tenantId && s.doctorId === doc.id && s.deletedAt === null && s.isActive
+        );
+        const bookedSlots = new Set(
+          (serverDb.appointments || []).filter(
+            (a) => a.tenantId === hosp.tenantId && a.doctorId === doc.id && a.appointmentDate === dateStr && a.deletedAt === null && a.status !== "cancelled"
+          ).map((a) => a.slotTime)
+        );
+        const slots = defaultSlots.map((time) => ({ time, available: !bookedSlots.has(time) }));
+        return {
+          doctorId: doc.id,
+          fullName: doc.fullName,
+          departmentName: opdSch?.departmentName || teleSch?.departmentName || doc.departmentName || "General Medicine",
+          designation: doc.designation || "Consultant Doctor",
+          supportsOnline: true,
+          consultationFeePaise: teleSch?.feePaise ?? 5e4,
+          slots
+        };
+      });
+      res.json({
+        hospital: {
+          id: hosp.id,
+          name: hosp.name,
+          phone: hosp.phone,
+          email: hosp.email,
+          website: hosp.website || hosp.letterhead?.website || "",
+          city: hosp.address?.city || "",
+          state: hosp.address?.state || "",
+          logoDataUrl: hosp.letterhead?.logoDataUrl && (hosp.letterhead.logoDataUrl.startsWith("data:image/") || hosp.letterhead.logoDataUrl.startsWith("https://")) ? hosp.letterhead.logoDataUrl : void 0
+        },
+        branches: branches.map((b) => ({ id: b.id, name: b.name, code: b.code })),
+        doctors
+      });
+    });
+    app.post("/api/v1/public/appointments", async (req, res) => {
+      const fullName = String(req.body?.fullName || "").trim();
+      const countryCode = String(req.body?.countryCode || "91").replace(/\D+/g, "") || "91";
+      const mobileRaw = String(req.body?.mobile || "").trim();
+      const whatsappRaw = String(req.body?.whatsappNumber || mobileRaw).trim();
+      const email = String(req.body?.email || "").trim().toLowerCase();
+      const hospitalId = String(req.body?.hospitalId || "").trim();
+      const doctorId = String(req.body?.doctorId || "").trim();
+      const departmentNameInput = String(req.body?.departmentName || "").trim();
+      const appointmentDate = String(req.body?.appointmentDate || "").slice(0, 10);
+      const slotTime = String(req.body?.slotTime || "").trim();
+      const appointmentType = req.body?.appointmentType === "teleconsultation" ? "teleconsultation" : "in_person";
+      const reason = String(req.body?.reason || "").trim();
+      const whatsappConsent = Boolean(req.body?.whatsappConsent);
+      const mobileE164 = normalizePhoneE164(mobileRaw, countryCode);
+      const waE164 = normalizePhoneE164(whatsappRaw, countryCode);
+      if (fullName.length < 2) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Full name is required." });
+        return;
+      }
+      if (!isValidWhatsAppE164(mobileE164) || !isValidWhatsAppE164(waE164)) {
+        res.status(400).json({
+          code: "INVALID_PHONE",
+          message: "Please enter a valid mobile and WhatsApp number with country code (7\u201315 digits)."
+        });
+        return;
+      }
+      if (!hospitalId || !doctorId || !/^\d{4}-\d{2}-\d{2}$/.test(appointmentDate) || !slotTime) {
+        res.status(400).json({
+          code: "VALIDATION_ERROR",
+          message: "Please select hospital, doctor, appointment date, and time slot."
+        });
+        return;
+      }
+      if (email && !email.includes("@")) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Please enter a valid email address or leave it blank." });
+        return;
+      }
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.deletedAt === null);
+      if (!hosp) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Selected hospital not found." });
+        return;
+      }
+      const branch = (serverDb.branches || []).find((b) => b.tenantId === hosp.tenantId && b.hospitalId === hosp.id && b.deletedAt === null && b.isActive) || (serverDb.branches || []).find((b) => b.tenantId === hosp.tenantId && b.deletedAt === null);
+      if (!branch) {
+        res.status(400).json({ code: "NO_BRANCH", message: "Hospital has no active branch configured." });
+        return;
+      }
+      const doctor = (serverDb.users || []).find((u) => u.id === doctorId && u.deletedAt === null && u.isActive);
+      if (!doctor) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Selected doctor not found." });
+        return;
+      }
+      const slotTaken = (serverDb.appointments || []).find(
+        (a) => a.tenantId === hosp.tenantId && a.doctorId === doctor.id && a.appointmentDate === appointmentDate && a.slotTime === slotTime && a.deletedAt === null && a.status !== "cancelled"
+      );
+      if (slotTaken) {
+        res.status(409).json({
+          code: "SLOT_TAKEN",
+          message: `The ${slotTime} slot on ${appointmentDate} with ${doctor.fullName} is already booked. Please choose another time.`
+        });
+        return;
+      }
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const opdSch = (serverDb.doctorSchedules || []).find(
+        (s) => s.tenantId === hosp.tenantId && s.doctorId === doctor.id && s.deletedAt === null
+      );
+      const departmentName = departmentNameInput || opdSch?.departmentName || doctor.departmentName || "General Medicine";
+      const guestPatId = `pat-gst-${crypto2.randomUUID().slice(0, 8)}`;
+      const uhidSeq = (serverDb.patients || []).filter((p) => p.tenantId === hosp.tenantId).length + 1;
+      const uhid = `${branch.code}/GST/${String(uhidSeq).padStart(5, "0")}`;
+      const newPatient = {
+        id: guestPatId,
+        tenantId: hosp.tenantId,
+        hospitalId: hosp.id,
+        branchId: branch.id,
+        uhid,
+        fullName,
+        mobile: `+${mobileE164}`,
+        email: email || void 0,
+        gender: "other",
+        ageYears: 0,
+        payerClass: "cash",
+        bloodGroup: "unknown",
+        address: { line1: "Guest Booking", city: hosp.address?.city || "", state: hosp.address?.state || "", pinCode: hosp.address?.pinCode || "000000" },
+        emergencyContact: { name: fullName, relation: "Self", mobile: `+${mobileE164}` },
+        idProofs: [],
+        createdAt: ts,
+        createdBy: "public-guest",
+        updatedAt: ts,
+        updatedBy: "public-guest",
+        version: 1,
+        deletedAt: null
+      };
+      serverDb.patients.unshift(newPatient);
+      const aptId = `apt-gst-${crypto2.randomUUID().slice(0, 8)}`;
+      const newApt = {
+        id: aptId,
+        tenantId: hosp.tenantId,
+        hospitalId: hosp.id,
+        branchId: branch.id,
+        patientId: guestPatId,
+        patientName: fullName,
+        patientUhid: uhid,
+        doctorId: doctor.id,
+        doctorName: doctor.fullName,
+        departmentName,
+        appointmentDate,
+        slotTime,
+        source: "portal",
+        visitType: "new",
+        appointmentType,
+        status: "booked",
+        chiefComplaint: reason || "General consultation",
+        bookedAt: ts,
+        createdAt: ts,
+        createdBy: "public-guest",
+        updatedAt: ts,
+        updatedBy: "public-guest",
+        version: 1,
+        deletedAt: null
+      };
+      serverDb.appointments.unshift(newApt);
+      let teleconsultId;
+      if (appointmentType === "teleconsultation") {
+        const teleSch = (serverDb.teleconsultSchedules || []).find(
+          (s) => s.tenantId === hosp.tenantId && s.doctorId === doctor.id && s.deletedAt === null
+        );
+        teleconsultId = `tc-gst-${crypto2.randomUUID().slice(0, 8)}`;
+        const roomCode = `GST-${crypto2.randomBytes(3).toString("hex").toUpperCase()}`;
+        serverDb.teleconsultSessions.unshift({
+          id: teleconsultId,
+          tenantId: hosp.tenantId,
+          hospitalId: hosp.id,
+          branchId: branch.id,
+          appointmentId: aptId,
+          appointmentType: "teleconsultation",
+          roomCode,
+          patientId: guestPatId,
+          patientName: fullName,
+          patientUhid: uhid,
+          patientAgeYears: 0,
+          patientMobile: `+${mobileE164}`,
+          doctorId: doctor.id,
+          doctorName: doctor.fullName,
+          departmentName,
+          scheduledDate: appointmentDate,
+          slotTime,
+          bookingSource: "portal",
+          chiefComplaint: reason || "Online consultation",
+          status: "booked",
+          serviceId: teleSch?.teleconsultServiceId || "svc-tele",
+          feePaise: teleSch?.feePaise ?? 5e4,
+          paymentStatus: "pending",
+          recordingEnabled: false,
+          patientRecordingConsent: false,
+          createdAt: ts,
+          createdBy: "public-guest",
+          updatedAt: ts,
+          updatedBy: "public-guest",
+          version: 1,
+          deletedAt: null
+        });
+      }
+      const rawTrackingToken = crypto2.randomBytes(24).toString("base64url");
+      const rawInviteToken = crypto2.randomBytes(24).toString("base64url");
+      const expiresAt = new Date(Date.now() + 1e3 * 60 * 60 * 24 * 7).toISOString();
+      const handoffCode = String(crypto2.randomInt(1e5, 999999));
+      const inviteRecord = {
+        id: `ginv-${crypto2.randomUUID().slice(0, 8)}`,
+        tenantId: hosp.tenantId,
+        hospitalId: hosp.id,
+        branchId: branch.id,
+        appointmentId: aptId,
+        teleconsultId,
+        tokenHash: sha256Hex2(rawInviteToken),
+        trackingTokenHash: sha256Hex2(rawTrackingToken),
+        guestName: fullName,
+        guestPhoneE164: `+${mobileE164}`,
+        guestWhatsAppE164: `+${waE164}`,
+        guestEmail: email || void 0,
+        doctorId: doctor.id,
+        doctorName: doctor.fullName,
+        departmentName,
+        appointmentDate,
+        slotTime,
+        appointmentType,
+        reason: reason || void 0,
+        whatsappConsent,
+        consentCapturedAt: whatsappConsent ? ts : void 0,
+        expiresAt,
+        otpAttempts: 0,
+        staffHandoffCode: handoffCode,
+        doctorApprovalStatus: "pending_verification",
+        createdAt: ts,
+        updatedAt: ts
+      };
+      const intRec = serverIntegrations[hospitalId] || { hospitalId, tenantId: hosp.tenantId };
+      if (!intRec.guestInvites) intRec.guestInvites = [];
+      intRec.guestInvites.unshift(inviteRecord);
+      if (intRec.guestInvites.length > 500) intRec.guestInvites = intRec.guestInvites.slice(0, 500);
+      serverIntegrations[hospitalId] = intRec;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      persistServerState("public-booking", /* @__PURE__ */ new Set([hosp.tenantId]), false);
+      const origin = getOriginForLinks(req);
+      const trackingPath = `/track/${rawTrackingToken}`;
+      const consultPath = `/guest-consult/${rawInviteToken}`;
+      const trackingUrl = origin ? `${origin}${trackingPath}` : trackingPath;
+      const consultUrl = origin ? `${origin}${consultPath}` : consultPath;
+      const aptCode = aptId.slice(-8).toUpperCase();
+      const baseVars = {
+        hospitalName: hosp.name,
+        hospitalPhone: hosp.phone || "",
+        patientName: fullName,
+        doctorName: doctor.fullName,
+        date: appointmentDate,
+        time: slotTime,
+        type: appointmentType === "teleconsultation" ? "Online Video" : "In-Person",
+        appointmentId: aptCode,
+        meetingUrl: appointmentType === "teleconsultation" ? consultUrl : trackingUrl,
+        trackingUrl
+      };
+      const notificationResults = {};
+      if (whatsappConsent) {
+        const patWa = await logAndSendUniversalWhatsApp({
+          hospitalId: hosp.id,
+          tenantId: hosp.tenantId,
+          branchId: branch.id,
+          templateKey: appointmentType === "teleconsultation" ? "guest_invite" : "appointment_confirmation",
+          recipientRole: "guest",
+          recipientName: fullName,
+          recipientPhone: `+${waE164}`,
+          appointmentId: aptId,
+          teleconsultId,
+          variables: baseVars,
+          actorId: "public-guest"
+        });
+        notificationResults.patient = {
+          delivered: patWa.delivered,
+          status: patWa.log.status,
+          error: patWa.log.lastError
+        };
+      } else {
+        notificationResults.patient = { delivered: false, status: "skipped_no_consent" };
+      }
+      if (doctor.mobile) {
+        const docWa = await logAndSendUniversalWhatsApp({
+          hospitalId: hosp.id,
+          tenantId: hosp.tenantId,
+          branchId: branch.id,
+          templateKey: "appointment_confirmation",
+          recipientRole: "doctor",
+          recipientName: doctor.fullName,
+          recipientPhone: doctor.mobile,
+          appointmentId: aptId,
+          teleconsultId,
+          variables: baseVars,
+          actorId: "public-guest"
+        });
+        notificationResults.doctor = {
+          delivered: docWa.delivered,
+          status: docWa.log.status,
+          error: docWa.log.lastError
+        };
+      }
+      const receptionPhone = intRec.whatsapp?.receptionWhatsAppNumber || hosp.phone || "";
+      const receptionNormalized = normalizePhoneE164(receptionPhone);
+      if (receptionNormalized && isValidWhatsAppE164(receptionNormalized)) {
+        const recWa = await logAndSendUniversalWhatsApp({
+          hospitalId: hosp.id,
+          tenantId: hosp.tenantId,
+          branchId: branch.id,
+          templateKey: "appointment_confirmation",
+          recipientRole: "reception",
+          recipientName: `${hosp.name} Reception`,
+          recipientPhone: `+${receptionNormalized}`,
+          appointmentId: aptId,
+          teleconsultId,
+          variables: baseVars,
+          actorId: "public-guest"
+        });
+        notificationResults.reception = {
+          delivered: recWa.delivered,
+          status: recWa.log.status,
+          error: recWa.log.lastError
+        };
+      } else {
+        notificationResults.reception = {
+          delivered: false,
+          status: "skipped_no_reception_phone",
+          error: "Configure Reception WhatsApp Number in Admin \u2192 Branding & Integrations."
+        };
+      }
+      res.status(201).json({
+        appointmentId: aptId,
+        appointmentCode: aptCode,
+        teleconsultId,
+        status: "booked",
+        hospital: {
+          id: hosp.id,
+          name: hosp.name,
+          phone: hosp.phone,
+          logoDataUrl: hosp.letterhead?.logoDataUrl
+        },
+        doctorName: doctor.fullName,
+        departmentName,
+        appointmentDate,
+        slotTime,
+        appointmentType,
+        trackingPath,
+        trackingUrl,
+        consultPath,
+        consultUrl,
+        expiresAt,
+        notifications: notificationResults
+      });
+    });
+    app.get("/api/v1/public/appointments/track/:token", (req, res) => {
+      const found = findGuestInviteByToken(String(req.params.token || "").trim(), "trackingTokenHash");
+      if (!found) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Tracking link not found or invalid." });
+        return;
+      }
+      const { invite, hospitalId } = found;
+      if (new Date(invite.expiresAt).getTime() < Date.now()) {
+        res.status(410).json({ code: "LINK_EXPIRED", message: "This appointment link has expired." });
+        return;
+      }
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId);
+      const apt = (serverDb.appointments || []).find((a) => a.id === invite.appointmentId && a.deletedAt === null);
+      const tc = invite.teleconsultId ? (serverDb.teleconsultSessions || []).find((t) => t.id === invite.teleconsultId && t.deletedAt === null) : void 0;
+      const sameDocQueue = (serverDb.appointments || []).filter(
+        (a) => a.tenantId === invite.tenantId && a.doctorId === invite.doctorId && a.appointmentDate === invite.appointmentDate && a.deletedAt === null && (a.status === "booked" || a.status === "arrived" || a.status === "in_consultation")
+      );
+      const queueIdx = sameDocQueue.findIndex((a) => a.id === invite.appointmentId);
+      res.json({
+        appointmentCode: invite.appointmentId.slice(-8).toUpperCase(),
+        status: apt?.status || "booked",
+        guestName: invite.guestName,
+        doctorName: invite.doctorName,
+        departmentName: invite.departmentName,
+        appointmentDate: invite.appointmentDate,
+        slotTime: invite.slotTime,
+        appointmentType: invite.appointmentType,
+        queuePosition: queueIdx >= 0 ? queueIdx + 1 : null,
+        totalInQueue: sameDocQueue.length,
+        teleconsultStatus: tc?.status || null,
+        doctorApprovalStatus: invite.doctorApprovalStatus,
+        hospital: hosp ? {
+          id: hosp.id,
+          name: hosp.name,
+          phone: hosp.phone,
+          email: hosp.email,
+          logoDataUrl: hosp.letterhead?.logoDataUrl && (hosp.letterhead.logoDataUrl.startsWith("data:image/") || hosp.letterhead.logoDataUrl.startsWith("https://")) ? hosp.letterhead.logoDataUrl : void 0
+        } : null
+      });
+    });
+    app.post("/api/v1/public/guest/request-otp", async (req, res) => {
+      const rawToken = String(req.body?.inviteToken || "").trim();
+      const found = findGuestInviteByToken(rawToken, "tokenHash");
+      if (!found) {
+        res.status(404).json({ code: "INVALID_INVITE", message: "Invalid consultation link." });
+        return;
+      }
+      const { invite, hospitalId } = found;
+      if (new Date(invite.expiresAt).getTime() < Date.now()) {
+        res.status(410).json({ code: "LINK_EXPIRED", message: "This consultation link has expired." });
+        return;
+      }
+      if (invite.otpLastSentAt && Date.now() - new Date(invite.otpLastSentAt).getTime() < 3e4) {
+        res.status(429).json({ code: "RATE_LIMITED", message: "Please wait 30 seconds before requesting another OTP." });
+        return;
+      }
+      const otpCode = String(crypto2.randomInt(1e5, 999999));
+      const salt = crypto2.randomBytes(16).toString("hex");
+      const otpHash = sha256Hex2(`${salt}:${otpCode}`);
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      invite.otpHash = otpHash;
+      invite.otpSalt = salt;
+      invite.otpExpiresAt = new Date(Date.now() + 10 * 6e4).toISOString();
+      invite.otpAttempts = 0;
+      invite.otpLastSentAt = ts;
+      invite.staffHandoffCode = otpCode;
+      invite.updatedAt = ts;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId);
+      const waOut = await logAndSendUniversalWhatsApp({
+        hospitalId,
+        tenantId: invite.tenantId,
+        branchId: invite.branchId,
+        templateKey: "guest_otp",
+        recipientRole: "guest",
+        recipientName: invite.guestName,
+        recipientPhone: invite.guestWhatsAppE164,
+        appointmentId: invite.appointmentId,
+        teleconsultId: invite.teleconsultId,
+        variables: {
+          hospitalName: hosp?.name || "Hospital",
+          patientName: invite.guestName,
+          otpCode
+        },
+        actorId: "guest-otp",
+        forceSend: true
+      });
+      const maskedPhone = `${invite.guestWhatsAppE164.slice(0, 4)}****${invite.guestWhatsAppE164.slice(-3)}`;
+      res.json({
+        sentViaWhatsApp: waOut.delivered,
+        maskedPhone,
+        expiresInMinutes: 10,
+        message: waOut.delivered ? `A 6-digit verification code was sent to your WhatsApp (${maskedPhone}).` : "WhatsApp Cloud API is not active for this hospital yet. Ask reception or your doctor for the 6-digit guest verification code shown on their waiting room screen."
+      });
+    });
+    app.post("/api/v1/public/guest/verify-otp", (req, res) => {
+      const rawToken = String(req.body?.inviteToken || "").trim();
+      const enteredName = String(req.body?.guestName || "").trim();
+      const enteredOtp = String(req.body?.otpCode || "").replace(/\D+/g, "");
+      if (enteredName.length < 2 || enteredOtp.length !== 6) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Enter your full name and the 6-digit verification code." });
+        return;
+      }
+      const found = findGuestInviteByToken(rawToken, "tokenHash");
+      if (!found) {
+        res.status(404).json({ code: "INVALID_INVITE", message: "Invalid consultation link." });
+        return;
+      }
+      const { invite } = found;
+      if (new Date(invite.expiresAt).getTime() < Date.now()) {
+        res.status(410).json({ code: "LINK_EXPIRED", message: "This consultation link has expired." });
+        return;
+      }
+      if ((invite.otpAttempts || 0) >= 5) {
+        res.status(429).json({ code: "TOO_MANY_ATTEMPTS", message: "Too many invalid attempts. Please request a new code." });
+        return;
+      }
+      const hasValidOtpHash = invite.otpHash && invite.otpSalt && invite.otpExpiresAt && new Date(invite.otpExpiresAt).getTime() >= Date.now() && safeEqualsHex(sha256Hex2(`${invite.otpSalt}:${enteredOtp}`), invite.otpHash);
+      const hasValidHandoff = Boolean(invite.staffHandoffCode) && safeEqualsHex(sha256Hex2(enteredOtp), sha256Hex2(invite.staffHandoffCode));
+      if (!hasValidOtpHash && !hasValidHandoff) {
+        invite.otpAttempts = (invite.otpAttempts || 0) + 1;
+        invite.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+        res.status(401).json({ code: "INVALID_OTP", message: "Invalid or expired verification code." });
+        return;
+      }
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      invite.verifiedAt = ts;
+      invite.verifiedName = enteredName;
+      invite.checkedInAt = invite.checkedInAt || ts;
+      invite.otpHash = void 0;
+      invite.otpSalt = void 0;
+      invite.otpExpiresAt = void 0;
+      invite.otpAttempts = 0;
+      if (invite.doctorApprovalStatus === "pending_verification") {
+        invite.doctorApprovalStatus = "waiting_approval";
+      }
+      invite.updatedAt = ts;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      const apt = (serverDb.appointments || []).find((a) => a.id === invite.appointmentId && a.deletedAt === null);
+      if (apt && apt.status === "booked") {
+        apt.status = "arrived";
+        apt.arrivedAt = apt.arrivedAt || ts;
+        apt.updatedAt = ts;
+      }
+      if (invite.teleconsultId) {
+        const tc = (serverDb.teleconsultSessions || []).find((t) => t.id === invite.teleconsultId && t.deletedAt === null);
+        if (tc && tc.status === "booked") {
+          tc.status = "patient_waiting";
+          tc.patientJoinedAt = tc.patientJoinedAt || ts;
+          tc.updatedAt = ts;
+        }
+      }
+      persistServerState("guest-checkin", /* @__PURE__ */ new Set([invite.tenantId]), false);
+      const { token: guestToken } = signToken({
+        kind: "guest_consult",
+        inviteId: invite.id,
+        hospitalId: invite.hospitalId,
+        tenantId: invite.tenantId,
+        appointmentId: invite.appointmentId,
+        teleconsultId: invite.teleconsultId || "",
+        guestName: enteredName
+      });
+      res.json({
+        guestToken,
+        guestName: enteredName,
+        doctorApprovalStatus: invite.doctorApprovalStatus
+      });
+    });
+    const extractGuestClaims = (req, res) => {
+      const auth = String(req.headers.authorization || "");
+      const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : String(req.headers["x-guest-token"] || "").trim();
+      if (!token) {
+        res.status(401).json({ code: "UNAUTHORIZED", message: "Guest verification token required." });
+        return null;
+      }
+      const parsed = verifyToken(token);
+      if (!parsed || parsed.kind !== "guest_consult" || typeof parsed.inviteId !== "string" || typeof parsed.hospitalId !== "string") {
+        res.status(401).json({ code: "UNAUTHORIZED", message: "Invalid or expired guest session." });
+        return null;
+      }
+      const rec = serverIntegrations[parsed.hospitalId];
+      const invite = rec?.guestInvites?.find((i) => i.id === parsed.inviteId);
+      if (!invite || new Date(invite.expiresAt).getTime() < Date.now()) {
+        res.status(410).json({ code: "LINK_EXPIRED", message: "Guest consultation invite has expired." });
+        return null;
+      }
+      return { invite, hospitalId: parsed.hospitalId };
+    };
+    app.get("/api/v1/public/guest/session", (req, res) => {
+      const ctx = extractGuestClaims(req, res);
+      if (!ctx) return;
+      const { invite, hospitalId } = ctx;
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId);
+      const apt = (serverDb.appointments || []).find((a) => a.id === invite.appointmentId && a.deletedAt === null);
+      const tc = invite.teleconsultId ? (serverDb.teleconsultSessions || []).find((t) => t.id === invite.teleconsultId && t.deletedAt === null) : void 0;
+      const docAvail = (serverDb.doctorAvailability || []).find(
+        (d) => d.tenantId === invite.tenantId && d.doctorId === invite.doctorId
+      );
+      const sameDocQueue = (serverDb.appointments || []).filter(
+        (a) => a.tenantId === invite.tenantId && a.doctorId === invite.doctorId && a.appointmentDate === invite.appointmentDate && a.deletedAt === null && (a.status === "booked" || a.status === "arrived" || a.status === "in_consultation")
+      );
+      const queueIdx = sameDocQueue.findIndex((a) => a.id === invite.appointmentId);
+      const isApproved = invite.doctorApprovalStatus === "approved";
+      const safeMeetUrl = isApproved && tc?.meetingUrl && /^https:\/\//i.test(tc.meetingUrl) ? tc.meetingUrl : void 0;
+      res.json({
+        appointmentCode: invite.appointmentId.slice(-8).toUpperCase(),
+        guestName: invite.verifiedName || invite.guestName,
+        doctorName: invite.doctorName,
+        departmentName: invite.departmentName,
+        appointmentDate: invite.appointmentDate,
+        slotTime: invite.slotTime,
+        appointmentType: invite.appointmentType,
+        appointmentStatus: apt?.status || "booked",
+        teleconsultStatus: tc?.status || null,
+        doctorAvailability: docAvail?.status || "available",
+        doctorApprovalStatus: invite.doctorApprovalStatus,
+        approvedAt: invite.approvedAt,
+        queuePosition: queueIdx >= 0 ? queueIdx + 1 : null,
+        estimatedWaitMinutes: queueIdx >= 0 ? queueIdx * 10 : 0,
+        meetingUrl: safeMeetUrl,
+        meetingProviderStatus: tc?.meetingProviderStatus || "not_configured",
+        hospital: hosp ? {
+          id: hosp.id,
+          name: hosp.name,
+          phone: hosp.phone,
+          logoDataUrl: hosp.letterhead?.logoDataUrl && (hosp.letterhead.logoDataUrl.startsWith("data:image/") || hosp.letterhead.logoDataUrl.startsWith("https://")) ? hosp.letterhead.logoDataUrl : void 0
+        } : null
+      });
+    });
+    app.post("/api/v1/public/guest/check-in", (req, res) => {
+      const ctx = extractGuestClaims(req, res);
+      if (!ctx) return;
+      const { invite } = ctx;
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      invite.checkedInAt = invite.checkedInAt || ts;
+      if (invite.doctorApprovalStatus === "pending_verification") {
+        invite.doctorApprovalStatus = "waiting_approval";
+      }
+      invite.updatedAt = ts;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      res.json({ ok: true, doctorApprovalStatus: invite.doctorApprovalStatus });
+    });
+    app.get("/api/v1/telemedicine/guest-invites", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.query.hospitalId || claims.hospitalId || "").trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId || !isHospitalStaffClaims(claims, hospitalId)) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Only authorized hospital staff can view guest invites." });
+        return;
+      }
+      const list = (serverIntegrations[hospitalId]?.guestInvites || []).map((inv) => ({
+        id: inv.id,
+        appointmentId: inv.appointmentId,
+        teleconsultId: inv.teleconsultId,
+        guestName: inv.verifiedName || inv.guestName,
+        guestPhoneE164: inv.guestPhoneE164,
+        guestWhatsAppE164: inv.guestWhatsAppE164,
+        doctorId: inv.doctorId,
+        doctorName: inv.doctorName,
+        departmentName: inv.departmentName,
+        appointmentDate: inv.appointmentDate,
+        slotTime: inv.slotTime,
+        appointmentType: inv.appointmentType,
+        expiresAt: inv.expiresAt,
+        verifiedAt: inv.verifiedAt,
+        checkedInAt: inv.checkedInAt,
+        doctorApprovalStatus: inv.doctorApprovalStatus,
+        approvedByDoctorName: inv.approvedByDoctorName,
+        approvedAt: inv.approvedAt,
+        staffHandoffCode: inv.staffHandoffCode
+      }));
+      res.json({ invites: list.slice(0, 150) });
+    });
+    app.post("/api/v1/telemedicine/guest-invite", async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || "").trim();
+      const appointmentId = String(req.body?.appointmentId || "").trim();
+      const recipientPhoneOverride = String(req.body?.whatsappNumber || "").trim();
+      const sendWhatsApp = req.body?.sendWhatsApp !== false;
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId || !isHospitalStaffClaims(claims, hospitalId)) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Only authorized hospital staff can issue guest consultation invites." });
+        return;
+      }
+      const apt = (serverDb.appointments || []).find(
+        (a) => a.id === appointmentId && a.tenantId === access.tenantId && a.deletedAt === null
+      );
+      if (!apt) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Appointment not found." });
+        return;
+      }
+      const pat = (serverDb.patients || []).find((p) => p.id === apt.patientId);
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId);
+      const tc = (serverDb.teleconsultSessions || []).find((t) => t.appointmentId === apt.id && t.deletedAt === null);
+      const rawInviteToken = crypto2.randomBytes(24).toString("base64url");
+      const rawTrackingToken = crypto2.randomBytes(24).toString("base64url");
+      const handoffCode = String(crypto2.randomInt(1e5, 999999));
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const expiresAt = new Date(Date.now() + 1e3 * 60 * 60 * 24 * 7).toISOString();
+      const waPhone = normalizePhoneE164(recipientPhoneOverride || pat?.mobile || "");
+      const intRec = serverIntegrations[hospitalId] || { hospitalId, tenantId: access.tenantId };
+      if (!intRec.guestInvites) intRec.guestInvites = [];
+      let invite = intRec.guestInvites.find((i) => i.appointmentId === apt.id);
+      if (invite) {
+        invite.tokenHash = sha256Hex2(rawInviteToken);
+        invite.trackingTokenHash = sha256Hex2(rawTrackingToken);
+        invite.staffHandoffCode = handoffCode;
+        invite.expiresAt = expiresAt;
+        if (isValidWhatsAppE164(waPhone)) invite.guestWhatsAppE164 = `+${waPhone}`;
+        invite.updatedAt = ts;
+      } else {
+        invite = {
+          id: `ginv-${crypto2.randomUUID().slice(0, 8)}`,
+          tenantId: access.tenantId,
+          hospitalId,
+          branchId: apt.branchId,
+          appointmentId: apt.id,
+          teleconsultId: tc?.id,
+          tokenHash: sha256Hex2(rawInviteToken),
+          trackingTokenHash: sha256Hex2(rawTrackingToken),
+          guestName: apt.patientName,
+          guestPhoneE164: isValidWhatsAppE164(waPhone) ? `+${waPhone}` : pat?.mobile || "",
+          guestWhatsAppE164: isValidWhatsAppE164(waPhone) ? `+${waPhone}` : pat?.mobile || "",
+          guestEmail: pat?.email,
+          doctorId: apt.doctorId,
+          doctorName: apt.doctorName,
+          departmentName: apt.departmentName,
+          appointmentDate: apt.appointmentDate,
+          slotTime: apt.slotTime,
+          appointmentType: apt.appointmentType || (tc ? "teleconsultation" : "in_person"),
+          reason: apt.chiefComplaint,
+          whatsappConsent: true,
+          consentCapturedAt: ts,
+          expiresAt,
+          otpAttempts: 0,
+          staffHandoffCode: handoffCode,
+          doctorApprovalStatus: "pending_verification",
+          createdAt: ts,
+          updatedAt: ts
+        };
+        intRec.guestInvites.unshift(invite);
+      }
+      serverIntegrations[hospitalId] = intRec;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      const origin = getOriginForLinks(req);
+      const consultPath = `/guest-consult/${rawInviteToken}`;
+      const trackingPath = `/track/${rawTrackingToken}`;
+      const consultUrl = origin ? `${origin}${consultPath}` : consultPath;
+      const trackingUrl = origin ? `${origin}${trackingPath}` : trackingPath;
+      let waDelivered = false;
+      let waError;
+      if (sendWhatsApp && isValidWhatsAppE164(waPhone)) {
+        const waOut = await logAndSendUniversalWhatsApp({
+          hospitalId,
+          tenantId: access.tenantId,
+          branchId: apt.branchId,
+          templateKey: "guest_invite",
+          recipientRole: "guest",
+          recipientName: apt.patientName,
+          recipientPhone: `+${waPhone}`,
+          appointmentId: apt.id,
+          teleconsultId: tc?.id,
+          variables: {
+            hospitalName: hosp?.name || "Hospital",
+            patientName: apt.patientName,
+            doctorName: apt.doctorName,
+            date: apt.appointmentDate,
+            time: apt.slotTime,
+            appointmentId: apt.id.slice(-8).toUpperCase(),
+            meetingUrl: consultUrl
+          },
+          actorId: claims.sub,
+          forceSend: true
+        });
+        waDelivered = waOut.delivered;
+        waError = waOut.log.lastError;
+      }
+      res.json({
+        inviteId: invite.id,
+        consultPath,
+        consultUrl,
+        trackingPath,
+        trackingUrl,
+        staffHandoffCode: handoffCode,
+        expiresAt,
+        whatsappDelivered: waDelivered,
+        whatsappError: waError
+      });
+    });
+    app.post("/api/v1/telemedicine/guest-approve", async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || "").trim();
+      const inviteId = String(req.body?.inviteId || "").trim();
+      const decision = req.body?.decision === "denied" ? "denied" : "approved";
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId || !isHospitalStaffClaims(claims, hospitalId)) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Only authorized doctors or hospital staff can approve guest entry." });
+        return;
+      }
+      const invite = (serverIntegrations[hospitalId]?.guestInvites || []).find((i) => i.id === inviteId);
+      if (!invite) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Guest invite not found." });
+        return;
+      }
+      const actorUser = (serverDb.users || []).find((u) => u.id === claims.sub);
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      invite.doctorApprovalStatus = decision;
+      invite.approvedByDoctorId = claims.sub;
+      invite.approvedByDoctorName = actorUser?.fullName || claims.email;
+      invite.approvedAt = ts;
+      invite.updatedAt = ts;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      if (decision === "approved") {
+        const apt = (serverDb.appointments || []).find((a) => a.id === invite.appointmentId && a.deletedAt === null);
+        if (apt && (apt.status === "booked" || apt.status === "arrived")) {
+          apt.status = "in_consultation";
+          apt.consultStartedAt = apt.consultStartedAt || ts;
+          apt.updatedAt = ts;
+        }
+        const tc = invite.teleconsultId ? (serverDb.teleconsultSessions || []).find((t) => t.id === invite.teleconsultId && t.deletedAt === null) : void 0;
+        if (tc) {
+          tc.status = "in_consultation";
+          tc.doctorJoinedAt = tc.doctorJoinedAt || ts;
+          tc.updatedAt = ts;
+        }
+        persistServerState("guest-approve", /* @__PURE__ */ new Set([access.tenantId]), false);
+        if (tc?.meetingUrl && invite.whatsappConsent && invite.guestWhatsAppE164) {
+          const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId);
+          void logAndSendUniversalWhatsApp({
+            hospitalId,
+            tenantId: access.tenantId,
+            branchId: invite.branchId,
+            templateKey: "doctor_ready",
+            recipientRole: "guest",
+            recipientName: invite.guestName,
+            recipientPhone: invite.guestWhatsAppE164,
+            appointmentId: invite.appointmentId,
+            teleconsultId: tc.id,
+            variables: {
+              hospitalName: hosp?.name || "Hospital",
+              patientName: invite.guestName,
+              doctorName: invite.doctorName,
+              appointmentId: invite.appointmentId.slice(-8).toUpperCase(),
+              meetingUrl: tc.meetingUrl
+            },
+            actorId: claims.sub
+          });
+        }
+      }
+      res.json({
+        ok: true,
+        inviteId: invite.id,
+        doctorApprovalStatus: invite.doctorApprovalStatus,
+        approvedByDoctorName: invite.approvedByDoctorName,
+        approvedAt: invite.approvedAt
+      });
+    });
+  }
+  return app;
+}
+export {
+  createApiApp
+};

@@ -379,6 +379,16 @@ async function flushMutationQueue(): Promise<void> {
       return;
     }
 
+    if (res.status === 403) {
+      saveOfflineQueue([]);
+      clearPendingTombstones(queuedTombstones);
+      emitStatus({
+        state: 'idle',
+        lastError: null,
+      });
+      return;
+    }
+
     if (!res.ok) {
       emitStatus({
         state: 'offline',
@@ -593,20 +603,28 @@ function stopPolling(): void {
 }
 
 /** Activate authenticated cloud sync right after login (or restored session). */
-export async function startAuthenticatedCloudSync(token?: string | null): Promise<void> {
+export async function startAuthenticatedCloudSync(
+  token?: string | null,
+  options?: { forceOverwrite?: boolean }
+): Promise<void> {
   if (token) activeAuthToken = token;
   if (typeof window === 'undefined') return;
   if (!getCurrentToken()) return;
 
-  // Restore any tombstones saved in the offline queue across reloads
-  for (const q of loadOfflineQueue()) {
-    mergePendingTombstones(q.tombstones);
-  }
-
-  if (loadOfflineQueue().length > 0 && navigator.onLine) {
-    await flushMutationQueue();
+  if (options?.forceOverwrite) {
+    saveOfflineQueue([]);
+    await pullServerSnapshot(true);
   } else {
-    await pullServerSnapshot(false);
+    // Restore any tombstones saved in the offline queue across reloads
+    for (const q of loadOfflineQueue()) {
+      mergePendingTombstones(q.tombstones);
+    }
+
+    if (loadOfflineQueue().length > 0 && navigator.onLine) {
+      await flushMutationQueue();
+    } else {
+      await pullServerSnapshot(false);
+    }
   }
   connectEventStream();
   startPolling();

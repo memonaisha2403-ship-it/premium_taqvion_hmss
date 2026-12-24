@@ -4,6 +4,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Request, type Response } from 'express';
 import { getPgMetaRevision, isPgEnabled, loadOrCreatePgSecret, loadPgBundle, savePgEntries } from './server/pgStore';
+import {
+  checkAndRecordRateLimit,
+  createEmptyOtpState,
+  createSmsProvider,
+  generateSecureOtp,
+  hashIdentifier,
+  hashOtpValue,
+  loadOtpConfig,
+  normalizeIndianMobile,
+  pruneOtpState,
+  safeOtpLog,
+  timingSafeEqualHex,
+  todayDateKey,
+  verifyWebhookSignature,
+  type OtpChallengeRecord,
+  type OtpStateStore,
+} from './server/smsOtp';
 import { buildSeedDatabase } from './src/api/seed';
 import type { HmsDatabase } from './src/api/store';
 
@@ -17,6 +34,8 @@ const DB_FILE = path.resolve(DATA_DIR, 'taqvion_server_db.json');
 const CREDS_FILE = path.resolve(DATA_DIR, 'taqvion_server_creds.json');
 const META_FILE = path.resolve(DATA_DIR, 'taqvion_server_meta.json');
 const INTEGRATIONS_FILE = path.resolve(DATA_DIR, 'taqvion_server_integrations.json');
+const OTP_STATE_FILE = path.resolve(DATA_DIR, 'taqvion_server_otp_state.json');
+let OTP_SECRET = process.env.OTP_HASH_SECRET || '';
 
 const FOUNDER_USER_ID = 'usr-founder-super';
 const FOUNDER_MEMBERSHIP_ID = 'mem-founder-super';
@@ -71,6 +90,9 @@ interface AuthClaims {
   tenantId: string;
   hospitalId: string;
   isSuperAdmin: boolean;
+  isPatientPortal?: boolean;
+  patientId?: string;
+  patientMobile?: string;
   jti?: string;
   exp?: number;
 }
@@ -103,6 +125,7 @@ function writeFileAtomic(targetPath: string, content: string): void {
   else if (resolved === CREDS_FILE) markPgDirty('creds');
   else if (resolved === META_FILE) markPgDirty('meta');
   else if (resolved === INTEGRATIONS_FILE) markPgDirty('integrations');
+  else if (resolved === OTP_STATE_FILE) markPgDirty('otp_state');
 
   try {
     fs.mkdirSync(path.dirname(resolved), { recursive: true });
@@ -241,11 +264,26 @@ let serverDb: HmsDatabase;
 let serverCreds: Record<string, ServerCredEntry> = {};
 let serverMeta: ServerMeta = { revision: 1, updatedAt: new Date().toISOString(), processedMutations: [] };
 let serverIntegrations: Record<string, HospitalIntegrationSecretRecord> = {};
+let serverOtpState: OtpStateStore = createEmptyOtpState();
 let pgLoaded = false;
 let pgLastCredsUpdatedAt: string | null = null;
-const pendingPgDirty = new Set<'db' | 'creds' | 'meta' | 'integrations'>();
+const pendingPgDirty = new Set<'db' | 'creds' | 'meta' | 'integrations' | 'otp_state'>();
 
-function markPgDirty(key: 'db' | 'creds' | 'meta' | 'integrations'): void {
+function getOtpHashSecret(): string {
+  const fromEnv = normalizeEnvValue(process.env.OTP_HASH_SECRET);
+  if (fromEnv) return fromEnv;
+  if (!OTP_SECRET) {
+    OTP_SECRET = crypto.createHash('sha256').update(`otp:${TOKEN_SECRET}`).digest('hex');
+  }
+  return OTP_SECRET;
+}
+
+function persistOtpState(): void {
+  pruneOtpState(serverOtpState);
+  writeFileAtomic(OTP_STATE_FILE, JSON.stringify(serverOtpState));
+}
+
+function markPgDirty(key: 'db' | 'creds' | 'meta' | 'integrations' | 'otp_state'): void {
   if (isPgEnabled()) pendingPgDirty.add(key);
 }
 
@@ -253,12 +291,13 @@ async function flushPgWrites(): Promise<void> {
   if (!isPgEnabled() || pendingPgDirty.size === 0) return;
   const keys = [...pendingPgDirty];
   pendingPgDirty.clear();
-  const entries: { key: 'db' | 'creds' | 'meta' | 'integrations'; value: unknown }[] = [];
+  const entries: { key: 'db' | 'creds' | 'meta' | 'integrations' | 'otp_state'; value: unknown }[] = [];
   for (const k of keys) {
     if (k === 'db' && serverDb) entries.push({ key: 'db', value: serverDb });
     if (k === 'creds') entries.push({ key: 'creds', value: serverCreds });
     if (k === 'meta') entries.push({ key: 'meta', value: serverMeta });
     if (k === 'integrations') entries.push({ key: 'integrations', value: serverIntegrations });
+    if (k === 'otp_state') entries.push({ key: 'otp_state', value: serverOtpState });
   }
   try {
     await savePgEntries(entries);
@@ -602,9 +641,10 @@ function reconcileFounderAccount(): boolean {
 }
 
 function sanitizeDbForClient(db: HmsDatabase): HmsDatabase {
-  // Never leak any password or secret outside the server boundary
+  // Never leak any password, secret, or OTP challenge outside the server boundary
   return {
     ...db,
+    otpChallenges: [],
     users: (db.users || []).map((u) => ({
       ...u,
       passwordDemo: '__SERVER_MANAGED__',
@@ -723,6 +763,27 @@ function loadServerState(): void {
     } catch {
       serverIntegrations = {};
     }
+  } else {
+    serverIntegrations = {};
+  }
+  if (fs.existsSync(OTP_STATE_FILE)) {
+    try {
+      const rawOtp = JSON.parse(fs.readFileSync(OTP_STATE_FILE, 'utf8')) as Partial<OtpStateStore>;
+      serverOtpState = {
+        version: 1,
+        challenges: Array.isArray(rawOtp.challenges) ? rawOtp.challenges : [],
+        mobileLimits: rawOtp.mobileLimits && typeof rawOtp.mobileLimits === 'object' ? rawOtp.mobileLimits : {},
+        ipLimits: rawOtp.ipLimits && typeof rawOtp.ipLimits === 'object' ? rawOtp.ipLimits : {},
+        dailyCounter:
+          rawOtp.dailyCounter && typeof rawOtp.dailyCounter.dateKey === 'string'
+            ? rawOtp.dailyCounter
+            : { dateKey: todayDateKey(), count: 0 },
+      };
+    } catch {
+      serverOtpState = createEmptyOtpState();
+    }
+  } else {
+    serverOtpState = createEmptyOtpState();
   }
   if (fs.existsSync(META_FILE)) {
     try {
@@ -777,6 +838,19 @@ async function ensurePgStateLoaded(forceCheck = true): Promise<void> {
         if (bundle.integrations && typeof bundle.integrations === 'object') {
           serverIntegrations = bundle.integrations as Record<string, HospitalIntegrationSecretRecord>;
         }
+        if (bundle.otp_state && typeof bundle.otp_state === 'object') {
+          const rawOtp = bundle.otp_state as Partial<OtpStateStore>;
+          serverOtpState = {
+            version: 1,
+            challenges: Array.isArray(rawOtp.challenges) ? rawOtp.challenges : [],
+            mobileLimits: rawOtp.mobileLimits && typeof rawOtp.mobileLimits === 'object' ? rawOtp.mobileLimits : {},
+            ipLimits: rawOtp.ipLimits && typeof rawOtp.ipLimits === 'object' ? rawOtp.ipLimits : {},
+            dailyCounter:
+              rawOtp.dailyCounter && typeof rawOtp.dailyCounter.dateKey === 'string'
+                ? rawOtp.dailyCounter
+                : { dateKey: todayDateKey(), count: 0 },
+          };
+        }
         const m = (bundle.meta || {}) as Partial<ServerMeta>;
         serverMeta = {
           revision: typeof m.revision === 'number' ? m.revision : 1,
@@ -825,6 +899,19 @@ async function ensurePgStateLoaded(forceCheck = true): Promise<void> {
           serverCreds = (bundle.creds || {}) as Record<string, ServerCredEntry>;
           if (bundle.integrations && typeof bundle.integrations === 'object') {
             serverIntegrations = bundle.integrations as Record<string, HospitalIntegrationSecretRecord>;
+          }
+          if (bundle.otp_state && typeof bundle.otp_state === 'object') {
+            const rawOtp = bundle.otp_state as Partial<OtpStateStore>;
+            serverOtpState = {
+              version: 1,
+              challenges: Array.isArray(rawOtp.challenges) ? rawOtp.challenges : [],
+              mobileLimits: rawOtp.mobileLimits && typeof rawOtp.mobileLimits === 'object' ? rawOtp.mobileLimits : {},
+              ipLimits: rawOtp.ipLimits && typeof rawOtp.ipLimits === 'object' ? rawOtp.ipLimits : {},
+              dailyCounter:
+                rawOtp.dailyCounter && typeof rawOtp.dailyCounter.dateKey === 'string'
+                  ? rawOtp.dailyCounter
+                  : { dateKey: todayDateKey(), count: 0 },
+            };
           }
           const m = (bundle.meta || {}) as Partial<ServerMeta>;
           serverMeta = {
@@ -944,7 +1031,36 @@ function extractAuthClaims(req: Request, allowQueryToken = false): AuthClaims | 
   if (!token) return null;
   const parsed = verifyToken(token);
   if (!parsed || typeof parsed.sub !== 'string') return null;
-  if (parsed.kind === 'guest_consult') return null;
+  if (parsed.kind === 'guest_consult' || parsed.kind === 'patient_select') return null;
+
+  // Dedicated patient OTP sessions are validated against the live patient record (never elevated to staff/super_admin)
+  if (parsed.kind === 'patient_otp') {
+    const patientId = typeof parsed.patientId === 'string' ? parsed.patientId : parsed.sub;
+    const tenantId = String(parsed.tenantId || '');
+    const hospitalId = String(parsed.hospitalId || '');
+    const livePatient = (serverDb.patients || []).find(
+      (p) =>
+        p.id === patientId &&
+        p.tenantId === tenantId &&
+        p.hospitalId === hospitalId &&
+        p.deletedAt === null &&
+        !p.mergedIntoPatientId
+    );
+    if (!livePatient) return null;
+    return {
+      sub: parsed.sub,
+      email: typeof parsed.email === 'string' ? parsed.email : livePatient.email || `${livePatient.uhid}@portal.taqvion.in`,
+      tenantId: livePatient.tenantId,
+      hospitalId: livePatient.hospitalId,
+      isSuperAdmin: false,
+      isPatientPortal: true,
+      patientId: livePatient.id,
+      patientMobile: livePatient.mobile,
+      jti: typeof parsed.jti === 'string' ? parsed.jti : undefined,
+      exp: typeof parsed.exp === 'number' ? parsed.exp : undefined,
+    };
+  }
+
   // Always re-verify active user and genuine founder super_admin status against server DB
   const liveUser = (serverDb.users || []).find((u) => u.id === parsed.sub && u.deletedAt === null);
   if (!liveUser || !liveUser.isActive) return null;
@@ -957,6 +1073,81 @@ function extractAuthClaims(req: Request, allowQueryToken = false): AuthClaims | 
     jti: typeof parsed.jti === 'string' ? parsed.jti : undefined,
     exp: typeof parsed.exp === 'number' ? parsed.exp : undefined,
   };
+}
+
+function filterDbForPatientSession(db: HmsDatabase, claims: AuthClaims): HmsDatabase {
+  const sanitized = sanitizeDbForClient(db);
+  const tid = claims.tenantId;
+  const mobile = claims.patientMobile || '';
+  const selfPatient = (sanitized.patients || []).find(
+    (p) => p.id === claims.patientId && p.tenantId === tid && p.deletedAt === null && !p.mergedIntoPatientId
+  );
+  const allowedPatients = selfPatient
+    ? (sanitized.patients || []).filter(
+        (p) =>
+          p.tenantId === tid &&
+          p.deletedAt === null &&
+          !p.mergedIntoPatientId &&
+          (p.id === selfPatient.id || (mobile && p.mobile === mobile))
+      )
+    : [];
+  const allowedPatientIds = new Set(allowedPatients.map((p) => p.id));
+
+  const out: Record<string, unknown> = {
+    schemaVersion: sanitized.schemaVersion,
+    auditSequence: sanitized.auditSequence,
+    otpChallenges: [],
+    tenants: (sanitized.tenants || []).filter((t) => t.id === tid && t.deletedAt === null),
+    hospitals: (sanitized.hospitals || []).filter((h) => h.tenantId === tid && h.deletedAt === null),
+    branches: (sanitized.branches || []).filter((b) => b.tenantId === tid && b.deletedAt === null),
+    departments: (sanitized.departments || []).filter((d) => d.tenantId === tid && d.deletedAt === null),
+    roles: (sanitized.roles || []).filter((r) => r.tenantId === tid && r.code === 'patient_portal' && r.deletedAt === null),
+    users: (sanitized.users || [])
+      .filter((u) => u.id === claims.sub && u.tenantId === tid && u.deletedAt === null)
+      .map((u) => ({ ...u, passwordDemo: '__SERVER_MANAGED__', isSuperAdmin: false })),
+    memberships: (sanitized.memberships || []).filter((m) => m.userId === claims.sub && m.tenantId === tid && m.deletedAt === null),
+    patients: allowedPatients,
+    doctorSchedules: (sanitized.doctorSchedules || []).filter((s) => s.tenantId === tid && s.deletedAt === null),
+    doctorLeaves: (sanitized.doctorLeaves || []).filter((l) => l.tenantId === tid && l.deletedAt === null),
+    appointments: (sanitized.appointments || []).filter((a) => a.tenantId === tid && allowedPatientIds.has(a.patientId) && a.deletedAt === null),
+    queueTokens: (sanitized.queueTokens || []).filter((q) => q.tenantId === tid && allowedPatientIds.has(q.patientId) && q.deletedAt === null),
+    labReportVersions: (sanitized.labReportVersions || []).filter(
+      (r) => r.tenantId === tid && allowedPatientIds.has(r.patientId) && r.status === 'released' && r.deletedAt === null
+    ),
+    radOrders: (sanitized.radOrders || []).filter(
+      (r) => r.tenantId === tid && allowedPatientIds.has(r.patientId) && r.status === 'final' && r.deletedAt === null
+    ),
+    prescriptions: (sanitized.prescriptions || []).filter(
+      (rx) => rx.tenantId === tid && allowedPatientIds.has(rx.patientId) && rx.status === 'signed' && rx.deletedAt === null
+    ),
+    dischargeSummaries: (sanitized.dischargeSummaries || []).filter(
+      (ds) => ds.tenantId === tid && allowedPatientIds.has(ds.patientId) && ds.status === 'signed' && ds.deletedAt === null
+    ),
+    billingDocuments: (sanitized.billingDocuments || []).filter(
+      (b) => b.tenantId === tid && allowedPatientIds.has(b.patientId) && b.deletedAt === null
+    ),
+    paymentRecords: (sanitized.paymentRecords || []).filter(
+      (p) => p.tenantId === tid && allowedPatientIds.has(p.patientId) && p.deletedAt === null
+    ),
+    consents: (sanitized.consents || []).filter(
+      (c) => c.tenantId === tid && allowedPatientIds.has(c.patientId) && c.deletedAt === null
+    ),
+    grievanceTickets: (sanitized.grievanceTickets || []).filter(
+      (g) => g.tenantId === tid && g.patientId && allowedPatientIds.has(g.patientId) && g.deletedAt === null
+    ),
+    patientPortalPrefs: (sanitized.patientPortalPrefs || []).filter((pr) => allowedPatientIds.has(pr.patientId)),
+    teleconsultSessions: (sanitized.teleconsultSessions || []).filter(
+      (tc) => tc.tenantId === tid && allowedPatientIds.has(tc.patientId) && tc.deletedAt === null
+    ),
+    auditEvents: [],
+  };
+
+  for (const [key, val] of Object.entries(sanitized)) {
+    if (!(key in out) && Array.isArray(val)) {
+      out[key] = [];
+    }
+  }
+  return out as unknown as HmsDatabase;
 }
 
 function requireAuth(req: Request, res: Response, allowQueryToken = false): AuthClaims | null {
@@ -1202,12 +1393,39 @@ export async function createApiApp(): Promise<express.Express> {
   }
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '25mb' }));
+  app.use(
+    express.json({
+      limit: '25mb',
+      verify: (req, _res, buf) => {
+        if (buf && buf.length > 0 && String(req.url || '').includes('/webhooks/sms/')) {
+          (req as Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+        }
+      },
+    })
+  );
 
-  // Basic security headers for every response
-  app.use((_req, res, next) => {
+  // Basic security headers + restricted CORS allowlist (never wildcard on authenticated routes)
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const allowedOrigins = normalizeEnvValue(process.env.FRONTEND_URL)
+      .split(',')
+      .map((s) => s.trim().replace(/\/+$/, ''))
+      .filter(Boolean);
+    const appUrl = normalizeEnvValue(process.env.APP_URL).replace(/\/+$/, '');
+    if (appUrl && !allowedOrigins.includes(appUrl)) allowedOrigins.push(appUrl);
+    if (origin && allowedOrigins.includes(origin.replace(/\/+$/, ''))) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Client-Id,X-Requested-With');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
     next();
   });
 
@@ -1947,11 +2165,749 @@ export async function createApiApp(): Promise<express.Express> {
       res.json({ ok: true });
     });
 
+    // =========================================================================
+    // PATIENT PORTAL REAL SMS OTP AUTHENTICATION
+    // (MSG91 / Fast2SMS / Twilio Verify / non-production dev mock)
+    // =========================================================================
+
+    const getClientIpKey = (req: Request): string => {
+      const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+      const ip = forwarded || req.ip || req.socket?.remoteAddress || 'unknown';
+      return hashIdentifier(`ip:${ip}`, getOtpHashSecret());
+    };
+
+    const findEligiblePatientsByMobile = (mobile10: string) =>
+      (serverDb.patients || []).filter(
+        (p) =>
+          p.deletedAt === null &&
+          !p.mergedIntoPatientId &&
+          normalizeIndianMobile(p.mobile).mobile10 === mobile10
+      );
+
+    const buildPatientPortalSessionPayload = (patient: HmsDatabase['patients'][number]) => {
+      const portalRole = (serverDb.roles || []).find(
+        (r) => r.tenantId === patient.tenantId && r.code === 'patient_portal' && r.deletedAt === null
+      );
+      if (!portalRole) {
+        return null;
+      }
+      const patMobile10 = normalizeIndianMobile(patient.mobile).mobile10;
+      const linkedUser = (serverDb.users || []).find(
+        (u) =>
+          u.tenantId === patient.tenantId &&
+          u.deletedAt === null &&
+          u.isActive &&
+          !u.isSuperAdmin &&
+          normalizeIndianMobile(u.mobile).mobile10 === patMobile10
+      );
+      const userEmail = linkedUser?.email ?? patient.email ?? `${patient.uhid}@portal.taqvion.in`;
+      const subjectId = patient.id;
+      const { token, exp } = signToken({
+        kind: 'patient_otp',
+        sub: subjectId,
+        patientId: patient.id,
+        email: userEmail,
+        tenantId: patient.tenantId,
+        hospitalId: patient.hospitalId,
+        isSuperAdmin: false,
+      });
+      const tenant = (serverDb.tenants || []).find((t) => t.id === patient.tenantId);
+      const hospital = (serverDb.hospitals || []).find((h) => h.id === patient.hospitalId);
+      const ts = new Date().toISOString();
+      const session = {
+        userId: subjectId,
+        userName: `${patient.fullName} (Portal)`,
+        userEmail,
+        tenantId: patient.tenantId,
+        hospitalId: patient.hospitalId,
+        branchId: patient.branchId,
+        allowedBranchIds: [patient.branchId],
+        activeRoleId: portalRole.id,
+        activeRoleCode: portalRole.code,
+        activeRoleName: portalRole.name,
+        availableRoleIds: [portalRole.id],
+        permissions: [...portalRole.permissions],
+        isSuperAdmin: false,
+        loginAt: ts,
+        sessionToken: token,
+        availableHospitals: [
+          {
+            membershipId: `portal-${patient.id}`,
+            tenantId: patient.tenantId,
+            tenantName: tenant?.name ?? patient.tenantId,
+            hospitalId: patient.hospitalId,
+            hospitalName: hospital?.name ?? patient.hospitalId,
+            branchId: patient.branchId,
+            roleIds: [portalRole.id],
+          },
+        ],
+        passwordResetRequired: false,
+      };
+      return { token, exp, session };
+    };
+
+    const handlePatientSendOrResendOtp = async (req: Request, res: Response, isResend: boolean) => {
+      const cfg = loadOtpConfig();
+      const secret = getOtpHashSecret();
+      const ipKey = getClientIpKey(req);
+      const norm = normalizeIndianMobile(req.body?.mobile);
+
+      if (!norm.valid) {
+        safeOtpLog('warn', 'otp_validation_failed', { reason: 'invalid_indian_mobile' });
+        res.status(400).json({
+          code: 'INVALID_MOBILE',
+          message: 'Please enter a valid 10-digit Indian mobile number.',
+        });
+        return;
+      }
+
+      const provider = createSmsProvider(cfg);
+      if (!provider || !provider.isConfigured()) {
+        safeOtpLog('error', 'otp_provider_unconfigured', { provider: cfg.providerName });
+        res.status(503).json({
+          code: 'SMS_UNAVAILABLE',
+          message: 'SMS service is currently unavailable. Please contact the hospital.',
+        });
+        return;
+      }
+
+      const nowMs = Date.now();
+      pruneOtpState(serverOtpState, nowMs);
+
+      const mobileKey = hashIdentifier(`mob:${norm.mobileE164}`, secret);
+      const mobileLast4 = norm.mobile10.slice(-4);
+
+      // Check lockout / cooldown first
+      const existingBucket = serverOtpState.mobileLimits[mobileKey];
+      if (existingBucket?.lockedUntil && existingBucket.lockedUntil > nowMs) {
+        const retryAfterSeconds = Math.max(1, Math.ceil((existingBucket.lockedUntil - nowMs) / 1000));
+        safeOtpLog('warn', 'otp_rate_limited', { mobileLast4, reason: 'locked' });
+        res.status(429).json({
+          code: 'TOO_MANY_ATTEMPTS',
+          message: 'Too many attempts. Please try again later.',
+          retryAfterSeconds,
+        });
+        return;
+      }
+
+      // Enforce per-mobile resend cooldown against latest challenge
+      const latestForMobile = serverOtpState.challenges.find(
+        (c) => c.mobileHash === mobileKey && c.status !== 'provider_failed'
+      );
+      if (latestForMobile) {
+        const elapsedSec = Math.floor((nowMs - (Date.parse(latestForMobile.lastSentAt) || 0)) / 1000);
+        if (elapsedSec < cfg.resendCooldownSeconds) {
+          const retryAfterSeconds = cfg.resendCooldownSeconds - elapsedSec;
+          safeOtpLog('warn', 'otp_resend_cooldown', { mobileLast4, reason: 'cooldown_active' });
+          res.status(429).json({
+            code: 'RESEND_COOLDOWN',
+            message: `Please wait ${retryAfterSeconds} seconds before requesting a new OTP.`,
+            retryAfterSeconds,
+          });
+          return;
+        }
+      }
+
+      // Per-IP and per-mobile sliding-window limits
+      const ipCheck = checkAndRecordRateLimit(
+        serverOtpState.ipLimits,
+        ipKey,
+        cfg.perIpWindowSeconds,
+        cfg.perIpWindowMax,
+        nowMs
+      );
+      if (!ipCheck.allowed) {
+        persistOtpState();
+        safeOtpLog('warn', 'otp_rate_limited', { reason: 'ip_limit' });
+        res.status(429).json({
+          code: 'RATE_LIMITED',
+          message: 'Too many attempts. Please try again later.',
+          retryAfterSeconds: ipCheck.retryAfterSeconds,
+        });
+        return;
+      }
+
+      const mobCheck = checkAndRecordRateLimit(
+        serverOtpState.mobileLimits,
+        mobileKey,
+        cfg.perMobileWindowSeconds,
+        cfg.perMobileWindowMax,
+        nowMs
+      );
+      if (!mobCheck.allowed) {
+        persistOtpState();
+        safeOtpLog('warn', 'otp_rate_limited', { mobileLast4, reason: 'mobile_limit' });
+        res.status(429).json({
+          code: 'RATE_LIMITED',
+          message: 'Too many attempts. Please try again later.',
+          retryAfterSeconds: mobCheck.retryAfterSeconds,
+        });
+        return;
+      }
+
+      // Daily SMS safety cap (SMS pumping protection)
+      if (serverOtpState.dailyCounter.count >= cfg.dailySmsLimit) {
+        persistOtpState();
+        safeOtpLog('error', 'otp_daily_limit_reached', { dailyCount: serverOtpState.dailyCounter.count });
+        res.status(429).json({
+          code: 'DAILY_LIMIT_EXCEEDED',
+          message: 'SMS service is currently unavailable. Please contact the hospital.',
+        });
+        return;
+      }
+
+      // Invalidate any previous pending challenges for this mobile
+      for (const ch of serverOtpState.challenges) {
+        if (ch.mobileHash === mobileKey && ch.status === 'pending') {
+          ch.status = 'invalidated';
+        }
+      }
+
+      const matchedPatients = findEligiblePatientsByMobile(norm.mobile10);
+      const challengeId = `potp-${crypto.randomUUID()}`;
+      const ts = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + cfg.expirySeconds * 1000).toISOString();
+
+      // Anti-enumeration: never send SMS to unregistered numbers and never reveal registration status
+      if (matchedPatients.length === 0) {
+        const decoyChallenge: OtpChallengeRecord = {
+          id: challengeId,
+          mobileHash: mobileKey,
+          mobileLast4,
+          mobileE164: norm.mobileE164,
+          provider: provider.name,
+          providerMode: provider.mode,
+          deliveryStatus: 'pending_provider',
+          tenantId: '',
+          hospitalId: '',
+          patientIds: [],
+          isDecoy: true,
+          status: 'pending',
+          attempts: 0,
+          maxAttempts: cfg.maxAttempts,
+          resendCount: isResend ? (latestForMobile?.resendCount ?? 0) + 1 : 0,
+          createdAt: ts,
+          lastSentAt: ts,
+          expiresAt,
+        };
+        serverOtpState.challenges.unshift(decoyChallenge);
+        persistOtpState();
+        safeOtpLog('info', 'otp_request_received', {
+          challengeId,
+          mobileLast4,
+          isDecoy: true,
+          matchedCount: 0,
+          provider: provider.name,
+        });
+        res.json({
+          ok: true,
+          challengeId,
+          message: 'OTP has been sent to your registered mobile number.',
+          expiresInSeconds: cfg.expirySeconds,
+          resendCooldownSeconds: cfg.resendCooldownSeconds,
+          deliveryStatus: 'accepted_by_provider',
+        });
+        return;
+      }
+
+      const otpCode = provider.mode === 'server_generated' ? generateSecureOtp() : undefined;
+      const otpHash = otpCode ? hashOtpValue(challengeId, norm.mobileE164, otpCode, secret) : undefined;
+
+      const sendResult = await provider.sendOtp({
+        mobileE164: norm.mobileE164,
+        mobile10: norm.mobile10,
+        otpCode,
+        expirySeconds: cfg.expirySeconds,
+      });
+
+      const primary = matchedPatients[0];
+      const record: OtpChallengeRecord = {
+        id: challengeId,
+        mobileHash: mobileKey,
+        mobileLast4,
+        mobileE164: norm.mobileE164,
+        otpHash,
+        provider: provider.name,
+        providerMode: provider.mode,
+        providerRequestId: sendResult.providerRequestId,
+        deliveryStatus: sendResult.deliveryStatus,
+        tenantId: primary.tenantId,
+        hospitalId: primary.hospitalId,
+        patientIds: matchedPatients.map((p) => p.id),
+        isDecoy: false,
+        status: sendResult.accepted ? 'pending' : 'provider_failed',
+        attempts: 0,
+        maxAttempts: cfg.maxAttempts,
+        resendCount: isResend ? (latestForMobile?.resendCount ?? 0) + 1 : 0,
+        createdAt: ts,
+        lastSentAt: ts,
+        expiresAt,
+      };
+      serverOtpState.challenges.unshift(record);
+
+      if (!sendResult.accepted) {
+        persistOtpState();
+        safeOtpLog('error', sendResult.errorCode === 'PROVIDER_TIMEOUT' ? 'otp_provider_timeout' : 'otp_provider_rejected', {
+          challengeId,
+          mobileLast4,
+          provider: provider.name,
+          errorCode: sendResult.errorCode,
+          deliveryStatus: sendResult.deliveryStatus,
+        });
+        res.status(503).json({
+          code: 'SMS_DELIVERY_FAILED',
+          message: 'SMS service is currently unavailable. Please contact the hospital.',
+        });
+        return;
+      }
+
+      serverOtpState.dailyCounter.count += 1;
+      persistOtpState();
+      safeOtpLog('info', 'otp_provider_accepted', {
+        challengeId,
+        mobileLast4,
+        provider: provider.name,
+        tenantId: primary.tenantId,
+        hospitalId: primary.hospitalId,
+        matchedCount: matchedPatients.length,
+        expirySeconds: cfg.expirySeconds,
+        deliveryStatus: 'accepted_by_provider',
+      });
+
+      // NEVER return the OTP code, patient name, or UHID before verification
+      res.json({
+        ok: true,
+        challengeId,
+        message: 'OTP has been sent to your registered mobile number.',
+        expiresInSeconds: cfg.expirySeconds,
+        resendCooldownSeconds: cfg.resendCooldownSeconds,
+        deliveryStatus: 'accepted_by_provider',
+      });
+    };
+
+    app.post('/api/v1/auth/patient/send-otp', async (req, res) => {
+      await handlePatientSendOrResendOtp(req, res, false);
+    });
+
+    app.post('/api/v1/auth/patient/resend-otp', async (req, res) => {
+      await handlePatientSendOrResendOtp(req, res, true);
+    });
+
+    app.post('/api/v1/auth/patient/verify-otp', async (req, res) => {
+      const secret = getOtpHashSecret();
+      const nowMs = Date.now();
+      pruneOtpState(serverOtpState, nowMs);
+
+      // Step B (for shared/duplicate mobile numbers): finalize patient selection with signed selectionToken
+      const selectionToken = typeof req.body?.selectionToken === 'string' ? req.body.selectionToken.trim() : '';
+      const selectedPatientId = typeof req.body?.patientId === 'string' ? req.body.patientId.trim() : '';
+      if (selectionToken && selectedPatientId) {
+        const selClaims = verifyToken(selectionToken);
+        if (
+          !selClaims ||
+          selClaims.kind !== 'patient_select' ||
+          typeof selClaims.jti !== 'string' ||
+          !Array.isArray(selClaims.allowedPatientIds)
+        ) {
+          res.status(401).json({
+            code: 'INVALID_SELECTION_TOKEN',
+            message: 'Your verification session has expired. Please request a new OTP.',
+          });
+          return;
+        }
+        const allowedIds = selClaims.allowedPatientIds.map((x) => String(x));
+        if (!allowedIds.includes(selectedPatientId)) {
+          res.status(403).json({
+            code: 'FORBIDDEN',
+            message: 'You are not authorized to open this patient profile.',
+          });
+          return;
+        }
+        const patient = (serverDb.patients || []).find(
+          (p) => p.id === selectedPatientId && p.deletedAt === null && !p.mergedIntoPatientId
+        );
+        if (!patient) {
+          res.status(404).json({ code: 'PATIENT_NOT_FOUND', message: 'Patient profile not found.' });
+          return;
+        }
+        const built = buildPatientPortalSessionPayload(patient);
+        if (!built) {
+          res.status(403).json({
+            code: 'ROLE_MISSING',
+            message: 'Patient Portal is not configured for this hospital.',
+          });
+          return;
+        }
+        revokedTokenJtis.add(selClaims.jti);
+        appendServerAudit(
+          {
+            userId: built.session.userId,
+            userName: patient.fullName,
+            actorRole: 'Patient Portal',
+            tenantId: patient.tenantId,
+            hospitalId: patient.hospitalId,
+            branchId: patient.branchId,
+          },
+          'login',
+          'patient_portal',
+          patient.id,
+          'Patient Portal SMS OTP login verified (profile selected)'
+        );
+        writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
+        safeOtpLog('info', 'otp_session_created', {
+          tenantId: patient.tenantId,
+          hospitalId: patient.hospitalId,
+        });
+        res.json({
+          ok: true,
+          message: 'Verification successful. Opening your Patient Portal.',
+          accessToken: built.token,
+          expiresAt: new Date(built.exp * 1000).toISOString(),
+          session: built.session,
+        });
+        return;
+      }
+
+      // Step A: verify 6-digit OTP against server challenge
+      const norm = normalizeIndianMobile(req.body?.mobile);
+      const otpCode = String(req.body?.otp || req.body?.otpCode || '').trim();
+      const challengeId = typeof req.body?.challengeId === 'string' ? req.body.challengeId.trim() : '';
+
+      if (!norm.valid) {
+        res.status(400).json({
+          code: 'INVALID_MOBILE',
+          message: 'Please enter a valid 10-digit Indian mobile number.',
+        });
+        return;
+      }
+      if (!/^\d{6}$/.test(otpCode)) {
+        res.status(400).json({
+          code: 'INVALID_OTP_FORMAT',
+          message: 'The OTP entered is incorrect. Please try again.',
+        });
+        return;
+      }
+
+      const cfg = loadOtpConfig();
+      const mobileKey = hashIdentifier(`mob:${norm.mobileE164}`, secret);
+      const mobileLast4 = norm.mobile10.slice(-4);
+      const bucket = serverOtpState.mobileLimits[mobileKey];
+      if (bucket?.lockedUntil && bucket.lockedUntil > nowMs) {
+        safeOtpLog('warn', 'otp_rate_limited', { mobileLast4, reason: 'locked_verify' });
+        res.status(429).json({
+          code: 'TOO_MANY_ATTEMPTS',
+          message: 'Too many attempts. Please try again later.',
+        });
+        return;
+      }
+
+      const challenge = serverOtpState.challenges.find((c) => {
+        if (challengeId && c.id !== challengeId) return false;
+        return c.mobileHash === mobileKey && c.status !== 'invalidated' && c.status !== 'provider_failed';
+      });
+
+      if (!challenge) {
+        safeOtpLog('warn', 'otp_verify_failed', { mobileLast4, reason: 'no_challenge' });
+        res.status(400).json({
+          code: 'OTP_EXPIRED',
+          message: 'Your OTP has expired. Please request a new OTP.',
+        });
+        return;
+      }
+
+      if (challenge.status === 'consumed' || challenge.status === 'consuming') {
+        safeOtpLog('warn', 'otp_verify_failed', { challengeId: challenge.id, mobileLast4, reason: 'already_consumed' });
+        res.status(400).json({
+          code: 'OTP_ALREADY_USED',
+          message: 'Your OTP has expired. Please request a new OTP.',
+        });
+        return;
+      }
+
+      if (challenge.status === 'locked' || challenge.attempts >= challenge.maxAttempts) {
+        challenge.status = 'locked';
+        serverOtpState.mobileLimits[mobileKey] = {
+          timestamps: bucket?.timestamps || [],
+          lockedUntil: nowMs + cfg.lockoutSeconds * 1000,
+        };
+        persistOtpState();
+        safeOtpLog('warn', 'otp_rate_limited', { challengeId: challenge.id, mobileLast4, reason: 'max_attempts' });
+        res.status(429).json({
+          code: 'TOO_MANY_ATTEMPTS',
+          message: 'Too many attempts. Please try again later.',
+        });
+        return;
+      }
+
+      if ((Date.parse(challenge.expiresAt) || 0) < nowMs) {
+        challenge.status = 'expired';
+        persistOtpState();
+        safeOtpLog('info', 'otp_expired', { challengeId: challenge.id, mobileLast4 });
+        res.status(400).json({
+          code: 'OTP_EXPIRED',
+          message: 'Your OTP has expired. Please request a new OTP.',
+        });
+        return;
+      }
+
+      // Atomic consumption guard prevents concurrent verification race conditions
+      challenge.status = 'consuming';
+
+      let verified = false;
+      let providerExpired = false;
+      if (challenge.isDecoy) {
+        verified = false;
+      } else if (challenge.providerMode === 'provider_managed') {
+        const provider = createSmsProvider(cfg);
+        if (!provider?.verifyOtp) {
+          challenge.status = 'pending';
+          persistOtpState();
+          res.status(503).json({
+            code: 'SMS_UNAVAILABLE',
+            message: 'SMS service is currently unavailable. Please contact the hospital.',
+          });
+          return;
+        }
+        const check = await provider.verifyOtp({ mobileE164: norm.mobileE164, otpCode });
+        verified = check.verified;
+        providerExpired = check.reason === 'expired';
+      } else {
+        const candidateHash = hashOtpValue(challenge.id, norm.mobileE164, otpCode, secret);
+        verified = Boolean(challenge.otpHash && timingSafeEqualHex(candidateHash, challenge.otpHash));
+      }
+
+      if (!verified) {
+        if (providerExpired) {
+          challenge.status = 'expired';
+          persistOtpState();
+          res.status(400).json({
+            code: 'OTP_EXPIRED',
+            message: 'Your OTP has expired. Please request a new OTP.',
+          });
+          return;
+        }
+        challenge.attempts += 1;
+        if (challenge.attempts >= challenge.maxAttempts) {
+          challenge.status = 'locked';
+          serverOtpState.mobileLimits[mobileKey] = {
+            timestamps: bucket?.timestamps || [],
+            lockedUntil: nowMs + cfg.lockoutSeconds * 1000,
+          };
+          persistOtpState();
+          safeOtpLog('warn', 'otp_verify_failed', { challengeId: challenge.id, mobileLast4, attempts: challenge.attempts, reason: 'locked' });
+          res.status(429).json({
+            code: 'TOO_MANY_ATTEMPTS',
+            message: 'Too many attempts. Please try again later.',
+          });
+          return;
+        }
+        challenge.status = 'pending';
+        persistOtpState();
+        safeOtpLog('warn', 'otp_verify_failed', { challengeId: challenge.id, mobileLast4, attempts: challenge.attempts, reason: 'incorrect' });
+        res.status(401).json({
+          code: 'INVALID_OTP',
+          message: 'The OTP entered is incorrect. Please try again.',
+        });
+        return;
+      }
+
+      // OTP verified — consume immediately (one-time use) and clear lockout history
+      challenge.status = 'consumed';
+      challenge.consumedAt = new Date(nowMs).toISOString();
+      challenge.otpHash = undefined;
+      if (serverOtpState.mobileLimits[mobileKey]) {
+        delete serverOtpState.mobileLimits[mobileKey].lockedUntil;
+      }
+      persistOtpState();
+
+      const matchedPatients = challenge.patientIds
+        .map((id) =>
+          (serverDb.patients || []).find(
+            (p) => p.id === id && p.deletedAt === null && !p.mergedIntoPatientId
+          )
+        )
+        .filter((p): p is NonNullable<typeof p> => Boolean(p));
+
+      if (matchedPatients.length === 0) {
+        res.status(401).json({
+          code: 'INVALID_OTP',
+          message: 'The OTP entered is incorrect. Please try again.',
+        });
+        return;
+      }
+
+      safeOtpLog('info', 'otp_verified', {
+        challengeId: challenge.id,
+        mobileLast4,
+        matchedCount: matchedPatients.length,
+        provider: challenge.provider,
+      });
+
+      // Safe multi-patient selection when multiple records share the same mobile number
+      if (matchedPatients.length > 1) {
+        const { token: selToken, exp: selExp } = signToken({
+          kind: 'patient_select',
+          sub: challenge.id,
+          mobileE164: norm.mobileE164,
+          allowedPatientIds: matchedPatients.map((p) => p.id),
+          exp: Math.floor(Date.now() / 1000) + 300,
+        });
+        const profiles = matchedPatients.map((p) => {
+          const hosp = (serverDb.hospitals || []).find((h) => h.id === p.hospitalId);
+          return {
+            patientId: p.id,
+            fullName: p.fullName,
+            uhid: p.uhid,
+            ageYears: p.ageYears,
+            relationLabel: p.ageYears < 18 ? 'Minor / Dependent' : 'Patient',
+            hospitalName: hosp?.name ?? 'Hospital',
+          };
+        });
+        res.json({
+          ok: true,
+          requiresSelection: true,
+          selectionToken: selToken,
+          expiresAt: new Date(selExp * 1000).toISOString(),
+          message: 'Verification successful. Please select the patient profile to open.',
+          profiles,
+        });
+        return;
+      }
+
+      const patient = matchedPatients[0];
+      const built = buildPatientPortalSessionPayload(patient);
+      if (!built) {
+        res.status(403).json({
+          code: 'ROLE_MISSING',
+          message: 'Patient Portal is not configured for this hospital.',
+        });
+        return;
+      }
+
+      appendServerAudit(
+        {
+          userId: built.session.userId,
+          userName: patient.fullName,
+          actorRole: 'Patient Portal',
+          tenantId: patient.tenantId,
+          hospitalId: patient.hospitalId,
+          branchId: patient.branchId,
+        },
+        'login',
+        'patient_portal',
+        patient.id,
+        'Patient Portal SMS OTP login verified'
+      );
+      writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
+      safeOtpLog('info', 'otp_session_created', {
+        challengeId: challenge.id,
+        tenantId: patient.tenantId,
+        hospitalId: patient.hospitalId,
+      });
+
+      res.json({
+        ok: true,
+        message: 'Verification successful. Opening your Patient Portal.',
+        accessToken: built.token,
+        expiresAt: new Date(built.exp * 1000).toISOString(),
+        session: built.session,
+      });
+    });
+
+    app.get('/api/v1/auth/patient/session', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!claims.isPatientPortal || !claims.patientId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Patient Portal session required.' });
+        return;
+      }
+      const patient = (serverDb.patients || []).find(
+        (p) =>
+          p.id === claims.patientId &&
+          p.tenantId === claims.tenantId &&
+          p.deletedAt === null &&
+          !p.mergedIntoPatientId
+      );
+      if (!patient) {
+        res.status(401).json({ code: 'SESSION_INVALID', message: 'Patient profile no longer active.' });
+        return;
+      }
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === patient.hospitalId);
+      res.json({
+        authenticated: true,
+        patientId: patient.id,
+        uhid: patient.uhid,
+        fullName: patient.fullName,
+        tenantId: patient.tenantId,
+        hospitalId: patient.hospitalId,
+        hospitalName: hosp?.name ?? patient.hospitalId,
+        expiresAt: claims.exp ? new Date(claims.exp * 1000).toISOString() : null,
+      });
+    });
+
+    app.post('/api/v1/auth/patient/logout', (req, res) => {
+      const auth = String(req.headers.authorization || '');
+      if (auth.startsWith('Bearer ')) {
+        const claims = verifyToken(auth.slice(7).trim());
+        if (claims && typeof claims.jti === 'string') {
+          revokedTokenJtis.add(claims.jti);
+        }
+      }
+      res.json({ ok: true });
+    });
+
+    app.post('/api/v1/webhooks/sms/delivery', (req, res) => {
+      const cfg = loadOtpConfig();
+      const rawBody = (req as Request & { rawBody?: string }).rawBody ?? JSON.stringify(req.body || {});
+      const sigHeader = String(
+        req.headers['x-sms-signature'] || req.headers['x-webhook-signature'] || ''
+      ).trim();
+      if (!cfg.webhookSecret || !verifyWebhookSignature(rawBody, sigHeader, cfg.webhookSecret)) {
+        safeOtpLog('warn', 'otp_delivery_webhook_rejected', { reason: 'invalid_signature' });
+        res.status(401).json({ code: 'INVALID_SIGNATURE', message: 'Invalid webhook signature.' });
+        return;
+      }
+      const reqId = String(req.body?.request_id || req.body?.requestId || req.body?.sid || '').trim();
+      const rawStatus = String(req.body?.status || req.body?.deliveryStatus || '').trim().toLowerCase();
+      if (!reqId) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Provider request ID required.' });
+        return;
+      }
+      const record = serverOtpState.challenges.find((c) => c.providerRequestId === reqId);
+      if (record) {
+        if (rawStatus === 'delivered' || rawStatus === 'delivrd') {
+          record.deliveryStatus = 'delivered';
+        } else if (rawStatus === 'failed' || rawStatus === 'undelivered' || rawStatus === 'rejected') {
+          record.deliveryStatus = 'failed';
+        }
+        record.deliveryUpdatedAt = new Date().toISOString();
+        persistOtpState();
+        safeOtpLog('info', 'otp_delivery_callback_received', {
+          challengeId: record.id,
+          deliveryStatus: record.deliveryStatus,
+          provider: record.provider,
+        });
+      }
+      res.json({ ok: true });
+    });
+
     app.get('/api/v1/state/snapshot', (req, res) => {
       const claims = requireAuth(req, res);
       if (!claims) return;
-      const allowed = getAllowedTenantsForClaims(claims);
       const backup = getBackupStatusSummary();
+      if (claims.isPatientPortal) {
+        res.json({
+          revision: serverMeta.revision,
+          updatedAt: serverMeta.updatedAt,
+          backend: 'express-transactional-store',
+          lastBackupAt: null,
+          backupCount: 0,
+          lastBackupChecksum: null,
+          db: filterDbForPatientSession(serverDb, claims),
+        });
+        return;
+      }
+      const allowed = getAllowedTenantsForClaims(claims);
       res.json({
         revision: serverMeta.revision,
         updatedAt: serverMeta.updatedAt,
@@ -1966,6 +2922,13 @@ export async function createApiApp(): Promise<express.Express> {
     app.post('/api/v1/state/sync', (req, res) => {
       const claims = requireAuth(req, res);
       if (!claims) return;
+      if (claims.isPatientPortal) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Patient Portal sessions cannot sync full hospital datasets.',
+        });
+        return;
+      }
       const allowed = getAllowedTenantsForClaims(claims);
 
       const mutationId = String(req.body?.clientMutationId || '').trim();

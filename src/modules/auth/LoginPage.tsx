@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
@@ -6,6 +6,11 @@ import { z } from 'zod';
 import { Building2, KeyRound, Lock, ShieldCheck } from 'lucide-react';
 import { api } from '../../api';
 import { integrationsClient, type PublicHospitalSummary } from '../../api/integrationsClient';
+import {
+  isValidIndianMobileClient,
+  normalizeIndianMobileClient,
+  type PatientOtpProfileOption,
+} from '../../api/patientOtpClient';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import { Button, Input } from '../../components/ui';
@@ -36,7 +41,10 @@ export function LoginPage() {
   const loginAsync = useAuthStore((s) => s.loginAsync);
   const demoLoginAsync = useAuthStore((s) => s.demoLoginAsync);
   const setupFounderAsync = useAuthStore((s) => s.setupFounderAsync);
-  const loginPatientOtp = useAuthStore((s) => s.loginPatientOtp);
+  const sendPatientOtpAsync = useAuthStore((s) => s.sendPatientOtpAsync);
+  const resendPatientOtpAsync = useAuthStore((s) => s.resendPatientOtpAsync);
+  const verifyPatientOtpAsync = useAuthStore((s) => s.verifyPatientOtpAsync);
+  const selectPatientProfileAsync = useAuthStore((s) => s.selectPatientProfileAsync);
   const pushToast = useToastStore((s) => s.push);
 
   const [authMode, setAuthMode] = useState<'staff' | 'patient_otp' | 'patient_register' | 'founder_setup'>('staff');
@@ -66,10 +74,30 @@ export function LoginPage() {
   const [backendOffline, setBackendOffline] = useState(false);
   const [backendDiagnostic, setBackendDiagnostic] = useState<string | null>(null);
 
-  // Patient Portal OTP state
+  // Patient Portal real SMS OTP state (no demo OTP codes or pre-verification PII)
   const [otpMobile, setOtpMobile] = useState('');
-  const [otpCode, setOtpCode] = useState('');
-  const [otpChallenge, setOtpChallenge] = useState<{ demoOtpCode: string; patientName: string; uhid: string } | null>(null);
+  const [otpDigits, setOtpDigits] = useState<string[]>(['', '', '', '', '', '']);
+  const [otpChallengeId, setOtpChallengeId] = useState<string | null>(null);
+  const [otpStep, setOtpStep] = useState<'mobile' | 'verify' | 'select_profile'>('mobile');
+  const [otpInfoMessage, setOtpInfoMessage] = useState<string | null>(null);
+  const [otpSending, setOtpSending] = useState(false);
+  const [otpVerifying, setOtpVerifying] = useState(false);
+  const [otpResendSeconds, setOtpResendSeconds] = useState(0);
+  const [otpExpirySeconds, setOtpExpirySeconds] = useState(0);
+  const [otpSelectionToken, setOtpSelectionToken] = useState<string | null>(null);
+  const [otpProfiles, setOtpProfiles] = useState<PatientOtpProfileOption[]>([]);
+  const [otpSelectingPatientId, setOtpSelectingPatientId] = useState<string | null>(null);
+  const otpInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+
+  useEffect(() => {
+    if (otpStep !== 'verify') return;
+    if (otpResendSeconds <= 0 && otpExpirySeconds <= 0) return;
+    const timer = window.setInterval(() => {
+      setOtpResendSeconds((prev) => (prev > 0 ? prev - 1 : 0));
+      setOtpExpirySeconds((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [otpStep, otpResendSeconds > 0, otpExpirySeconds > 0]);
 
   useEffect(() => {
     let active = true;
@@ -234,33 +262,204 @@ export function LoginPage() {
     }
   };
 
-  const handleRequestOtp = () => {
+  const resetPatientOtpFlow = () => {
+    setOtpStep('mobile');
+    setOtpDigits(['', '', '', '', '', '']);
+    setOtpChallengeId(null);
+    setOtpInfoMessage(null);
+    setOtpResendSeconds(0);
+    setOtpExpirySeconds(0);
+    setOtpSelectionToken(null);
+    setOtpProfiles([]);
+    setOtpSelectingPatientId(null);
     setAuthError(null);
+  };
+
+  const handleRequestOtp = async () => {
+    if (otpSending) return;
+    setAuthError(null);
+    setOtpInfoMessage(null);
+    const mobile = normalizeIndianMobileClient(otpMobile);
+    if (!isValidIndianMobileClient(mobile)) {
+      setAuthError('Please enter a valid 10-digit Indian mobile number.');
+      return;
+    }
+    setOtpSending(true);
     try {
-      const res = api.patientPortal.requestDemoOtp(otpMobile.trim());
-      setOtpChallenge(res);
-      pushToast({
-        variant: 'info',
-        title: 'OTP Generated',
-        message: `Verification code sent to registered mobile for ${res.patientName}.`,
-      });
+      const res = await sendPatientOtpAsync(mobile);
+      setOtpMobile(mobile);
+      setOtpChallengeId(res.challengeId ?? null);
+      setOtpDigits(['', '', '', '', '', '']);
+      setOtpInfoMessage(res.message || 'OTP has been sent to your registered mobile number.');
+      setOtpResendSeconds(res.resendCooldownSeconds ?? 60);
+      setOtpExpirySeconds(res.expiresInSeconds ?? 300);
+      setOtpStep('verify');
+      window.setTimeout(() => otpInputRefs.current[0]?.focus(), 30);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'OTP request failed');
+      setAuthError(
+        err instanceof Error
+          ? err.message
+          : 'SMS service is currently unavailable. Please contact the hospital.'
+      );
+    } finally {
+      setOtpSending(false);
     }
   };
 
-  const handleVerifyOtp = () => {
+  const handleResendOtp = async () => {
+    if (otpSending || otpResendSeconds > 0) return;
     setAuthError(null);
+    setOtpInfoMessage(null);
+    const mobile = normalizeIndianMobileClient(otpMobile);
+    if (!isValidIndianMobileClient(mobile)) {
+      setAuthError('Please enter a valid 10-digit Indian mobile number.');
+      return;
+    }
+    setOtpSending(true);
     try {
-      const sess = loginPatientOtp(otpMobile.trim(), otpCode.trim());
+      const res = await resendPatientOtpAsync(mobile);
+      setOtpChallengeId(res.challengeId ?? null);
+      setOtpDigits(['', '', '', '', '', '']);
+      setOtpInfoMessage(res.message || 'OTP has been sent to your registered mobile number.');
+      setOtpResendSeconds(res.resendCooldownSeconds ?? 60);
+      setOtpExpirySeconds(res.expiresInSeconds ?? 300);
+      window.setTimeout(() => otpInputRefs.current[0]?.focus(), 30);
+    } catch (err) {
+      setAuthError(
+        err instanceof Error
+          ? err.message
+          : 'SMS service is currently unavailable. Please contact the hospital.'
+      );
+    } finally {
+      setOtpSending(false);
+    }
+  };
+
+  const handleOtpDigitChange = (index: number, raw: string) => {
+    const digitsOnly = raw.replace(/\D/g, '');
+    if (!digitsOnly) {
+      setOtpDigits((prev) => {
+        const next = [...prev];
+        next[index] = '';
+        return next;
+      });
+      return;
+    }
+    setAuthError(null);
+    if (digitsOnly.length > 1) {
+      const pasted = digitsOnly.slice(0, 6).split('');
+      setOtpDigits((prev) => {
+        const next = [...prev];
+        for (let i = 0; i < 6; i += 1) {
+          next[i] = pasted[i] ?? '';
+        }
+        return next;
+      });
+      const focusIdx = Math.min(pasted.length, 5);
+      window.setTimeout(() => otpInputRefs.current[focusIdx]?.focus(), 0);
+      return;
+    }
+    setOtpDigits((prev) => {
+      const next = [...prev];
+      next[index] = digitsOnly;
+      return next;
+    });
+    if (index < 5) {
+      otpInputRefs.current[index + 1]?.focus();
+    }
+  };
+
+  const handleOtpKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Backspace' && !otpDigits[index] && index > 0) {
+      otpInputRefs.current[index - 1]?.focus();
+    } else if (e.key === 'ArrowLeft' && index > 0) {
+      e.preventDefault();
+      otpInputRefs.current[index - 1]?.focus();
+    } else if (e.key === 'ArrowRight' && index < 5) {
+      e.preventDefault();
+      otpInputRefs.current[index + 1]?.focus();
+    } else if (e.key === 'Enter' && otpDigits.join('').length === 6) {
+      e.preventDefault();
+      void handleVerifyOtp();
+    }
+  };
+
+  const handleOtpPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const text = e.clipboardData.getData('text').replace(/\D/g, '').slice(0, 6);
+    if (!text) return;
+    e.preventDefault();
+    setAuthError(null);
+    setOtpDigits(Array.from({ length: 6 }, (_, i) => text[i] ?? ''));
+    const focusIdx = Math.min(text.length, 5);
+    window.setTimeout(() => otpInputRefs.current[focusIdx]?.focus(), 0);
+  };
+
+  const handleVerifyOtp = async () => {
+    if (otpVerifying) return;
+    setAuthError(null);
+    const code = otpDigits.join('');
+    if (!/^\d{6}$/.test(code)) {
+      setAuthError('The OTP entered is incorrect. Please try again.');
+      return;
+    }
+    setOtpVerifying(true);
+    try {
+      const result = await verifyPatientOtpAsync({
+        mobile: normalizeIndianMobileClient(otpMobile),
+        otp: code,
+        challengeId: otpChallengeId ?? undefined,
+      });
+      if (result.requiresSelection) {
+        setOtpSelectionToken(result.selectionToken);
+        setOtpProfiles(result.profiles);
+        setOtpInfoMessage(result.message);
+        setOtpStep('select_profile');
+        return;
+      }
       pushToast({
         variant: 'success',
-        title: `Welcome, ${sess.userName}`,
-        message: 'Signed in to Patient Portal',
+        title: `Welcome, ${result.session.userName}`,
+        message: result.message || 'Verification successful. Opening your Patient Portal.',
       });
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'OTP verification failed');
+      setAuthError(
+        err instanceof Error ? err.message : 'The OTP entered is incorrect. Please try again.'
+      );
+    } finally {
+      setOtpVerifying(false);
     }
+  };
+
+  const handleSelectPatientProfile = async (patientId: string) => {
+    if (!otpSelectionToken || otpSelectingPatientId) return;
+    setAuthError(null);
+    setOtpSelectingPatientId(patientId);
+    try {
+      const result = await selectPatientProfileAsync({
+        selectionToken: otpSelectionToken,
+        patientId,
+      });
+      pushToast({
+        variant: 'success',
+        title: `Welcome, ${result.session.userName}`,
+        message: result.message || 'Verification successful. Opening your Patient Portal.',
+      });
+    } catch (err) {
+      setAuthError(
+        err instanceof Error
+          ? err.message
+          : 'Your verification session has expired. Please request a new OTP.'
+      );
+      resetPatientOtpFlow();
+    } finally {
+      setOtpSelectingPatientId(null);
+    }
+  };
+
+  const formatMmSs = (seconds: number) => {
+    const mins = Math.floor(seconds / 60);
+    const secs = seconds % 60;
+    return `${mins}:${secs.toString().padStart(2, '0')}`;
   };
 
   return (
@@ -472,33 +671,178 @@ export function LoginPage() {
 
           {authMode === 'patient_otp' && (
             <div className="mt-5 space-y-4">
-              <Input
-                label="10-Digit Registered Mobile Number"
-                value={otpMobile}
-                onChange={(e) => setOtpMobile(e.target.value)}
-                placeholder="Enter 10-digit mobile number"
-                inputMode="numeric"
-                maxLength={10}
-              />
-              <Button type="button" variant="outline" className="w-full" onClick={handleRequestOtp}>
-                Send OTP
-              </Button>
-              {otpChallenge && (
-                <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900 space-y-2.5">
+              {otpStep === 'mobile' && (
+                <form
+                  className="space-y-4"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleRequestOtp();
+                  }}
+                >
                   <div>
-                    One-time code generated for <strong>{otpChallenge.patientName}</strong> ({otpChallenge.uhid}).
+                    <label
+                      htmlFor="patient-otp-mobile"
+                      className="block text-xs font-semibold text-slate-700 mb-1.5"
+                    >
+                      10-Digit Registered Mobile Number
+                    </label>
+                    <div className="flex rounded-lg border border-slate-300 bg-white overflow-hidden focus-within:border-[#020B2D] focus-within:ring-2 focus-within:ring-[#12D9FF]/30 transition-shadow">
+                      <span
+                        className="inline-flex items-center px-3 bg-slate-50 border-r border-slate-200 text-xs font-semibold text-slate-700 select-none"
+                        aria-hidden="true"
+                      >
+                        +91
+                      </span>
+                      <input
+                        id="patient-otp-mobile"
+                        type="tel"
+                        inputMode="numeric"
+                        autoComplete="tel-national"
+                        maxLength={10}
+                        value={otpMobile}
+                        onChange={(e) => {
+                          setAuthError(null);
+                          setOtpMobile(normalizeIndianMobileClient(e.target.value));
+                        }}
+                        placeholder="Enter 10-digit mobile number"
+                        className="w-full px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                        aria-label="10-digit registered Indian mobile number"
+                        required
+                      />
+                    </div>
                   </div>
-                  <Input
-                    label="Enter 6-Digit OTP"
-                    value={otpCode}
-                    onChange={(e) => setOtpCode(e.target.value)}
-                    placeholder="6-digit OTP"
-                    inputMode="numeric"
-                    maxLength={6}
-                  />
-                  <Button type="button" variant="primary" className="w-full" onClick={handleVerifyOtp}>
-                    Verify &amp; Open Patient Portal
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    className="w-full"
+                    isLoading={otpSending}
+                    disabled={otpSending}
+                  >
+                    {otpSending ? 'Sending OTP...' : 'Send OTP'}
                   </Button>
+                </form>
+              )}
+
+              {otpStep === 'verify' && (
+                <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-4">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="text-xs text-slate-700">
+                      {otpInfoMessage && (
+                        <p className="font-semibold text-emerald-800">{otpInfoMessage}</p>
+                      )}
+                      <p className="mt-1 text-slate-600">
+                        Number: <span className="font-mono font-semibold text-slate-900">+91 {otpMobile}</span>
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={resetPatientOtpFlow}
+                      className="shrink-0 text-[11px] font-semibold text-[#020B2D] underline hover:text-cyan-700 cursor-pointer"
+                    >
+                      Edit mobile number
+                    </button>
+                  </div>
+
+                  <div>
+                    <span className="block text-xs font-semibold text-slate-700 mb-2">
+                      Enter 6-Digit Verification Code
+                    </span>
+                    <div
+                      className="grid grid-cols-6 gap-2"
+                      role="group"
+                      aria-label="6-digit SMS verification code"
+                    >
+                      {otpDigits.map((digit, index) => (
+                        <input
+                          key={index}
+                          ref={(el) => {
+                            otpInputRefs.current[index] = el;
+                          }}
+                          type="text"
+                          inputMode="numeric"
+                          pattern="\d*"
+                          maxLength={6}
+                          autoComplete={index === 0 ? 'one-time-code' : 'off'}
+                          aria-label={`Digit ${index + 1} of 6`}
+                          value={digit}
+                          onChange={(e) => handleOtpDigitChange(index, e.target.value)}
+                          onKeyDown={(e) => handleOtpKeyDown(index, e)}
+                          onPaste={handleOtpPaste}
+                          className="h-11 w-full rounded-lg border border-slate-300 bg-white text-center text-base font-bold font-mono text-[#020B2D] focus:border-[#020B2D] focus:outline-none focus:ring-2 focus:ring-[#12D9FF]/40"
+                        />
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between text-[11px] text-slate-600">
+                    <span>
+                      {otpExpirySeconds > 0
+                        ? `OTP expires in ${formatMmSs(otpExpirySeconds)}`
+                        : 'Your OTP has expired. Please request a new OTP.'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleResendOtp()}
+                      disabled={otpResendSeconds > 0 || otpSending}
+                      className={`font-semibold ${
+                        otpResendSeconds > 0 || otpSending
+                          ? 'text-slate-400 cursor-not-allowed'
+                          : 'text-[#020B2D] underline hover:text-cyan-700 cursor-pointer'
+                      }`}
+                    >
+                      {otpResendSeconds > 0 ? `Resend OTP in ${otpResendSeconds}s` : 'Resend OTP'}
+                    </button>
+                  </div>
+
+                  <Button
+                    type="button"
+                    variant="primary"
+                    className="w-full"
+                    isLoading={otpVerifying}
+                    disabled={otpVerifying || otpDigits.join('').length !== 6}
+                    onClick={() => void handleVerifyOtp()}
+                  >
+                    {otpVerifying ? 'Verifying...' : 'Verify & Open Patient Portal'}
+                  </Button>
+                </div>
+              )}
+
+              {otpStep === 'select_profile' && (
+                <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-3">
+                  <div>
+                    <h3 className="text-xs font-bold text-[#020B2D]">Select Patient Profile</h3>
+                    <p className="mt-0.5 text-[11px] text-slate-600">
+                      {otpInfoMessage || 'Multiple patient profiles are registered with this mobile number.'}
+                    </p>
+                  </div>
+                  <div className="space-y-2">
+                    {otpProfiles.map((profile) => (
+                      <button
+                        key={profile.patientId}
+                        type="button"
+                        disabled={Boolean(otpSelectingPatientId)}
+                        onClick={() => void handleSelectPatientProfile(profile.patientId)}
+                        className="w-full text-left rounded-lg border border-slate-200 bg-white px-3 py-2.5 hover:border-[#020B2D] hover:bg-cyan-50/40 transition-colors cursor-pointer disabled:opacity-60"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-[#020B2D]">{profile.fullName}</span>
+                          <span className="text-[11px] font-medium text-slate-500">
+                            {profile.relationLabel} · {profile.ageYears}y
+                          </span>
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-slate-600">
+                          UHID: <span className="font-mono">{profile.uhid}</span> · {profile.hospitalName}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={resetPatientOtpFlow}
+                    className="w-full text-center text-[11px] font-semibold text-slate-600 underline hover:text-[#020B2D] cursor-pointer"
+                  >
+                    Use a different mobile number
+                  </button>
                 </div>
               )}
             </div>

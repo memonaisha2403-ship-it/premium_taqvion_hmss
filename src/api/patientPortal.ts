@@ -9,29 +9,60 @@ import { recordAudit, requirePermission } from './guard';
 import { nowISO } from '../utils/format';
 import { isScheduleBookable } from './doctorDirectory';
 
+function isProductionRuntime(): boolean {
+  const viteProd =
+    typeof import.meta !== 'undefined' &&
+    Boolean((import.meta as { env?: { PROD?: boolean } }).env?.PROD);
+  const nodeProd =
+    typeof process !== 'undefined' && process.env?.NODE_ENV === 'production';
+  return viteProd || nodeProd;
+}
+
+function last10Digits(raw: string | undefined | null): string {
+  if (!raw) return '';
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length === 12 && digits.startsWith('91')) return digits.slice(2);
+  if (digits.length === 11 && digits.startsWith('0')) return digits.slice(1);
+  return digits.slice(-10);
+}
+
 function resolveFamilyPatients(db: HmsDatabase, session: SessionContext): { primary: Patient; family: Patient[] } {
-  const user = db.users.find((u) => u.id === session.userId && u.deletedAt === null);
-  const directPat = db.patients.find(
+  const directById = db.patients.find(
     (p) =>
       p.tenantId === session.tenantId &&
       p.deletedAt === null &&
       !p.mergedIntoPatientId &&
-      (user ? p.mobile === user.mobile || p.id === 'pat-arogya-1' : p.id === session.userId)
+      p.id === session.userId
   );
+
+  const user = !directById
+    ? db.users.find((u) => u.id === session.userId && u.tenantId === session.tenantId && u.deletedAt === null)
+    : undefined;
+  const userMobile10 = last10Digits(user?.mobile);
+
   const primary =
-    directPat ??
-    db.patients.find((p) => p.tenantId === session.tenantId && p.deletedAt === null && !p.mergedIntoPatientId);
+    directById ??
+    (userMobile10
+      ? db.patients.find(
+          (p) =>
+            p.tenantId === session.tenantId &&
+            p.deletedAt === null &&
+            !p.mergedIntoPatientId &&
+            last10Digits(p.mobile) === userMobile10
+        )
+      : undefined);
 
   if (!primary) {
     throw new NotFoundError('No patient profile linked to this portal session.');
   }
 
+  const primaryMobile10 = last10Digits(primary.mobile);
   const family = db.patients.filter(
     (p) =>
       p.tenantId === session.tenantId &&
       p.deletedAt === null &&
       !p.mergedIntoPatientId &&
-      (p.id === primary.id || p.mobile === primary.mobile)
+      (p.id === primary.id || (Boolean(primaryMobile10) && last10Digits(p.mobile) === primaryMobile10))
   );
 
   return { primary, family };
@@ -66,7 +97,11 @@ function assertPortalPatientAccess(
 }
 
 export const patientPortalApi = {
+  /** @deprecated Disabled in production. Use backend /api/v1/auth/patient/send-otp via patientOtpClient. */
   requestDemoOtp(mobileRaw: string): { challengeId: string; mobile: string; demoOtpCode: string; patientName: string; uhid: string } {
+    if (isProductionRuntime()) {
+      throw new ForbiddenError('SMS service is currently unavailable. Please contact the hospital.');
+    }
     const db = getDb();
     const mobile = mobileRaw.trim();
     if (!/^[6-9]\d{9}$/.test(mobile)) {
@@ -97,7 +132,11 @@ export const patientPortalApi = {
     };
   },
 
+  /** @deprecated Disabled in production. Use backend /api/v1/auth/patient/verify-otp via patientOtpClient. */
   verifyDemoOtpLogin(mobileRaw: string, otpCodeRaw: string): SessionContext {
+    if (isProductionRuntime()) {
+      throw new ForbiddenError('SMS service is currently unavailable. Please contact the hospital.');
+    }
     const db = getDb();
     const mobile = mobileRaw.trim();
     const otp = otpCodeRaw.trim();

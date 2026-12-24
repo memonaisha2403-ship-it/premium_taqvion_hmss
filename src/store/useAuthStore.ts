@@ -5,6 +5,11 @@ import {
   startAuthenticatedCloudSync,
   stopAuthenticatedCloudSync,
 } from '../api/cloudSync';
+import {
+  patientOtpClient,
+  type PatientOtpProfileOption,
+  type PatientOtpSendResponse,
+} from '../api/patientOtpClient';
 import { saveStoredSession } from '../api/store';
 import type { LanguageCode, PermissionCode, SessionContext } from '../types/auth';
 
@@ -18,6 +23,20 @@ interface AuthState {
   setupFounderAsync: (email: string, password: string) => Promise<SessionContext>;
   changePasswordAsync: (currentPassword: string, newPassword: string) => Promise<void>;
   loginPatientOtp: (mobile: string, otpCode: string) => SessionContext;
+  sendPatientOtpAsync: (mobile: string) => Promise<PatientOtpSendResponse>;
+  resendPatientOtpAsync: (mobile: string) => Promise<PatientOtpSendResponse>;
+  verifyPatientOtpAsync: (params: {
+    mobile: string;
+    otp: string;
+    challengeId?: string;
+  }) => Promise<
+    | { requiresSelection: true; selectionToken: string; message: string; profiles: PatientOtpProfileOption[] }
+    | { requiresSelection: false; message: string; session: SessionContext }
+  >;
+  selectPatientProfileAsync: (params: {
+    selectionToken: string;
+    patientId: string;
+  }) => Promise<{ message: string; session: SessionContext }>;
   logout: (reason?: string) => void;
   switchRole: (roleId: string) => void;
   switchBranch: (branchId: string) => void;
@@ -172,17 +191,75 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     return session;
   },
 
+  sendPatientOtpAsync: async (mobile) => {
+    return patientOtpClient.sendOtp(mobile);
+  },
+
+  resendPatientOtpAsync: async (mobile) => {
+    return patientOtpClient.resendOtp(mobile);
+  },
+
+  verifyPatientOtpAsync: async ({ mobile, otp, challengeId }) => {
+    const res = await patientOtpClient.verifyOtp({ mobile, otp, challengeId });
+    if (res.requiresSelection && res.selectionToken && res.profiles) {
+      return {
+        requiresSelection: true,
+        selectionToken: res.selectionToken,
+        message: res.message,
+        profiles: res.profiles,
+      };
+    }
+    if (!res.session) {
+      throw new Error(res.message || 'Verification failed. Please try again.');
+    }
+    const session: SessionContext = {
+      ...res.session,
+      sessionToken: res.accessToken ?? res.session.sessionToken,
+    };
+    saveStoredSession(session);
+    await startAuthenticatedCloudSync(session.sessionToken, { forceOverwrite: true });
+    set({ session });
+    return {
+      requiresSelection: false,
+      message: res.message || 'Verification successful. Opening your Patient Portal.',
+      session,
+    };
+  },
+
+  selectPatientProfileAsync: async ({ selectionToken, patientId }) => {
+    const res = await patientOtpClient.selectProfile({ selectionToken, patientId });
+    if (!res.session) {
+      throw new Error(res.message || 'Verification failed. Please try again.');
+    }
+    const session: SessionContext = {
+      ...res.session,
+      sessionToken: res.accessToken ?? res.session.sessionToken,
+    };
+    saveStoredSession(session);
+    await startAuthenticatedCloudSync(session.sessionToken, { forceOverwrite: true });
+    set({ session });
+    return {
+      message: res.message || 'Verification successful. Opening your Patient Portal.',
+      session,
+    };
+  },
+
   logout: (reason) => {
     const current = get().session;
     const token = current?.sessionToken;
+    const isPatientPortal = current?.activeRoleCode === 'patient_portal';
     api.auth.logout(current, reason);
     if (token && typeof window !== 'undefined' && navigator.onLine) {
-      void flushSyncNow().finally(() => {
-        void fetch('/api/v1/auth/logout', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${token}` },
-        }).catch(() => {});
-      });
+      if (isPatientPortal) {
+        void patientOtpClient.logout(token);
+      } else {
+        void flushSyncNow().finally(() => {
+          void fetch('/api/v1/auth/logout', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` },
+          }).catch(() => {});
+        });
+      }
     }
     stopAuthenticatedCloudSync();
     set({ session: null });

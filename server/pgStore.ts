@@ -7,6 +7,7 @@ export interface PgStateBundle {
   creds: Record<string, unknown>;
   meta: Record<string, unknown>;
   integrations?: Record<string, unknown>;
+  otp_state?: Record<string, unknown>;
 }
 
 function getConnectionString(): string {
@@ -86,13 +87,14 @@ export async function loadPgBundle(): Promise<PgStateBundle | null> {
   if (!isPgEnabled()) return null;
   await ensureSchema();
   const res = await getPool().query<{ key: string; value: unknown }>(
-    `SELECT key, value FROM taqvion_hms_kv WHERE key IN ('db', 'creds', 'meta', 'integrations')`
+    `SELECT key, value FROM taqvion_hms_kv WHERE key IN ('db', 'creds', 'meta', 'integrations', 'otp_state')`
   );
   if (res.rows.length === 0) return null;
   let db: unknown = null;
   let creds: Record<string, unknown> = {};
   let meta: Record<string, unknown> = {};
   let integrations: Record<string, unknown> = {};
+  let otp_state: Record<string, unknown> = {};
   for (const row of res.rows) {
     if (row.key === 'db') db = row.value;
     if (row.key === 'creds' && row.value && typeof row.value === 'object') {
@@ -104,9 +106,12 @@ export async function loadPgBundle(): Promise<PgStateBundle | null> {
     if (row.key === 'integrations' && row.value && typeof row.value === 'object') {
       integrations = row.value as Record<string, unknown>;
     }
+    if (row.key === 'otp_state' && row.value && typeof row.value === 'object') {
+      otp_state = row.value as Record<string, unknown>;
+    }
   }
   if (!db) return null;
-  return { db, creds, meta, integrations };
+  return { db, creds, meta, integrations, otp_state };
 }
 
 export async function loadOrCreatePgSecret(key: string, generatedValue: string): Promise<string> {
@@ -127,7 +132,7 @@ export async function loadOrCreatePgSecret(key: string, generatedValue: string):
 }
 
 export async function savePgEntries(
-  entries: { key: 'db' | 'creds' | 'meta' | 'integrations'; value: unknown }[]
+  entries: { key: 'db' | 'creds' | 'meta' | 'integrations' | 'otp_state'; value: unknown }[]
 ): Promise<void> {
   if (!isPgEnabled() || entries.length === 0) return;
   await ensureSchema();
