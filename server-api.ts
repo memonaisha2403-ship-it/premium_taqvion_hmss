@@ -4574,8 +4574,13 @@ export async function createApiApp(): Promise<express.Express> {
         };
       }
 
-      // Priority 1: Check explicit appointment-specific non-manual provider if already attached
-      if (tc && (tc.videoProvider === 'jitsi' || tc.videoProvider === 'manual' || tc.videoProvider === 'google_meet')) {
+      // Look up assigned-doctor meeting config first so configured/disabled doctor-wise Google Meet
+      // always takes precedence over legacy/stale Jitsi or hospital-wide links (NO silent fallback).
+      const cfg = findDoctorMeetingConfig(params.hospitalId, params.tenantId, effectiveDoctorId, effectiveBranchId);
+
+      // Keep explicit non-manual providers (e.g., Jitsi) working ONLY when no doctor-wise Meet config exists
+      // and the session is not bound to google_meet_manual.
+      if (!cfg && tc && (tc.videoProvider === 'jitsi' || tc.videoProvider === 'manual' || tc.videoProvider === 'google_meet')) {
         if (tc.meetingUrlEncrypted) {
           const decrypted = decryptMeetingUrl(tc.meetingUrlEncrypted, getOtpHashSecret());
           if (decrypted) {
@@ -4593,8 +4598,7 @@ export async function createApiApp(): Promise<express.Express> {
         }
       }
 
-      // Priority 2: Active assigned-doctor meeting configuration (NO implicit hospital-wide fallback!)
-      const cfg = findDoctorMeetingConfig(params.hospitalId, params.tenantId, effectiveDoctorId, effectiveBranchId);
+      // Priority: Assigned-doctor Google Meet configuration (NO implicit hospital-wide or Jitsi fallback!)
       if (!cfg) {
         return {
           ok: false,
@@ -5234,10 +5238,61 @@ export async function createApiApp(): Promise<express.Express> {
         return;
       }
       const ts = new Date().toISOString();
+      const meeting = resolveDoctorMeeting({
+        hospitalId,
+        tenantId: ctx.tenantId,
+        branchId: tc.branchId,
+        doctorId: tc.doctorId,
+        teleconsultId: tc.id,
+        appointmentId: tc.appointmentId,
+        actorRole: 'doctor',
+        actorUserId: claims.sub,
+        actorName: getActorName(claims),
+      });
       tc.status = 'in_consultation';
       tc.doctorJoinedAt = tc.doctorJoinedAt || ts;
       tc.startedAt = tc.startedAt || ts;
-      tc.meetingRoomStatus = 'ready';
+      if (meeting.provider === 'google_meet_manual') {
+        if (meeting.ok && meeting.meetingUrl) {
+          const encryptedLatest = encryptMeetingUrl(meeting.meetingUrl, getOtpHashSecret());
+          tc.videoProvider = 'google_meet_manual';
+          tc.meetingUrl = undefined;
+          tc.meetingUrlEncrypted = encryptedLatest;
+          tc.doctorMeetingConfigId = meeting.configId;
+          tc.meetingProviderStatus = 'created';
+          tc.meetingProviderError = undefined;
+          tc.roomLastError = undefined;
+          tc.meetingRoomStatus = 'ready';
+          // Seamlessly upgrade any existing active opaque patient token for this session to google_meet_manual
+          const hospRec = serverIntegrations[hospitalId];
+          if (hospRec?.consultJoinTokens?.length) {
+            let tokenUpdated = false;
+            const nowMs = Date.now();
+            for (const tok of hospRec.consultJoinTokens) {
+              if (
+                tok.teleconsultId === tc.id &&
+                !tok.revokedAt &&
+                Date.parse(tok.expiresAt) > nowMs &&
+                tok.doctorId === tc.doctorId
+              ) {
+                tok.provider = 'google_meet_manual';
+                tok.encryptedMeetingUrl = encryptedLatest;
+                tok.doctorMeetingConfigId = meeting.configId;
+                tokenUpdated = true;
+              }
+            }
+            if (tokenUpdated) {
+              writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+            }
+          }
+        } else {
+          tc.meetingRoomStatus = meeting.state === 'disabled' ? 'disabled' : 'room_pending';
+          tc.meetingProviderStatus = 'not_configured';
+          tc.meetingProviderError = meeting.message;
+        }
+      } else {
+        tc.meetingRoomStatus = meeting.ok ? 'ready' : 'room_pending';
+      }
       tc.updatedAt = ts;
       tc.version = (tc.version || 1) + 1;
       const appt = (serverDb.appointments || []).find((a) => a.id === tc.appointmentId && a.tenantId === ctx.tenantId);
@@ -5253,17 +5308,6 @@ export async function createApiApp(): Promise<express.Express> {
         `Doctor started consultation and admitted patient for ${tc.roomCode}`
       );
       persistServerState('consultation-start', new Set([ctx.tenantId]), false);
-      const meeting = resolveDoctorMeeting({
-        hospitalId,
-        tenantId: ctx.tenantId,
-        branchId: tc.branchId,
-        doctorId: tc.doctorId,
-        teleconsultId: tc.id,
-        appointmentId: tc.appointmentId,
-        actorRole: 'doctor',
-        actorUserId: claims.sub,
-        actorName: getActorName(claims),
-      });
       res.json({
         ok: true,
         teleconsultId: tc.id,
@@ -5476,18 +5520,36 @@ export async function createApiApp(): Promise<express.Express> {
         });
         return;
       }
+      const existingSessionStatus = tc?.status || linkedAppt?.status;
+      if (
+        existingSessionStatus === 'completed' ||
+        existingSessionStatus === 'cancelled' ||
+        existingSessionStatus === 'no_show'
+      ) {
+        res.status(410).json({
+          code: 'SESSION_CLOSED',
+          message: `Cannot generate or repair a video link for a ${existingSessionStatus.replace('_', ' ')} consultation.`,
+        });
+        return;
+      }
       const assignedDoctorId = tc?.doctorId || linkedAppt?.doctorId || String(req.body?.doctorId || '').trim();
       const assignedBranchId = targetBranchId;
       const doctorManualCfg = assignedDoctorId
         ? findDoctorMeetingConfig(hospitalId, access.tenantId, assignedDoctorId, assignedBranchId)
         : undefined;
+      const explicitProvider = String(req.body?.provider || '').trim() as VideoProviderType | '';
       const envVideoDefault = (process.env.VIDEO_PROVIDER || '').trim().toLowerCase();
-      const requestedProvider = String(
-        req.body?.provider ||
-          rec?.videoProviderMode ||
-          (doctorManualCfg?.isActive ? 'google_meet_manual' : '') ||
-          (['google_meet_manual', 'google_meet', 'jitsi', 'manual', 'webrtc_ready'].includes(envVideoDefault) ? envVideoDefault : 'jitsi')
-      ).trim() as VideoProviderType;
+      // Priority:
+      // 1) Explicit caller provider (e.g. Reception explicitly choosing google_meet_manual)
+      // 2) Assigned doctor's DoctorVideoMeetingConfig (even if disabled — NEVER silently fall back to Jitsi!)
+      // 3) Hospital videoProviderMode setting
+      // 4) Environment VIDEO_PROVIDER default or google_meet_manual
+      const requestedProvider = (
+        explicitProvider ||
+        (doctorManualCfg ? 'google_meet_manual' : '') ||
+        rec?.videoProviderMode ||
+        (['google_meet_manual', 'google_meet', 'jitsi', 'manual', 'webrtc_ready'].includes(envVideoDefault) ? envVideoDefault : 'google_meet_manual')
+      ) as VideoProviderType;
 
       // Duplicate room prevention: reuse an existing valid room for the same teleconsult & provider unless forceRegenerate is requested
       if (!forceRegenerate && requestedProvider !== 'manual' && teleconsultId) {
@@ -5679,69 +5741,123 @@ export async function createApiApp(): Promise<express.Express> {
       }
 
       const encryptedUrl = encryptMeetingUrl(result.meetingUrl, getOtpHashSecret());
-      const opaqueJoinToken = generateOpaqueConsultToken();
-      const tokenHash = crypto.createHash('sha256').update(opaqueJoinToken, 'utf8').digest('hex');
       const origin = getOriginForLinks(req);
-      const consultJoinUrl = `${origin || ''}/consult/join/${opaqueJoinToken}`;
-      const patientJoinUrl = `${origin || ''}/teleconsult/patient/${opaqueJoinToken}`;
-      const doctorJoinPath = `/teleconsult/doctor/${encodeURIComponent(teleconsultId || appointmentId)}`;
       const ts = new Date().toISOString();
       const expiryHours = Math.max(1, Math.min(168, Number(serverIntegrations[hospitalId]?.whatsapp?.consultLinkExpiryHours) || 24));
       const expiresAt = new Date(Date.now() + expiryHours * 60 * 60 * 1000).toISOString();
+      const isManualDoctorMeet = result.provider === 'google_meet_manual';
+      const doctorJoinPath = `/teleconsult/doctor/${encodeURIComponent(teleconsultId || appointmentId)}`;
 
-      // Store hashed opaque join token securely (revoke any previous token for this teleconsult session)
+      // Store hashed opaque join token securely.
+      // When repairing an eligible upcoming session to doctor-wise Google Meet (and the existing opaque token
+      // is still active, unrevoked, unexpired, and belongs to the same teleconsult/hospital/doctor),
+      // preserve that opaque token in-place so already-sent WhatsApp links continue working and now resolve to Google Meet.
       const hospRec = serverIntegrations[hospitalId] || { hospitalId, tenantId: access.tenantId };
       const existingTokens = hospRec.consultJoinTokens || [];
-      for (const tok of existingTokens) {
-        if (teleconsultId && tok.teleconsultId === teleconsultId && !tok.revokedAt) {
-          tok.revokedAt = ts;
+      const existingUrlToken = tc?.consultJoinUrl?.match(/\/(?:consult\/join|teleconsult\/patient)\/([A-Za-z0-9_-]+)/)?.[1] || '';
+      const existingUrlHash = existingUrlToken
+        ? crypto.createHash('sha256').update(existingUrlToken, 'utf8').digest('hex')
+        : '';
+      const nowMsForPreserve = Date.now();
+      const canPreserveToken = Boolean(
+        isManualDoctorMeet &&
+          existingUrlToken &&
+          existingUrlHash &&
+          teleconsultId &&
+          tc &&
+          (tc.status === 'booked' || tc.status === 'patient_waiting' || tc.status === 'in_consultation')
+      );
+      const preservedTok = canPreserveToken
+        ? existingTokens.find(
+            (tok) =>
+              tok.teleconsultId === teleconsultId &&
+              tok.hospitalId === hospitalId &&
+              tok.tenantId === access.tenantId &&
+              tok.doctorId === assignedDoctorId &&
+              !tok.revokedAt &&
+              Date.parse(tok.expiresAt) > nowMsForPreserve &&
+              tok.tokenHash.length === existingUrlHash.length &&
+              crypto.timingSafeEqual(Buffer.from(tok.tokenHash, 'hex'), Buffer.from(existingUrlHash, 'hex'))
+          )
+        : undefined;
+
+      let opaqueJoinToken: string;
+      let tokenPreserved = false;
+      const previousProvider = tc?.videoProvider;
+      if (preservedTok) {
+        opaqueJoinToken = existingUrlToken;
+        tokenPreserved = true;
+        preservedTok.provider = result.provider;
+        preservedTok.encryptedMeetingUrl = encryptedUrl;
+        preservedTok.doctorMeetingConfigId = result.doctorMeetingConfigId;
+        preservedTok.expiresAt = Date.parse(preservedTok.expiresAt) > Date.parse(expiresAt) ? preservedTok.expiresAt : expiresAt;
+        preservedTok.auditEvents = [
+          ...(preservedTok.auditEvents || []).slice(-49),
+          { at: ts, action: 'lookup', reason: 'repaired_to_google_meet_manual' },
+        ];
+      } else {
+        opaqueJoinToken = generateOpaqueConsultToken();
+        const tokenHash = crypto.createHash('sha256').update(opaqueJoinToken, 'utf8').digest('hex');
+        for (const tok of existingTokens) {
+          if (teleconsultId && tok.teleconsultId === teleconsultId && !tok.revokedAt) {
+            tok.revokedAt = ts;
+          }
         }
+        const scheduledDate = tc?.scheduledDate || linkedAppt?.appointmentDate || ts.slice(0, 10);
+        const slotTime = tc?.slotTime || linkedAppt?.slotTime || '09:00';
+        const safePatientName = String(tc?.patientName || linkedAppt?.patientName || req.body?.patientName || 'Patient').trim().slice(0, 80);
+        existingTokens.push({
+          id: `cjt-${crypto.randomUUID().slice(0, 12)}`,
+          tokenHash,
+          tenantId: access.tenantId,
+          hospitalId,
+          branchId: tc?.branchId || linkedAppt?.branchId || '',
+          teleconsultId: teleconsultId || appointmentId || `tc-${crypto.randomUUID().slice(0, 8)}`,
+          appointmentId: appointmentId || tc?.appointmentId || '',
+          patientId: tc?.patientId || linkedAppt?.patientId,
+          patientName: safePatientName,
+          doctorId: assignedDoctorId || tc?.doctorId || linkedAppt?.doctorId,
+          doctorName: tc?.doctorName || linkedAppt?.doctorName || 'Consultant Doctor',
+          departmentName: normalizeDepartmentLabel(tc?.departmentName || linkedAppt?.departmentName || CANONICAL_TELEMEDICINE_LABEL),
+          appointmentCode: tc?.roomCode || (linkedAppt?.id ? linkedAppt.id.slice(-8).toUpperCase() : undefined) || appointmentId || 'CONSULT',
+          appointmentDate: scheduledDate,
+          slotTime,
+          provider: result.provider,
+          encryptedMeetingUrl: encryptedUrl,
+          doctorMeetingConfigId: result.doctorMeetingConfigId,
+          recordingDisabledByDefault: true,
+          expiresAt,
+          createdAt: ts,
+          auditEvents: [],
+        });
       }
-      const scheduledDate = tc?.scheduledDate || linkedAppt?.appointmentDate || ts.slice(0, 10);
-      const slotTime = tc?.slotTime || linkedAppt?.slotTime || '09:00';
-      const safePatientName = String(tc?.patientName || linkedAppt?.patientName || req.body?.patientName || 'Patient').trim().slice(0, 80);
-      existingTokens.push({
-        id: `cjt-${crypto.randomUUID().slice(0, 12)}`,
-        tokenHash,
-        tenantId: access.tenantId,
-        hospitalId,
-        branchId: tc?.branchId || linkedAppt?.branchId || '',
-        teleconsultId: teleconsultId || appointmentId || `tc-${crypto.randomUUID().slice(0, 8)}`,
-        appointmentId: appointmentId || tc?.appointmentId || '',
-        patientId: tc?.patientId || linkedAppt?.patientId,
-        patientName: safePatientName,
-        doctorId: tc?.doctorId || linkedAppt?.doctorId,
-        doctorName: tc?.doctorName || linkedAppt?.doctorName || 'Consultant Doctor',
-        departmentName: normalizeDepartmentLabel(tc?.departmentName || linkedAppt?.departmentName || CANONICAL_TELEMEDICINE_LABEL),
-        appointmentCode: tc?.roomCode || (linkedAppt?.id ? linkedAppt.id.slice(-8).toUpperCase() : undefined) || appointmentId || 'CONSULT',
-        appointmentDate: scheduledDate,
-        slotTime,
-        provider: result.provider,
-        encryptedMeetingUrl: encryptedUrl,
-        doctorMeetingConfigId: result.doctorMeetingConfigId,
-        recordingDisabledByDefault: true,
-        expiresAt,
-        createdAt: ts,
-        auditEvents: [],
-      });
+
+      const consultJoinUrl = tokenPreserved && tc?.consultJoinUrl
+        ? tc.consultJoinUrl
+        : `${origin || ''}/consult/join/${opaqueJoinToken}`;
+      const patientJoinUrl = `${origin || ''}/teleconsult/patient/${opaqueJoinToken}`;
+
       // Keep bounded history per hospital (most recent 500 tokens)
       hospRec.consultJoinTokens = existingTokens.slice(-500);
       serverIntegrations[hospitalId] = hospRec;
       writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
 
-      const isManualDoctorMeet = result.provider === 'google_meet_manual';
       if (tc) {
         tc.videoProvider = result.provider;
         // For reusable doctor-wise Google Meet links, NEVER persist plaintext permanent URL onto client-synced session records
         tc.meetingUrl = isManualDoctorMeet ? undefined : result.meetingUrl;
         tc.meetingUrlEncrypted = encryptedUrl;
         tc.doctorMeetingConfigId = result.doctorMeetingConfigId;
-        tc.meetingRoomStatus = isManualDoctorMeet ? 'waiting_for_doctor' : 'ready';
+        tc.meetingRoomStatus = isManualDoctorMeet
+          ? tc.status === 'in_consultation'
+            ? 'ready'
+            : 'waiting_for_doctor'
+          : 'ready';
         tc.meetingId = result.meetingId;
         tc.calendarEventId = result.calendarEventId;
         tc.consultJoinUrl = consultJoinUrl;
         tc.linkVersion = (tc.linkVersion || 0) + 1;
-        tc.meetingExpiresAt = expiresAt;
+        tc.meetingExpiresAt = preservedTok ? preservedTok.expiresAt : expiresAt;
         tc.meetingCancelledAt = undefined;
         tc.meetingProviderStatus = 'created';
         tc.meetingProviderError = undefined;
@@ -5764,9 +5880,15 @@ export async function createApiApp(): Promise<express.Express> {
         patientJoinUrl,
         doctorJoinPath,
         status: 'READY',
-        roomStatus: isManualDoctorMeet ? 'waiting_for_doctor' : 'ready',
-        expiresAt,
+        roomStatus: isManualDoctorMeet
+          ? tc?.status === 'in_consultation'
+            ? 'ready'
+            : 'waiting_for_doctor'
+          : 'ready',
+        expiresAt: preservedTok ? preservedTok.expiresAt : expiresAt,
         recordingDisabledByDefault: true,
+        tokenPreserved,
+        repairedFromProvider: tokenPreserved && previousProvider && previousProvider !== result.provider ? previousProvider : undefined,
       });
     });
 
@@ -5875,12 +5997,20 @@ export async function createApiApp(): Promise<express.Express> {
         const latestMs = schedMs + 6 * 60 * 60 * 1000;
         // Skip future lock if doctor already started or session is live
         const isLive = tc?.status === 'in_consultation' || tc?.status === 'patient_waiting';
-        if (!isLive && (nowMs < earliestMs || nowMs > latestMs)) {
+        if (!isLive && nowMs < earliestMs) {
+          return {
+            ok: false as const,
+            status: 403,
+            code: 'CONSULT_TOO_EARLY',
+            message: `This consultation link is valid, but joining opens 24 hours before your scheduled appointment (${tok.appointmentDate} ${tok.slotTime}).`,
+          };
+        }
+        if (!isLive && nowMs > latestMs) {
           return {
             ok: false as const,
             status: 403,
             code: 'OUTSIDE_CONSULT_WINDOW',
-            message: `This consultation link is only active near the scheduled time (${tok.appointmentDate} ${tok.slotTime}).`,
+            message: `The joining window for this consultation (${tok.appointmentDate} ${tok.slotTime}) has ended. Please contact hospital reception.`,
           };
         }
       }

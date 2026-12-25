@@ -31,6 +31,74 @@ function providerDisplayName(provider?: string): string {
   return 'Video Consultation';
 }
 
+function getDirectErrorPresentation(code: string | null, hospitalName?: string): {
+  title: string;
+  guidance: string;
+  tone: 'amber' | 'red';
+} {
+  const hosp = hospitalName || 'the hospital';
+  switch (code) {
+    case 'CONSULT_TOO_EARLY':
+      return {
+        title: 'Consultation Not Open Yet',
+        guidance: `Your appointment link is valid and will automatically unlock 24 hours before your scheduled time. Please reopen this same link closer to your consultation.`,
+        tone: 'amber',
+      };
+    case 'OUTSIDE_CONSULT_WINDOW':
+      return {
+        title: 'Joining Window Ended',
+        guidance: `The scheduled joining window for this consultation has passed. Please contact ${hosp} reception to reschedule or request a new link.`,
+        tone: 'amber',
+      };
+    case 'TOKEN_EXPIRED':
+      return {
+        title: 'Consultation Link Expired',
+        guidance: `For security, this link has expired. Please contact ${hosp} reception to receive an updated consultation link.`,
+        tone: 'red',
+      };
+    case 'TOKEN_REVOKED':
+      return {
+        title: 'Consultation Link Replaced or Cancelled',
+        guidance: `This link is no longer active because the appointment was cancelled or a newer link was issued. Please check your latest WhatsApp message or contact ${hosp} reception.`,
+        tone: 'red',
+      };
+    case 'SESSION_CLOSED':
+    case 'APPOINTMENT_CLOSED':
+      return {
+        title: 'Consultation Already Completed or Cancelled',
+        guidance: `This appointment has been closed and can no longer be joined. Please book a new appointment or contact ${hosp} reception for follow-up.`,
+        tone: 'red',
+      };
+    case 'INVALID_JOIN_TOKEN':
+      return {
+        title: 'Invalid Consultation Link',
+        guidance: `This link could not be verified. Please make sure you opened the complete link sent by ${hosp} or request a new link from reception.`,
+        tone: 'red',
+      };
+    case 'DOCTOR_MEETING_UNAVAILABLE':
+    case 'DOCTOR_MEETING_NOT_CONFIGURED':
+    case 'DOCTOR_MEETING_DISABLED':
+      return {
+        title: 'Doctor Google Meet Link Not Configured',
+        guidance: `The assigned doctor's video consultation link is currently unavailable. Please contact ${hosp} reception so they can configure or re-enable the doctor's link.`,
+        tone: 'amber',
+      };
+    case 'FORBIDDEN':
+    case 'UNAUTHORIZED':
+      return {
+        title: 'Access Not Authorized',
+        guidance: `You do not have permission to open this consultation room. Please contact ${hosp} reception for assistance.`,
+        tone: 'red',
+      };
+    default:
+      return {
+        title: 'Consultation Link Unavailable',
+        guidance: `This consultation link is currently unavailable. Please contact ${hosp} reception for assistance.`,
+        tone: 'red',
+      };
+  }
+}
+
 export function GuestConsultRoomPage() {
   const { token: paramToken = '' } = useParams();
   const [searchParams] = useSearchParams();
@@ -48,6 +116,7 @@ export function GuestConsultRoomPage() {
   );
   const [directInfo, setDirectInfo] = useState<DirectConsultInfo | null>(null);
   const [directError, setDirectError] = useState<string | null>(null);
+  const [directErrorCode, setDirectErrorCode] = useState<string | null>(null);
   const [consentChecked, setConsentChecked] = useState(false);
   const [viewerName, setViewerName] = useState('');
   const [unlocking, setUnlocking] = useState(false);
@@ -232,9 +301,14 @@ export function GuestConsultRoomPage() {
       .catch((err) => {
         if (cancelledRef?.cancelled) return;
         const status = (err as { status?: number })?.status;
-        if (status === 404) {
+        const code = (err as { code?: string })?.code || null;
+        const isPatientDirectPath =
+          location.pathname.startsWith('/teleconsult/patient/') ||
+          location.pathname.startsWith('/consult/join/');
+        if (status === 404 && !isPatientDirectPath) {
           setMode('guest_otp');
         } else {
+          setDirectErrorCode(code || (status === 404 ? 'INVALID_JOIN_TOKEN' : null));
           setDirectError(err instanceof Error ? err.message : 'This consultation link is no longer active.');
           setMode('error');
         }
@@ -249,6 +323,7 @@ export function GuestConsultRoomPage() {
     const cancelledRef = { cancelled: false };
     setMode('loading');
     setDirectError(null);
+    setDirectErrorCode(null);
     refreshDirectInfo(cancelledRef);
     const poll = window.setInterval(() => refreshDirectInfo(cancelledRef), 10000);
     return () => {
@@ -311,6 +386,8 @@ export function GuestConsultRoomPage() {
         setCallState('waiting');
       }
     } catch (err) {
+      const code = (err as { code?: string })?.code || null;
+      if (code) setDirectErrorCode(code);
       setDirectError(err instanceof Error ? err.message : 'Unable to unlock video consultation link.');
     } finally {
       setUnlocking(false);
@@ -391,21 +468,26 @@ export function GuestConsultRoomPage() {
           <div className="text-xs text-white/80">Validating secure consultation link...</div>
         )}
 
-        {mode === 'error' && (
-          <div className="w-full max-w-md rounded-2xl bg-white text-[#020B2D] p-6 shadow-2xl space-y-4">
-            <div className="flex items-center gap-2.5 text-red-700">
-              <AlertTriangle className="h-6 w-6 shrink-0" />
-              <h1 className="text-base font-bold">Consultation Link Unavailable</h1>
+        {mode === 'error' && (() => {
+          const errView = getDirectErrorPresentation(directErrorCode, activeHospital?.name);
+          return (
+            <div className="w-full max-w-md rounded-2xl bg-white text-[#020B2D] p-6 shadow-2xl space-y-4">
+              <div className={`flex items-center gap-2.5 ${errView.tone === 'amber' ? 'text-amber-700' : 'text-red-700'}`}>
+                {errView.tone === 'amber' ? (
+                  <Clock className="h-6 w-6 shrink-0" />
+                ) : (
+                  <AlertTriangle className="h-6 w-6 shrink-0" />
+                )}
+                <h1 className="text-base font-bold">{errView.title}</h1>
+              </div>
+              {directError && <p className="text-xs text-slate-700">{directError}</p>}
+              <p className="text-[11px] text-slate-500">{errView.guidance}</p>
+              <Link to="/book" className="inline-flex items-center justify-center rounded-lg bg-[#020B2D] px-4 py-2 text-xs font-semibold text-white">
+                Book New Appointment
+              </Link>
             </div>
-            <p className="text-xs text-slate-700">{directError}</p>
-            <p className="text-[11px] text-slate-500">
-              Expired, cancelled, or completed consultation links cannot be joined. Please contact {activeHospital?.name || 'the hospital'} reception for assistance.
-            </p>
-            <Link to="/book" className="inline-flex items-center justify-center rounded-lg bg-[#020B2D] px-4 py-2 text-xs font-semibold text-white">
-              Book New Appointment
-            </Link>
-          </div>
-        )}
+          );
+        })()}
 
         {mode === 'direct' && directInfo && (
           <div className="w-full max-w-2xl rounded-2xl bg-white text-[#020B2D] p-5 sm:p-6 shadow-2xl space-y-5">

@@ -80,6 +80,7 @@ export function TelemedicinePage() {
   const [docMeetStatusLoading, setDocMeetStatusLoading] = useState(false);
   const [openingMeetId, setOpeningMeetId] = useState<string | null>(null);
   const [startingConsultId, setStartingConsultId] = useState<string | null>(null);
+  const [repairingSessionId, setRepairingSessionId] = useState<string | null>(null);
   const [doctorOpenMeetUrl, setDoctorOpenMeetUrl] = useState<{ doctorName: string; patientName: string; url: string } | null>(null);
 
   useEffect(() => subscribeCloudSync((st) => setCloudSync(st)), []);
@@ -223,6 +224,7 @@ export function TelemedicinePage() {
     }
     const sched = filteredBookingSchedules.find((s) => s.doctorId === activeDocId);
     let cancelled = false;
+    setDocMeetStatus(null);
     setDocMeetStatusLoading(true);
     doctorMeetingLinksClient
       .getBookingStatus({
@@ -445,7 +447,11 @@ export function TelemedicinePage() {
     try {
       const startIso = new Date(`${target.scheduledDate}T${target.slotTime}:00`).toISOString();
       const preferredProvider =
-        videoProviderMode === 'google_meet_manual' ? 'google_meet_manual' : undefined;
+        videoProviderMode === 'google_meet_manual' ||
+        docMeetStatus?.configStatus === 'configured' ||
+        docMeetStatus?.configStatus === 'disabled'
+          ? 'google_meet_manual'
+          : undefined;
       const gen = await integrationsClient.generateVideoMeeting({
         hospitalId: session.hospitalId,
         teleconsultId: target.teleconsultId,
@@ -789,6 +795,47 @@ export function TelemedicinePage() {
       refresh();
     } catch (err) {
       pushToast({ variant: 'error', title: 'Alert failed', message: err instanceof Error ? err.message : '' });
+    }
+  };
+
+  const handleRepairSessionProvider = async (tc: (typeof sessions)[number]) => {
+    setRepairingSessionId(tc.id);
+    try {
+      await flushSyncNow().catch(() => false);
+      const startIso = new Date(`${tc.scheduledDate}T${tc.slotTime}:00`).toISOString();
+      const gen = await integrationsClient.generateVideoMeeting({
+        hospitalId: session.hospitalId,
+        teleconsultId: tc.id,
+        appointmentId: tc.appointmentId,
+        // Intentionally omit provider so backend strictly resolves the assigned doctor's saved Google Meet link
+        forceRegenerate: true,
+        summary: `Video Consultation: ${tc.patientName} with ${tc.doctorName}`,
+        startIso: Number.isNaN(Date.parse(startIso)) ? new Date().toISOString() : startIso,
+        durationMinutes: tc.durationMinutes || 15,
+      });
+      await flushSyncNow().catch(() => false);
+      if (gen.provider === 'google_meet_manual') {
+        pushToast({
+          variant: 'success',
+          title: 'Repaired to Doctor Google Meet',
+          message: `Session ${tc.roomCode} now resolves to ${tc.doctorName}'s saved Google Meet link.`,
+        });
+      } else {
+        pushToast({
+          variant: 'info',
+          title: 'Session provider updated',
+          message: `No doctor-wise Google Meet link was found; current provider is ${gen.provider}.`,
+        });
+      }
+      refresh();
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Repair blocked',
+        message: toFriendlyError(err, 'Doctor Google Meet link is not configured or unavailable.'),
+      });
+    } finally {
+      setRepairingSessionId(null);
     }
   };
 
@@ -1351,6 +1398,19 @@ export function TelemedicinePage() {
                               Open My Google Meet
                             </Button>
                           )}
+                          {(tc.status === 'booked' || tc.status === 'patient_waiting') &&
+                            tc.videoProvider === 'jitsi' &&
+                            (can('telemedicine.update') || isAssignedDoctor) && (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
+                                isLoading={repairingSessionId === tc.id}
+                                onClick={() => void handleRepairSessionProvider(tc)}
+                              >
+                                Repair to Google Meet
+                              </Button>
+                            )}
                           {isAssignedDoctor && (
                             <Button
                               variant="outline"
@@ -1632,7 +1692,9 @@ export function TelemedicinePage() {
                           ? 'Google Meet'
                           : confirmedBooking.provider === 'manual'
                             ? 'Verified Link'
-                            : 'Jitsi Meet'}
+                            : confirmedBooking.provider === 'jitsi'
+                              ? 'Jitsi Meet'
+                              : 'Not Configured'}
                       )
                     </div>
                   </div>
@@ -1894,7 +1956,17 @@ export function TelemedicinePage() {
                         </span>
                         <span className="text-slate-600">{selectedSchedule.departmentName}</span>
                         <span>
-                          Video Provider: <strong>{videoProviderMode === 'jitsi' ? 'Jitsi Meet' : 'Google Meet'}</strong>
+                          Video Provider:{' '}
+                          <strong>
+                            {docMeetStatus?.configStatus === 'configured' ||
+                            docMeetStatus?.configStatus === 'disabled' ||
+                            videoProviderMode === 'google_meet_manual' ||
+                            videoProviderMode === 'google_meet'
+                              ? 'Google Meet (Doctor-Wise)'
+                              : videoProviderMode === 'jitsi'
+                                ? 'Jitsi Meet'
+                                : 'Not Configured'}
+                          </strong>
                         </span>
                       </div>
                       {docMeetStatusLoading ? (
@@ -1907,13 +1979,16 @@ export function TelemedicinePage() {
                         <StatusChip tone="neutral" label="Not Configured" />
                       )}
                     </div>
-                    {!docMeetStatusLoading && videoProviderMode === 'google_meet_manual' && docMeetStatus && docMeetStatus.configStatus !== 'configured' && (
+                    {!docMeetStatusLoading &&
+                      docMeetStatus &&
+                      (docMeetStatus.configStatus === 'disabled' ||
+                        (videoProviderMode === 'google_meet_manual' && docMeetStatus.configStatus !== 'configured')) && (
                       <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-950">
                         <span>
                           {docMeetStatus.configStatus === 'disabled'
                             ? 'Google Meet link is currently disabled for this doctor.'
                             : 'Google Meet link is not configured for this doctor.'}{' '}
-                          Booking can proceed as <strong>Room Pending</strong> without using another doctor&apos;s link.
+                          Booking can proceed as <strong>Room Pending</strong> without using another doctor&apos;s link or falling back to Jitsi.
                         </span>
                         {docMeetStatus.canConfigure && (
                           <button
@@ -1928,7 +2003,7 @@ export function TelemedicinePage() {
                     )}
                     {!docMeetStatusLoading && docMeetStatus?.configStatus === 'configured' && (
                       <div className="text-[11px] text-slate-600">
-                        Doctor&apos;s personal Google Meet link is verified and encrypted on the server. The room link is never exposed before booking or before the doctor starts the consultation.
+                        Doctor&apos;s personal Google Meet link is verified and encrypted on the server. Booking will use this doctor&apos;s configured Google Meet link and will never fall back to Jitsi.
                       </div>
                     )}
                   </div>

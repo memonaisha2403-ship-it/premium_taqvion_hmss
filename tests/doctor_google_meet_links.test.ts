@@ -823,3 +823,462 @@ test('Integration A-F: Doctor-wise Google Meet config, RBAC, isolation, waiting 
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test('Regression: Hospital videoProviderMode=jitsi MUST still use configured doctor Google Meet (never silent Jitsi fallback) + repair preserves opaque token + distinct time-window errors', async () => {
+  const origCwd = process.cwd();
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'taqvion-docmeet-bugfix-'));
+  process.chdir(tempDir);
+
+  const savedEnv = {
+    NODE_ENV: process.env.NODE_ENV,
+    OTP_HASH_SECRET: process.env.OTP_HASH_SECRET,
+    DATABASE_URL: process.env.DATABASE_URL,
+  };
+  process.env.NODE_ENV = 'test';
+  process.env.OTP_HASH_SECRET = 'docmeet-bugfix-secret-32-bytes!!';
+  delete process.env.DATABASE_URL;
+
+  const { createApiApp } = await import(`../server-api.ts?bugfix=${Date.now()}-${Math.random()}`);
+  const app = await createApiApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    const reqJson = async (urlPath: string, method: string, body?: unknown, token?: string) => {
+      const headers: Record<string, string> = {};
+      if (body !== undefined) headers['Content-Type'] = 'application/json';
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(`${baseUrl}${urlPath}`, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      return { status: res.status, data };
+    };
+
+    const login = async (email: string) => {
+      const res = await reqJson('/api/v1/auth/demo-login', 'POST', { email });
+      assert.equal(res.status, 200);
+      return {
+        token: String(res.data.accessToken || res.data.token || ''),
+        userId: String((res.data.user as { id?: string })?.id || (res.data.session as { userId?: string })?.userId || ''),
+        hospitalId: String((res.data.session as { hospitalId?: string })?.hospitalId || ''),
+      };
+    };
+
+    const passwordLogin = async (email: string, password: string) => {
+      const res = await reqJson('/api/v1/auth/login', 'POST', { email, password });
+      assert.equal(res.status, 200);
+      return {
+        token: String(res.data.accessToken || res.data.token || ''),
+        userId: String((res.data.user as { id?: string })?.id || (res.data.session as { userId?: string })?.userId || ''),
+      };
+    };
+
+    const owner = await login('owner@arogyacare.in');
+    const reception = await login('reception@arogyacare.in');
+    const hospitalId = owner.hospitalId || 'hosp-arogya-1';
+
+    // Deliberately keep hospital-level videoProviderMode as 'jitsi' (the EXACT production bug condition!)
+    const jitsiModeRes = await reqJson(
+      '/api/v1/integrations/google',
+      'POST',
+      { hospitalId, videoProviderMode: 'jitsi', jitsiEnabled: true },
+      owner.token
+    );
+    assert.equal(jitsiModeRes.status, 200);
+    assert.equal((jitsiModeRes.data.google as { videoProviderMode?: string }).videoProviderMode, 'jitsi');
+
+    const snapRes = await reqJson('/api/v1/state/snapshot', 'GET', undefined, owner.token);
+    assert.equal(snapRes.status, 200);
+    const state = (snapRes.data.db || snapRes.data) as Record<string, unknown>;
+    const users = state.users as Record<string, unknown>[];
+    const memberships = state.memberships as Record<string, unknown>[];
+    const roles = state.roles as Record<string, unknown>[];
+    const branches = state.branches as Record<string, unknown>[];
+    const patients = state.patients as Record<string, unknown>[];
+    const appointments = state.appointments as Record<string, unknown>[];
+    const teleconsultSessions = state.teleconsultSessions as Record<string, unknown>[];
+
+    const primaryBranch = branches.find((b) => b.hospitalId === hospitalId && b.deletedAt === null)!;
+    const branchId = String(primaryBranch.id);
+    const tenantId = String(primaryBranch.tenantId);
+    const doctorRole = roles.find((r) => r.code === 'doctor' && r.tenantId === tenantId) || roles.find((r) => r.code === 'doctor')!;
+    const samplePatientId = String(patients.find((p) => p.hospitalId === hospitalId)?.id || 'pat-1');
+    const nowIso = new Date().toISOString();
+    const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+    const todayIst = istNow.toISOString().slice(0, 10);
+    const nowSlotIst = istNow.toISOString().slice(11, 16);
+    const futureDate = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000 + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const pastDate = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000 + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
+    const base = (id: string) => ({
+      id,
+      tenantId,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      createdBy: owner.userId,
+      version: 1,
+      deletedAt: null,
+    });
+
+    const docAId = 'user-doc-ankit';
+    const docBId = 'user-doc-b';
+    const docCDisabledId = 'user-doc-c-disabled';
+    const docDUnconfId = 'user-doc-d-unconf';
+    const docAUrl = 'https://meet.google.com/aaa-bbbb-ccc';
+    const docBUrl = 'https://meet.google.com/ddd-eeee-fff';
+    const docCUrl = 'https://meet.google.com/ggg-hhhh-iii';
+
+    for (const d of [
+      { id: docAId, email: 'ankit.parmar@arogyacare.in', name: 'ankit parmar', dept: 'Cardiology' },
+      { id: docBId, email: 'doc.b@arogyacare.in', name: 'Dr. B Patel', dept: 'Dermatology' },
+      { id: docCDisabledId, email: 'doc.c@arogyacare.in', name: 'Dr. C Shah', dept: 'ENT' },
+      { id: docDUnconfId, email: 'doc.d@arogyacare.in', name: 'Dr. D Verma', dept: 'Medicine' },
+    ]) {
+      users.push({
+        ...base(d.id),
+        email: d.email,
+        fullName: d.name,
+        mobile: '9825011223',
+        department: d.dept,
+        isActive: true,
+        passwordDemo: 'TestBug#2026',
+      });
+      memberships.push({
+        ...base(`mem-${d.id}`),
+        userId: d.id,
+        hospitalId,
+        branchId,
+        allowedBranchIds: [branchId],
+        roleIds: [doctorRole.id],
+        isActive: true,
+        status: 'active',
+      });
+    }
+
+    const addVisit = (tcId: string, apptId: string, doctorId: string, doctorName: string, date: string, slot: string, status = 'booked') => {
+      appointments.push({
+        ...base(apptId),
+        hospitalId,
+        branchId,
+        patientId: samplePatientId,
+        patientName: `Pat ${tcId}`,
+        doctorId,
+        doctorName,
+        departmentName: 'Telemedicine',
+        appointmentDate: date,
+        slotTime: slot,
+        status,
+        appointmentType: 'teleconsultation',
+      });
+      teleconsultSessions.push({
+        ...base(tcId),
+        hospitalId,
+        branchId,
+        appointmentId: apptId,
+        appointmentType: 'teleconsultation',
+        roomCode: `VC-${tcId.toUpperCase()}`,
+        patientId: samplePatientId,
+        patientName: `Pat ${tcId}`,
+        patientUhid: `UH-${tcId}`,
+        patientAgeYears: 34,
+        patientMobile: '9825099000',
+        doctorId,
+        doctorName,
+        departmentName: 'Telemedicine',
+        scheduledDate: date,
+        slotTime: slot,
+        bookingSource: 'reception',
+        chiefComplaint: 'Online consult',
+        status,
+        serviceId: 'svc-tele',
+        feePaise: 50000,
+        paymentStatus: 'paid',
+        recordingEnabled: false,
+        patientRecordingConsent: false,
+      });
+    };
+
+    addVisit('tc-ankit-1', 'appt-ankit-1', docAId, 'ankit parmar', todayIst, nowSlotIst);
+    addVisit('tc-docb-1', 'appt-docb-1', docBId, 'Dr. B Patel', todayIst, nowSlotIst);
+    addVisit('tc-docc-dis', 'appt-docc-dis', docCDisabledId, 'Dr. C Shah', todayIst, nowSlotIst);
+    addVisit('tc-ankit-old-jitsi', 'appt-ankit-old-jitsi', docAId, 'ankit parmar', todayIst, nowSlotIst);
+    addVisit('tc-ankit-completed', 'appt-ankit-completed', docAId, 'ankit parmar', todayIst, nowSlotIst, 'booked');
+    addVisit('tc-ankit-future', 'appt-ankit-future', docAId, 'ankit parmar', futureDate, '10:00');
+    addVisit('tc-ankit-past', 'appt-ankit-past', docAId, 'ankit parmar', pastDate, '09:00');
+    addVisit('tc-docd-jitsi', 'appt-docd-jitsi', docDUnconfId, 'Dr. D Verma', todayIst, nowSlotIst);
+
+    const syncRes = await reqJson('/api/v1/state/sync', 'POST', { db: state }, owner.token);
+    assert.equal(syncRes.status, 200);
+
+    const docALogin = await passwordLogin('ankit.parmar@arogyacare.in', 'TestBug#2026');
+    const docBLogin = await passwordLogin('doc.b@arogyacare.in', 'TestBug#2026');
+
+    // Step 1: FIRST create old legacy Jitsi appointments for Doctor A (simulating existing production data before Google Meet was saved!)
+    const legacyGen = await reqJson(
+      '/api/v1/telemedicine/meeting/generate',
+      'POST',
+      { hospitalId, teleconsultId: 'tc-ankit-old-jitsi', appointmentId: 'appt-ankit-old-jitsi', provider: 'jitsi' },
+      reception.token
+    );
+    assert.equal(legacyGen.status, 200);
+    assert.equal(legacyGen.data.provider, 'jitsi');
+    const oldOpaqueToken = String(legacyGen.data.consultJoinUrl).split('/').pop()!;
+    assert.ok(oldOpaqueToken.length >= 20);
+
+    const completedLegacyGen = await reqJson(
+      '/api/v1/telemedicine/meeting/generate',
+      'POST',
+      { hospitalId, teleconsultId: 'tc-ankit-completed', appointmentId: 'appt-ankit-completed', provider: 'jitsi' },
+      reception.token
+    );
+    assert.equal(completedLegacyGen.status, 200);
+    assert.equal(completedLegacyGen.data.provider, 'jitsi');
+
+    // Mark tc-ankit-completed as completed
+    const snapDone = await reqJson('/api/v1/state/snapshot', 'GET', undefined, owner.token);
+    const dbDone = (snapDone.data.db || snapDone.data) as Record<string, unknown>;
+    const doneTc = (dbDone.teleconsultSessions as Record<string, unknown>[]).find((t) => t.id === 'tc-ankit-completed')!;
+    doneTc.status = 'completed';
+    doneTc.version = Number(doneTc.version || 1) + 5;
+    doneTc.updatedAt = new Date(Date.now() + 2000).toISOString();
+    await reqJson('/api/v1/state/sync', 'POST', { db: dbDone }, owner.token);
+
+    // Step 2: Configure Doctor A (ankit parmar), Doctor B, and disabled Doctor C while hospital videoProviderMode REMAINS 'jitsi'!
+    const saveA = await reqJson(
+      '/api/v1/telemedicine/doctor-meeting-links',
+      'POST',
+      { hospitalId, branchId, doctorId: docAId, meetingUrl: docAUrl, isActive: true },
+      owner.token
+    );
+    assert.equal(saveA.status, 200);
+    const configAId = String((saveA.data.config as { id?: string }).id || '');
+    assert.ok(configAId);
+
+    const saveB = await reqJson(
+      '/api/v1/telemedicine/doctor-meeting-links',
+      'POST',
+      { hospitalId, branchId, doctorId: docBId, meetingUrl: docBUrl, isActive: true },
+      owner.token
+    );
+    assert.equal(saveB.status, 200);
+
+    const saveC = await reqJson(
+      '/api/v1/telemedicine/doctor-meeting-links',
+      'POST',
+      { hospitalId, branchId, doctorId: docCDisabledId, meetingUrl: docCUrl, isActive: false },
+      owner.token
+    );
+    assert.equal(saveC.status, 200);
+
+    // Test 1 & 2: Booking Doctor A & Doctor B WITHOUT explicit provider payload MUST resolve to google_meet_manual (NO Jitsi fallback!)
+    const bookA = await reqJson(
+      '/api/v1/telemedicine/meeting/generate',
+      'POST',
+      { hospitalId, teleconsultId: 'tc-ankit-1', appointmentId: 'appt-ankit-1' },
+      reception.token
+    );
+    assert.equal(bookA.status, 200);
+    assert.equal(bookA.data.provider, 'google_meet_manual', 'Must resolve to Doctor A Google Meet even when hospital mode is jitsi!');
+    assert.equal(bookA.data.meetingUrl, '', 'Must NOT expose raw permanent Google Meet URL in booking response');
+    assert.equal(bookA.data.doctorMeetingConfigId, configAId);
+    const tokA = String(bookA.data.consultJoinUrl).split('/').pop()!;
+
+    const bookB = await reqJson(
+      '/api/v1/telemedicine/meeting/generate',
+      'POST',
+      { hospitalId, teleconsultId: 'tc-docb-1', appointmentId: 'appt-docb-1' },
+      reception.token
+    );
+    assert.equal(bookB.status, 200);
+    assert.equal(bookB.data.provider, 'google_meet_manual');
+    const tokB = String(bookB.data.consultJoinUrl).split('/').pop()!;
+
+    // Test 3: Disabled Doctor C booking WITHOUT explicit provider MUST return DOCTOR_MEETING_DISABLED (NO silent Jitsi fallback!)
+    const bookC = await reqJson(
+      '/api/v1/telemedicine/meeting/generate',
+      'POST',
+      { hospitalId, teleconsultId: 'tc-docc-dis', appointmentId: 'appt-docc-dis' },
+      reception.token
+    );
+    assert.equal(bookC.status, 422);
+    assert.equal(bookC.data.code, 'DOCTOR_MEETING_DISABLED');
+
+    // Test 4: Unconfigured Doctor D explicitly requesting google_meet_manual returns DOCTOR_MEETING_NOT_CONFIGURED
+    const bookDMissing = await reqJson(
+      '/api/v1/telemedicine/meeting/generate',
+      'POST',
+      { hospitalId, teleconsultId: 'tc-docd-jitsi', appointmentId: 'appt-docd-jitsi', provider: 'google_meet_manual' },
+      reception.token
+    );
+    assert.equal(bookDMissing.status, 422);
+    assert.equal(bookDMissing.data.code, 'DOCTOR_MEETING_NOT_CONFIGURED');
+
+    // Test 5: Unconfigured Doctor D with hospital mode 'jitsi' and NO doctor config continues to work with Jitsi (we do NOT break Jitsi-only doctors!)
+    const bookDJitsi = await reqJson(
+      '/api/v1/telemedicine/meeting/generate',
+      'POST',
+      { hospitalId, teleconsultId: 'tc-docd-jitsi', appointmentId: 'appt-docd-jitsi' },
+      reception.token
+    );
+    assert.equal(bookDJitsi.status, 200);
+    assert.equal(bookDJitsi.data.provider, 'jitsi');
+
+    // Test 6: Repair existing upcoming Jitsi appointment for Doctor A -> preserves exact opaque patient token!
+    const repairOld = await reqJson(
+      '/api/v1/telemedicine/meeting/generate',
+      'POST',
+      { hospitalId, teleconsultId: 'tc-ankit-old-jitsi', appointmentId: 'appt-ankit-old-jitsi', forceRegenerate: true },
+      reception.token
+    );
+    assert.equal(repairOld.status, 200);
+    assert.equal(repairOld.data.provider, 'google_meet_manual');
+    assert.equal(repairOld.data.tokenPreserved, true, 'Repair must preserve the existing opaque patient token!');
+    assert.equal(repairOld.data.repairedFromProvider, 'jitsi');
+    assert.equal(String(repairOld.data.consultJoinUrl).split('/').pop(), oldOpaqueToken);
+
+    // Test 7: Completed Jitsi appointment MUST NOT be overwritten by repair!
+    const repairCompleted = await reqJson(
+      '/api/v1/telemedicine/meeting/generate',
+      'POST',
+      { hospitalId, teleconsultId: 'tc-ankit-completed', appointmentId: 'appt-ankit-completed', forceRegenerate: true },
+      reception.token
+    );
+    assert.equal(repairCompleted.status, 410);
+    assert.equal(repairCompleted.data.code, 'SESSION_CLOSED');
+
+    // Test 8: Doctor A & Doctor B start their own consultations concurrently -> exact URL A and URL B!
+    const startA = await reqJson(
+      '/api/v1/telemedicine/consultations/start',
+      'POST',
+      { hospitalId, teleconsultId: 'tc-ankit-1' },
+      docALogin.token
+    );
+    assert.equal(startA.status, 200);
+    const meetingA = startA.data.meeting as { provider?: string; meetingUrl?: string; configId?: string };
+    assert.equal(meetingA.provider, 'google_meet_manual');
+    assert.equal(meetingA.meetingUrl, docAUrl);
+    assert.equal(meetingA.configId, configAId);
+
+    const startB = await reqJson(
+      '/api/v1/telemedicine/consultations/start',
+      'POST',
+      { hospitalId, teleconsultId: 'tc-docb-1' },
+      docBLogin.token
+    );
+    assert.equal(startB.status, 200);
+    assert.equal((startB.data.meeting as { meetingUrl?: string }).meetingUrl, docBUrl);
+
+    // Patient A & B consent & unlock -> exact URL A and URL B (hostname meet.google.com, NOT jitsi!)
+    const unlockA = await reqJson(`/api/v1/public/consult/join/${tokA}/consent`, 'POST', { consentAccepted: true, viewerName: 'Patient A' });
+    assert.equal(unlockA.status, 200);
+    assert.equal(unlockA.data.provider, 'google_meet_manual');
+    assert.equal(unlockA.data.meetingUrl, docAUrl);
+
+    const unlockB = await reqJson(`/api/v1/public/consult/join/${tokB}/consent`, 'POST', { consentAccepted: true, viewerName: 'Patient B' });
+    assert.equal(unlockB.status, 200);
+    assert.equal(unlockB.data.provider, 'google_meet_manual');
+    assert.equal(unlockB.data.meetingUrl, docBUrl);
+
+    // Finish tc-ankit-1, then start repaired legacy session and verify patient's ORIGINAL opaque token resolves to Doctor A Google Meet URL!
+    const snapDone2 = await reqJson('/api/v1/state/snapshot', 'GET', undefined, owner.token);
+    const dbDone2 = (snapDone2.data.db || snapDone2.data) as Record<string, unknown>;
+    const doneTcA1 = (dbDone2.teleconsultSessions as Record<string, unknown>[]).find((t) => t.id === 'tc-ankit-1')!;
+    doneTcA1.status = 'completed';
+    doneTcA1.version = Number(doneTcA1.version || 1) + 5;
+    doneTcA1.updatedAt = new Date(Date.now() + 4000).toISOString();
+    await reqJson('/api/v1/state/sync', 'POST', { db: dbDone2 }, owner.token);
+
+    const startOldRepaired = await reqJson(
+      '/api/v1/telemedicine/consultations/start',
+      'POST',
+      { hospitalId, teleconsultId: 'tc-ankit-old-jitsi' },
+      docALogin.token
+    );
+    assert.equal(startOldRepaired.status, 200);
+    assert.equal((startOldRepaired.data.meeting as { meetingUrl?: string }).meetingUrl, docAUrl);
+
+    const unlockOldRepaired = await reqJson(`/api/v1/public/consult/join/${oldOpaqueToken}/consent`, 'POST', { consentAccepted: true });
+    assert.equal(unlockOldRepaired.status, 200);
+    assert.equal(unlockOldRepaired.data.provider, 'google_meet_manual');
+    assert.equal(unlockOldRepaired.data.meetingUrl, docAUrl);
+
+    // Test 9: Time-window distinction (CONSULT_TOO_EARLY vs OUTSIDE_CONSULT_WINDOW vs INVALID_JOIN_TOKEN)
+    const genFuture = await reqJson(
+      '/api/v1/telemedicine/meeting/generate',
+      'POST',
+      { hospitalId, teleconsultId: 'tc-ankit-future', appointmentId: 'appt-ankit-future' },
+      reception.token
+    );
+    assert.equal(genFuture.status, 200);
+    const futureTok = String(genFuture.data.consultJoinUrl).split('/').pop()!;
+    const futureInfo = await reqJson(`/api/v1/public/consult/join/${futureTok}`, 'GET');
+    assert.equal(futureInfo.status, 403);
+    assert.equal(futureInfo.data.code, 'CONSULT_TOO_EARLY');
+
+    const genPast = await reqJson(
+      '/api/v1/telemedicine/meeting/generate',
+      'POST',
+      { hospitalId, teleconsultId: 'tc-ankit-past', appointmentId: 'appt-ankit-past' },
+      reception.token
+    );
+    assert.equal(genPast.status, 200);
+    const pastTok = String(genPast.data.consultJoinUrl).split('/').pop()!;
+    const pastInfo = await reqJson(`/api/v1/public/consult/join/${pastTok}`, 'GET');
+    assert.equal(pastInfo.status, 403);
+    assert.equal(pastInfo.data.code, 'OUTSIDE_CONSULT_WINDOW');
+
+    const invalidInfo = await reqJson('/api/v1/public/consult/join/invalid-token-does-not-exist-000', 'GET');
+    assert.equal(invalidInfo.status, 404);
+    assert.equal(invalidInfo.data.code, 'INVALID_JOIN_TOKEN');
+
+    // Test 10: Wrong-doctor and cross-hospital resolution blocked with 403
+    const wrongDoc = await reqJson(
+      '/api/v1/telemedicine/meetings/resolve',
+      'POST',
+      { hospitalId, teleconsultId: 'tc-ankit-old-jitsi' },
+      docBLogin.token
+    );
+    assert.equal(wrongDoc.status, 403);
+    const crossHosp = await reqJson(
+      '/api/v1/telemedicine/meetings/resolve',
+      'POST',
+      { hospitalId: 'hosp-unauthorized-999', teleconsultId: 'tc-ankit-old-jitsi' },
+      docALogin.token
+    );
+    assert.equal(crossHosp.status, 403);
+
+    // Emit exact Step 14 Debug Verification Output (with masked hostname only — no raw reusable Meet URL printed!)
+    const resolvedHostname = new URL(String(unlockA.data.meetingUrl)).hostname;
+    console.log(
+      [
+        '--- STEP 14 DEBUG VERIFICATION OUTPUT ---',
+        `Selected doctor ID: ${docAId}`,
+        `Configured doctor ID: ${docAId}`,
+        `Appointment doctor ID: ${docAId}`,
+        `Resolved configuration ID: ${configAId}`,
+        `Resolved provider: ${bookA.data.provider}`,
+        `Resolved URL hostname: ${resolvedHostname}`,
+        `URL matches assigned doctor configuration: ${unlockA.data.meetingUrl === docAUrl && unlockB.data.meetingUrl === docBUrl}`,
+        `Jitsi fallback used: ${String(bookA.data.provider) === 'jitsi' || String(bookC.data.provider) === 'jitsi'}`,
+        `Hospital fallback used: false`,
+        `Patient route resolution: ${unlockA.data.provider} -> ${resolvedHostname} (preserved legacy token: ${repairOld.data.tokenPreserved})`,
+        `Doctor route resolution: ${meetingA.provider} -> ${new URL(String(meetingA.meetingUrl)).hostname}`,
+        `Reception provider label: Google Meet — Doctor-Wise`,
+        '-----------------------------------------',
+      ].join('\n')
+    );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    process.chdir(origCwd);
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
