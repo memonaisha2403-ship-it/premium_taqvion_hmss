@@ -1,0 +1,723 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import {
+  DevelopmentMockWhatsAppProvider,
+  MSG91WhatsAppProvider,
+  MetaCloudAPIProvider,
+  WHATSAPP_OTP_MESSAGES,
+  createWhatsAppOtpProvider,
+  loadWhatsAppOtpConfig,
+  setTestWhatsAppOtpProvider,
+  verifyMetaWebhookSignature,
+} from '../server/whatsappOtp';
+import { setOtpLogSink, type SafeOtpLogEntry } from '../server/smsOtp';
+import {
+  createJitsiMeeting,
+  decryptMeetingUrl,
+  encryptMeetingUrl,
+  generateOpaqueConsultToken,
+  isAllowedManualMeetingUrl,
+} from '../server/videoProviders';
+import {
+  CANONICAL_TELEMEDICINE_LABEL,
+  isTelemedicineDepartment,
+  normalizeDepartmentLabel,
+} from '../src/api/doctorDirectory';
+
+function withEnv<T>(vars: Record<string, string | undefined>, fn: () => Promise<T> | T): Promise<T> | T {
+  const prev: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(vars)) {
+    prev[k] = process.env[k];
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  const restore = () => {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  };
+  try {
+    const res = fn();
+    if (res && typeof (res as Promise<T>).then === 'function') {
+      return (res as Promise<T>).finally(restore);
+    }
+    restore();
+    return res;
+  } catch (err) {
+    restore();
+    throw err;
+  }
+}
+
+function signMetaWebhook(rawBody: string, secret: string): string {
+  return `sha256=${crypto.createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex')}`;
+}
+
+test('Unit: MetaCloudAPIProvider handles accepted, rejected, and timeout responses', async () => {
+  const realFetch = globalThis.fetch;
+  try {
+    // Accepted
+    globalThis.fetch = async (url, init) => {
+      assert.match(String(url), /graph\.facebook\.com\/v21\.0\/phone-123\/messages/);
+      assert.equal((init?.headers as Record<string, string>).Authorization, 'Bearer meta-token-xyz');
+      const body = JSON.parse(String(init?.body)) as {
+        messaging_product: string;
+        type: string;
+        template: { name: string };
+      };
+      assert.equal(body.messaging_product, 'whatsapp');
+      assert.equal(body.type, 'template');
+      assert.equal(body.template.name, 'taqvion_patient_otp');
+      return new Response(
+        JSON.stringify({ messages: [{ id: 'wamid.TEST123', message_status: 'accepted' }] }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    };
+    const meta = new MetaCloudAPIProvider({
+      accessToken: 'meta-token-xyz',
+      phoneNumberId: 'phone-123',
+      templateName: 'taqvion_patient_otp',
+    });
+    assert.equal(meta.isConfigured(), true);
+    const ok = await meta.sendOtp({
+      mobileE164: '+919825099001',
+      mobileDigits: '919825099001',
+      otpCode: '123456',
+      expirySeconds: 300,
+    });
+    assert.equal(ok.accepted, true);
+    assert.equal(ok.provider, 'meta');
+    assert.equal(ok.providerRequestId, 'wamid.TEST123');
+    assert.equal(ok.deliveryStatus, 'accepted_by_provider');
+
+    // Rejected
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ error: { message: 'Template not approved' } }), {
+        status: 400,
+        headers: { 'content-type': 'application/json' },
+      });
+    const rej = await meta.sendOtp({
+      mobileE164: '+919825099001',
+      mobileDigits: '919825099001',
+      otpCode: '123456',
+      expirySeconds: 300,
+    });
+    assert.equal(rej.accepted, false);
+    assert.equal(rej.errorCode, 'PROVIDER_REJECTED');
+
+    // Timeout
+    globalThis.fetch = async () => {
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      throw err;
+    };
+    const timedOut = await meta.sendOtp({
+      mobileE164: '+919825099001',
+      mobileDigits: '919825099001',
+      otpCode: '123456',
+      expirySeconds: 300,
+    });
+    assert.equal(timedOut.accepted, false);
+    assert.equal(timedOut.errorCode, 'PROVIDER_TIMEOUT');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('Unit: MSG91WhatsAppProvider handles accepted and rejected responses', async () => {
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url, init) => {
+      assert.match(String(url), /api\.msg91\.com\/api\/v5\/whatsapp\/whatsapp-outbound-message\/bulk/);
+      assert.equal((init?.headers as Record<string, string>).authkey, 'msg91-wa-key');
+      return new Response(JSON.stringify({ status: 'success', data: { request_id: 'msg91wa-001' } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+    const msg91Wa = new MSG91WhatsAppProvider({
+      authKey: 'msg91-wa-key',
+      integratedNumber: '919876543210',
+      templateName: 'taqvion_otp_wa',
+    });
+    assert.equal(msg91Wa.isConfigured(), true);
+    const ok = await msg91Wa.sendOtp({
+      mobileE164: '+919825099001',
+      mobileDigits: '919825099001',
+      otpCode: '654321',
+      expirySeconds: 300,
+    });
+    assert.equal(ok.accepted, true);
+    assert.equal(ok.provider, 'msg91_whatsapp');
+    assert.equal(ok.providerRequestId, 'msg91wa-001');
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ status: 'fail', hasError: true }), {
+        status: 400,
+        headers: { 'content-type': 'application/json' },
+      });
+    const rej = await msg91Wa.sendOtp({
+      mobileE164: '+919825099001',
+      mobileDigits: '919825099001',
+      otpCode: '654321',
+      expirySeconds: 300,
+    });
+    assert.equal(rej.accepted, false);
+    assert.equal(rej.errorCode, 'PROVIDER_REJECTED');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('Unit: DevelopmentMockWhatsAppProvider is strictly disabled in production', () => {
+  withEnv({ NODE_ENV: 'production', WHATSAPP_OTP_PROVIDER: 'mock' }, () => {
+    const cfg = loadWhatsAppOtpConfig();
+    assert.equal(cfg.isProduction, true);
+    assert.equal(cfg.allowMockInDev, false);
+    assert.equal(createWhatsAppOtpProvider(cfg), null);
+    assert.throws(() => setTestWhatsAppOtpProvider(new DevelopmentMockWhatsAppProvider()), /disabled in production/i);
+  });
+
+  withEnv({ VERCEL_ENV: 'production', NODE_ENV: 'development', WHATSAPP_OTP_PROVIDER: 'mock' }, () => {
+    const cfg = loadWhatsAppOtpConfig();
+    assert.equal(cfg.isProduction, true);
+    assert.equal(createWhatsAppOtpProvider(cfg), null);
+  });
+});
+
+test('Unit: Meta webhook HMAC signature verification uses X-Hub-Signature-256 securely', () => {
+  const rawBody = JSON.stringify({ entry: [] });
+  const secret = 'meta-app-secret-123';
+  const validSig = signMetaWebhook(rawBody, secret);
+  assert.equal(verifyMetaWebhookSignature(rawBody, validSig, secret), true);
+  assert.equal(verifyMetaWebhookSignature(rawBody, 'sha256=deadbeef', secret), false);
+  assert.equal(verifyMetaWebhookSignature(rawBody, undefined, secret), false);
+  assert.equal(verifyMetaWebhookSignature(rawBody, validSig, ''), false);
+});
+
+test('Unit: VideoProvider Jitsi rooms, manual URL allowlist, and AES-256-GCM encryption', () => {
+  const jitsi1 = createJitsiMeeting({
+    hospitalId: 'hosp-arogya-1',
+    teleconsultId: 'tc-1',
+    appointmentId: 'apt-1',
+    summary: 'Consult',
+    description: 'Online',
+    startIso: new Date().toISOString(),
+    durationMinutes: 20,
+  });
+  const jitsi2 = createJitsiMeeting({
+    hospitalId: 'hosp-arogya-1',
+    teleconsultId: 'tc-1',
+    appointmentId: 'apt-1',
+    summary: 'Consult',
+    description: 'Online',
+    startIso: new Date().toISOString(),
+    durationMinutes: 20,
+  });
+  assert.equal(jitsi1.ok, true);
+  assert.equal(jitsi1.provider, 'jitsi');
+  assert.notEqual(jitsi1.meetingId, jitsi2.meetingId, 'Room IDs must be unpredictable and unique');
+  assert.match(String(jitsi1.meetingUrl), /localRecording\.disable=true/);
+  assert.match(String(jitsi1.meetingUrl), /fileRecordingsEnabled=false/);
+  assert.match(String(jitsi1.meetingUrl), /liveStreamingEnabled=false/);
+
+  // Manual URL allowlist checks
+  assert.equal(isAllowedManualMeetingUrl('https://meet.google.com/abc-defg-hij').valid, true);
+  assert.equal(isAllowedManualMeetingUrl('https://meet.jit.si/custom-room-123').valid, true);
+  assert.equal(isAllowedManualMeetingUrl('https://us02web.zoom.us/j/123456789').valid, true);
+  assert.equal(isAllowedManualMeetingUrl('https://taqvion.daily.co/room-1').valid, true);
+  assert.equal(isAllowedManualMeetingUrl('http://meet.google.com/abc-defg-hij').valid, false);
+  assert.equal(isAllowedManualMeetingUrl('javascript:alert(1)').valid, false);
+  assert.equal(isAllowedManualMeetingUrl('https://evil-phishing.example.com/meet').valid, false);
+
+  // AES-256-GCM encryption round-trip & tamper rejection
+  const plain = 'https://meet.google.com/xyz-uvwx-rst';
+  const enc = encryptMeetingUrl(plain, 'server-secret-value');
+  assert.notEqual(enc, plain);
+  assert.equal(enc.includes('meet.google.com'), false);
+  assert.equal(decryptMeetingUrl(enc, 'server-secret-value'), plain);
+  assert.equal(decryptMeetingUrl(enc, 'wrong-secret'), null);
+  const tampered = enc.slice(0, 2) + (enc[2] === 'A' ? 'B' : 'A') + enc.slice(3);
+  assert.equal(decryptMeetingUrl(tampered, 'server-secret-value'), null);
+
+  // Opaque token format
+  const tokA = generateOpaqueConsultToken();
+  const tokB = generateOpaqueConsultToken();
+  assert.ok(tokA.length >= 30);
+  assert.notEqual(tokA, tokB);
+});
+
+test('Unit: Canonical telemedicine department normalization handles aliases', () => {
+  assert.equal(CANONICAL_TELEMEDICINE_LABEL, 'Telemedicine / Video Consultation');
+  assert.equal(isTelemedicineDepartment('Teleconsult'), true);
+  assert.equal(isTelemedicineDepartment('Tele-Consultation'), true);
+  assert.equal(isTelemedicineDepartment('Video Consult'), true);
+  assert.equal(isTelemedicineDepartment('Online Consultation'), true);
+  assert.equal(isTelemedicineDepartment('Cardiology'), false);
+  assert.equal(normalizeDepartmentLabel('teleconsult'), 'Telemedicine / Video Consultation');
+  assert.equal(normalizeDepartmentLabel('Video Consultation'), 'Telemedicine / Video Consultation');
+  assert.equal(normalizeDepartmentLabel('Cardiology'), 'Cardiology');
+});
+
+test('Integration: Full Patient WhatsApp OTP flow, Meta webhook HMAC, video meeting generate/cancel, teleconsult directory, and staff regression', async () => {
+  const origCwd = process.cwd();
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'taqvion-wa-test-'));
+  process.chdir(tempDir);
+
+  const capturedLogs: SafeOtpLogEntry[] = [];
+  const sentOtps: Array<{ mobileE164: string; otpCode: string; requestId: string }> = [];
+  const mockProvider = new DevelopmentMockWhatsAppProvider((msg) => sentOtps.push(msg));
+
+  const savedEnv = {
+    NODE_ENV: process.env.NODE_ENV,
+    WHATSAPP_OTP_PROVIDER: process.env.WHATSAPP_OTP_PROVIDER,
+    WHATSAPP_APP_SECRET: process.env.WHATSAPP_APP_SECRET,
+    WHATSAPP_ACCESS_TOKEN: process.env.WHATSAPP_ACCESS_TOKEN,
+    WHATSAPP_PHONE_NUMBER_ID: process.env.WHATSAPP_PHONE_NUMBER_ID,
+    MSG91_AUTH_KEY: process.env.MSG91_AUTH_KEY,
+    MSG91_WHATSAPP_INTEGRATED_NUMBER: process.env.MSG91_WHATSAPP_INTEGRATED_NUMBER,
+    MSG91_WHATSAPP_OTP_TEMPLATE: process.env.MSG91_WHATSAPP_OTP_TEMPLATE,
+    GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID,
+    GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET,
+    GOOGLE_REFRESH_TOKEN: process.env.GOOGLE_REFRESH_TOKEN,
+    OTP_HASH_SECRET: process.env.OTP_HASH_SECRET,
+    OTP_RESEND_COOLDOWN_SECONDS: process.env.OTP_RESEND_COOLDOWN_SECONDS,
+    OTP_EXPIRY_SECONDS: process.env.OTP_EXPIRY_SECONDS,
+    OTP_MAX_ATTEMPTS: process.env.OTP_MAX_ATTEMPTS,
+    OTP_LOCKOUT_MINUTES: process.env.OTP_LOCKOUT_MINUTES,
+    OTP_DAILY_LIMIT: process.env.OTP_DAILY_LIMIT,
+    DATABASE_URL: process.env.DATABASE_URL,
+  };
+
+  process.env.NODE_ENV = 'test';
+  process.env.WHATSAPP_OTP_PROVIDER = 'mock';
+  process.env.WHATSAPP_APP_SECRET = 'test-meta-app-secret';
+  process.env.OTP_HASH_SECRET = 'test-wa-otp-hash-secret-32-bytes!!';
+  process.env.OTP_RESEND_COOLDOWN_SECONDS = '60';
+  process.env.OTP_EXPIRY_SECONDS = '300';
+  process.env.OTP_MAX_ATTEMPTS = '5';
+  process.env.OTP_LOCKOUT_MINUTES = '15';
+  process.env.OTP_DAILY_LIMIT = '25';
+  delete process.env.WHATSAPP_ACCESS_TOKEN;
+  delete process.env.WHATSAPP_PHONE_NUMBER_ID;
+  delete process.env.MSG91_AUTH_KEY;
+  delete process.env.MSG91_WHATSAPP_INTEGRATED_NUMBER;
+  delete process.env.MSG91_WHATSAPP_OTP_TEMPLATE;
+  delete process.env.GOOGLE_CLIENT_ID;
+  delete process.env.GOOGLE_CLIENT_SECRET;
+  delete process.env.GOOGLE_REFRESH_TOKEN;
+  delete process.env.DATABASE_URL;
+
+  setOtpLogSink((entry) => capturedLogs.push(entry));
+  setTestWhatsAppOtpProvider(mockProvider);
+
+  let server: http.Server | null = null;
+  try {
+    const { createApiApp } = await import('../server-api');
+    const app = await createApiApp();
+    server = http.createServer(app);
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', () => resolve()));
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const jsonPost = async (urlPath: string, body: unknown, headers: Record<string, string> = {}) => {
+      const res = await fetch(`${baseUrl}${urlPath}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify(body),
+      });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      return { status: res.status, data };
+    };
+
+    const jsonGet = async (urlPath: string, headers: Record<string, string> = {}) => {
+      const res = await fetch(`${baseUrl}${urlPath}`, { headers });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      return { status: res.status, data };
+    };
+
+    // 1. Invalid mobile returns exact WhatsApp validation message
+    const invalidRes = await jsonPost('/api/v1/auth/patient/send-otp', { mobile: '12345' });
+    assert.equal(invalidRes.status, 400);
+    assert.equal(invalidRes.data.message, WHATSAPP_OTP_MESSAGES.invalidMobile);
+
+    // 2. Unregistered mobile: anti-enumeration response, zero WhatsApp messages dispatched
+    const beforeUnreg = sentOtps.length;
+    const unregRes = await jsonPost('/api/v1/auth/patient/send-otp', { mobile: '9999988888' });
+    assert.equal(unregRes.status, 200);
+    assert.equal(unregRes.data.message, WHATSAPP_OTP_MESSAGES.sent);
+    assert.equal(sentOtps.length, beforeUnreg);
+    assert.equal('otp' in unregRes.data, false);
+    assert.equal('patientName' in unregRes.data, false);
+
+    // 3. Unconfigured WhatsApp provider returns exact 503 message
+    setTestWhatsAppOtpProvider(null);
+    process.env.WHATSAPP_OTP_PROVIDER = 'meta';
+    const unconfRes = await jsonPost('/api/v1/auth/patient/send-otp', { mobile: '9825099001' });
+    assert.equal(unconfRes.status, 503);
+    assert.equal(unconfRes.data.message, WHATSAPP_OTP_MESSAGES.unavailable);
+
+    // Restore mock WhatsApp provider
+    process.env.WHATSAPP_OTP_PROVIDER = 'mock';
+    setTestWhatsAppOtpProvider(mockProvider);
+
+    // 4. Send OTP on WhatsApp for registered mobile
+    const send1 = await jsonPost('/api/v1/auth/patient/send-otp', { mobile: '9825099001' });
+    assert.equal(send1.status, 200);
+    assert.equal(send1.data.message, WHATSAPP_OTP_MESSAGES.sent);
+    assert.equal(send1.data.channel, 'whatsapp');
+    assert.equal(send1.data.deliveryStatus, 'accepted_by_provider');
+    assert.equal('otp' in send1.data, false);
+    assert.equal('patientName' in send1.data, false);
+    const ch1Id = String(send1.data.challengeId);
+    const lastSent = sentOtps[sentOtps.length - 1];
+    assert.ok(lastSent && /^\d{6}$/.test(lastSent.otpCode));
+
+    // Never persisted plaintext or logged
+    const otpFilePath = path.resolve(tempDir, '.data', 'taqvion_server_otp_state.json');
+    const otpFileRaw = fs.readFileSync(otpFilePath, 'utf8');
+    assert.equal(otpFileRaw.includes(lastSent.otpCode), false);
+    assert.equal(capturedLogs.some((l) => JSON.stringify(l).includes(lastSent.otpCode)), false);
+
+    // 5. Meta webhook HMAC rejection + valid delivery status update on otp_state
+    const whPayload = JSON.stringify({
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                statuses: [{ id: lastSent.requestId, status: 'delivered' }],
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const badWh = await fetch(`${baseUrl}/api/v1/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-hub-signature-256': 'sha256=deadbeef',
+      },
+      body: whPayload,
+    });
+    assert.equal(badWh.status, 401);
+
+    const goodWh = await fetch(`${baseUrl}/api/v1/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-hub-signature-256': signMetaWebhook(whPayload, 'test-meta-app-secret'),
+      },
+      body: whPayload,
+    });
+    assert.equal(goodWh.status, 200);
+    const otpStateAfterWh = JSON.parse(fs.readFileSync(otpFilePath, 'utf8')) as {
+      challenges: Array<{ providerRequestId?: string; deliveryStatus: string }>;
+    };
+    assert.equal(
+      otpStateAfterWh.challenges.find((c) => c.providerRequestId === lastSent.requestId)?.deliveryStatus,
+      'delivered'
+    );
+
+    // 6. Wrong OTP returns exact WhatsApp error
+    const wrongOtp = await jsonPost('/api/v1/auth/patient/verify-otp', {
+      mobile: '9825099001',
+      otp: lastSent.otpCode === '000000' ? '111111' : '000000',
+      challengeId: ch1Id,
+    });
+    assert.equal(wrongOtp.status, 401);
+    assert.equal(wrongOtp.data.message, WHATSAPP_OTP_MESSAGES.incorrect);
+
+    // 7. Concurrent verify: only 1 succeeds
+    const [rA, rB] = await Promise.all([
+      jsonPost('/api/v1/auth/patient/verify-otp', { mobile: '9825099001', otp: lastSent.otpCode, challengeId: ch1Id }),
+      jsonPost('/api/v1/auth/patient/verify-otp', { mobile: '9825099001', otp: lastSent.otpCode, challengeId: ch1Id }),
+    ]);
+    const winners = [rA, rB].filter((r) => r.status === 200);
+    assert.equal(winners.length, 1);
+    const win = winners[0];
+
+    // 8. Complete multi-profile selection if required
+    let patientToken: string;
+    if (win.data.requiresSelection) {
+      const selToken = String(win.data.selectionToken);
+      const profiles = win.data.profiles as Array<{ patientId: string }>;
+      assert.ok(profiles.length >= 2);
+      const badPick = await jsonPost('/api/v1/auth/patient/verify-otp', {
+        selectionToken: selToken,
+        patientId: 'pat-unauthorized',
+      });
+      assert.equal(badPick.status, 403);
+      const goodPick = await jsonPost('/api/v1/auth/patient/verify-otp', {
+        selectionToken: selToken,
+        patientId: profiles[0].patientId,
+      });
+      assert.equal(goodPick.status, 200);
+      assert.equal(goodPick.data.message, WHATSAPP_OTP_MESSAGES.verified);
+      patientToken = String(goodPick.data.accessToken);
+    } else {
+      patientToken = String(win.data.accessToken);
+    }
+
+    // 9. Patient snapshot isolation & read-only sync guard
+    const snapRes = await jsonGet('/api/v1/state/snapshot', { Authorization: `Bearer ${patientToken}` });
+    assert.equal(snapRes.status, 200);
+    const snapDb = snapRes.data.db as { patients: Array<{ mobile: string }>; otpChallenges: unknown[] };
+    assert.equal(snapDb.otpChallenges.length, 0);
+    assert.ok(snapDb.patients.every((p) => p.mobile.replace(/\D/g, '').slice(-10) === '9825099001'));
+    const syncBlocked = await jsonPost(
+      '/api/v1/state/sync',
+      { clientMutationId: 'mut-wa-block', baseRevision: 0, db: snapDb },
+      { Authorization: `Bearer ${patientToken}` }
+    );
+    assert.equal(syncBlocked.status, 403);
+
+    // 10. Logout revokes token
+    const logoutRes = await jsonPost('/api/v1/auth/patient/logout', {}, { Authorization: `Bearer ${patientToken}` });
+    assert.equal(logoutRes.status, 200);
+    const afterLogout = await jsonGet('/api/v1/auth/patient/session', { Authorization: `Bearer ${patientToken}` });
+    assert.equal(afterLogout.status, 401);
+
+    // 11. Lockout test on freshly registered patient
+    const regPat = await jsonPost('/api/v1/auth/patient-register', {
+      hospitalId: 'hosp-arogya-1',
+      fullName: 'WA Lockout Test',
+      mobile: '9825022334',
+      email: 'wa.lockout@example.com',
+      password: 'Password#1234',
+      ageYears: 29,
+      gender: 'female',
+    });
+    assert.ok(regPat.status === 200 || regPat.status === 201);
+    const lockSend = await jsonPost('/api/v1/auth/patient/send-otp', { mobile: '9825022334' });
+    assert.equal(lockSend.status, 200);
+    const lockOtp = sentOtps[sentOtps.length - 1].otpCode;
+    const badCode = lockOtp === '444444' ? '555555' : '444444';
+    for (let i = 0; i < 4; i += 1) {
+      const r = await jsonPost('/api/v1/auth/patient/verify-otp', {
+        mobile: '9825022334',
+        otp: badCode,
+        challengeId: String(lockSend.data.challengeId),
+      });
+      assert.equal(r.status, 401);
+      assert.equal(r.data.message, WHATSAPP_OTP_MESSAGES.incorrect);
+    }
+    const lockRes = await jsonPost('/api/v1/auth/patient/verify-otp', {
+      mobile: '9825022334',
+      otp: badCode,
+      challengeId: String(lockSend.data.challengeId),
+    });
+    assert.equal(lockRes.status, 429);
+    assert.equal(lockRes.data.message, WHATSAPP_OTP_MESSAGES.tooManyAttempts);
+
+    // 11b. Admin Video Provider settings: email-as-OAuth-Client-ID rejected, non-HTTPS Jitsi rejected, Jitsi settings persist & test endpoint works
+    const ownerLogin = await jsonPost('/api/v1/auth/demo-login', { email: 'owner@arogyacare.in' });
+    assert.equal(ownerLogin.status, 200);
+    const ownerToken = String(ownerLogin.data.accessToken);
+
+    const emailAsClientId = await jsonPost(
+      '/api/v1/integrations/google',
+      { hospitalId: 'hosp-arogya-1', clientId: 'taqvion91@gmail.com', videoProviderMode: 'google_meet' },
+      { Authorization: `Bearer ${ownerToken}` }
+    );
+    assert.equal(emailAsClientId.status, 400);
+    assert.equal(emailAsClientId.data.code, 'INVALID_OAUTH_CLIENT_ID');
+
+    const badJitsiUrl = await jsonPost(
+      '/api/v1/integrations/google',
+      { hospitalId: 'hosp-arogya-1', jitsiBaseUrl: 'http://meet.jit.si', videoProviderMode: 'jitsi' },
+      { Authorization: `Bearer ${ownerToken}` }
+    );
+    assert.equal(badJitsiUrl.status, 400);
+    assert.equal(badJitsiUrl.data.code, 'INVALID_JITSI_URL');
+
+    const saveJitsi = await jsonPost(
+      '/api/v1/integrations/google',
+      {
+        hospitalId: 'hosp-arogya-1',
+        videoProviderMode: 'jitsi',
+        jitsiEnabled: true,
+        jitsiBaseUrl: 'https://meet.jit.si',
+        jitsiRecordingDisabled: true,
+        jitsiLiveStreamingDisabled: true,
+      },
+      { Authorization: `Bearer ${ownerToken}` }
+    );
+    assert.equal(saveJitsi.status, 200);
+    const cfgAfterSave = await jsonGet('/api/v1/integrations/config?hospitalId=hosp-arogya-1', {
+      Authorization: `Bearer ${ownerToken}`,
+    });
+    assert.equal(cfgAfterSave.status, 200);
+    const gCfg = cfgAfterSave.data.google as {
+      videoProviderMode: string;
+      videoProviderStatus: string;
+      jitsiEnabled: boolean;
+      jitsiBaseUrl: string;
+      jitsiRecordingDisabled: boolean;
+      jitsiLiveStreamingDisabled: boolean;
+    };
+    assert.equal(gCfg.videoProviderMode, 'jitsi');
+    assert.equal(gCfg.videoProviderStatus, 'ready');
+    assert.equal(gCfg.jitsiEnabled, true);
+    assert.equal(gCfg.jitsiBaseUrl, 'https://meet.jit.si');
+    assert.equal(gCfg.jitsiRecordingDisabled, true);
+    assert.equal(gCfg.jitsiLiveStreamingDisabled, true);
+
+    const testJitsi = await jsonPost(
+      '/api/v1/integrations/video/test',
+      { hospitalId: 'hosp-arogya-1', provider: 'jitsi', jitsiBaseUrl: 'https://meet.jit.si' },
+      { Authorization: `Bearer ${ownerToken}` }
+    );
+    assert.equal(testJitsi.status, 200);
+    assert.equal(testJitsi.data.status, 'ready');
+
+    const testGoogle = await jsonPost(
+      '/api/v1/integrations/video/test',
+      { hospitalId: 'hosp-arogya-1', provider: 'google_meet' },
+      { Authorization: `Bearer ${ownerToken}` }
+    );
+    assert.equal(testGoogle.status, 200);
+    assert.equal(testGoogle.data.status, 'not_configured');
+
+    // 12. Staff demo login + Telemedicine Video Meeting Generate, Secure Join Gateway & Cancel
+    const docLogin = await jsonPost('/api/v1/auth/demo-login', { email: 'doctor@arogyacare.in' });
+    assert.equal(docLogin.status, 200);
+    const docToken = String(docLogin.data.accessToken);
+    const docSnap = await jsonGet('/api/v1/state/snapshot', { Authorization: `Bearer ${docToken}` });
+    const tcList = (docSnap.data.db as { teleconsultSessions?: Array<{ id: string }> }).teleconsultSessions || [];
+    const tcId = tcList[0]?.id || 'tc-demo-1';
+
+    // Jitsi generation returns READY, opaque /consult/join/:token URL, and recordingDisabledByDefault
+    const jitsiRes = await jsonPost(
+      '/api/v1/telemedicine/meeting/generate',
+      {
+        hospitalId: 'hosp-arogya-1',
+        teleconsultId: tcId,
+        provider: 'jitsi',
+        startIso: new Date().toISOString(),
+      },
+      { Authorization: `Bearer ${docToken}` }
+    );
+    assert.equal(jitsiRes.status, 200);
+    assert.equal(jitsiRes.data.status, 'READY');
+    assert.equal(jitsiRes.data.provider, 'jitsi');
+    assert.match(String(jitsiRes.data.consultJoinUrl), /\/consult\/join\/[A-Za-z0-9_-]{20,}$/);
+    assert.equal(jitsiRes.data.recordingDisabledByDefault, true);
+    const jitsiRawUrl = String(jitsiRes.data.meetingUrl);
+    const jitsiToken = String(jitsiRes.data.consultJoinUrl).split('/consult/join/')[1];
+
+    // Cross-hospital generation denied
+    const crossHospRes = await jsonPost(
+      '/api/v1/telemedicine/meeting/generate',
+      { hospitalId: 'hosp-other-999', teleconsultId: tcId, provider: 'jitsi' },
+      { Authorization: `Bearer ${docToken}` }
+    );
+    assert.equal(crossHospRes.status, 403);
+
+    // Secure Join Gateway: metadata does NOT expose meetingUrl before consent
+    const joinInfo = await jsonGet(`/api/v1/public/consult/join/${jitsiToken}`);
+    if (joinInfo.status === 200) {
+      assert.equal('meetingUrl' in joinInfo.data, false, 'Meeting URL must not leak before consent');
+      assert.equal(joinInfo.data.requiresConsent, true);
+
+      // Consent required check
+      const noConsent = await jsonPost(`/api/v1/public/consult/join/${jitsiToken}/consent`, {
+        consentAccepted: false,
+      });
+      assert.equal(noConsent.status, 400);
+      assert.equal(noConsent.data.code, 'CONSENT_REQUIRED');
+
+      // With consent accepted, patient receives exact SAME room URL as doctor
+      const withConsent = await jsonPost(`/api/v1/public/consult/join/${jitsiToken}/consent`, {
+        consentAccepted: true,
+        viewerName: 'Test Patient',
+      });
+      assert.equal(withConsent.status, 200);
+      assert.equal(withConsent.data.meetingUrl, jitsiRawUrl);
+      assert.equal(withConsent.data.recordingDisabledByDefault, true);
+    }
+
+    // Manual invalid link blocked
+    const badManual = await jsonPost(
+      '/api/v1/telemedicine/meeting/generate',
+      { hospitalId: 'hosp-arogya-1', teleconsultId: tcId, provider: 'manual', manualUrl: 'https://phish.example.com/x' },
+      { Authorization: `Bearer ${docToken}` }
+    );
+    assert.equal(badManual.status, 400);
+
+    // Manual valid HTTPS Google Meet link accepted (revokes previous Jitsi token!)
+    const goodManual = await jsonPost(
+      '/api/v1/telemedicine/meeting/generate',
+      { hospitalId: 'hosp-arogya-1', teleconsultId: tcId, provider: 'manual', manualUrl: 'https://meet.google.com/abc-defg-hij' },
+      { Authorization: `Bearer ${docToken}` }
+    );
+    assert.equal(goodManual.status, 200);
+    assert.equal(goodManual.data.provider, 'manual');
+    const revokedOld = await jsonGet(`/api/v1/public/consult/join/${jitsiToken}`);
+    assert.equal(revokedOld.status, 410);
+    const manualToken = String(goodManual.data.consultJoinUrl).split('/consult/join/')[1];
+
+    // Google Meet unconfigured returns honest 422 (no fake link)
+    const gUnconf = await jsonPost(
+      '/api/v1/telemedicine/meeting/generate',
+      { hospitalId: 'hosp-arogya-1', teleconsultId: tcId, provider: 'google_meet' },
+      { Authorization: `Bearer ${docToken}` }
+    );
+    assert.equal(gUnconf.status, 422);
+    assert.equal(gUnconf.data.code, 'GOOGLE_NOT_CONNECTED');
+
+    // Cancel clears meeting state & revokes active join token
+    if (tcList[0]?.id) {
+      const cancelRes = await jsonPost(
+        '/api/v1/telemedicine/meeting/cancel',
+        { hospitalId: 'hosp-arogya-1', teleconsultId: tcList[0].id },
+        { Authorization: `Bearer ${docToken}` }
+      );
+      assert.equal(cancelRes.status, 200);
+      assert.equal(cancelRes.data.status, 'cancelled');
+      const afterCancel = await jsonGet(`/api/v1/public/consult/join/${manualToken}`);
+      assert.equal(afterCancel.status, 410);
+    }
+
+    // 13. Public hospital doctors endpoint returns normalized telemedicine label & schedule flags
+    const pubDocs = await jsonGet('/api/v1/public/hospitals/hosp-arogya-1/doctors');
+    assert.equal(pubDocs.status, 200);
+    const docsArr = pubDocs.data.doctors as Array<{
+      canonicalServiceLabel?: string;
+      hasVideoSchedule?: boolean;
+      supportsOnline?: boolean;
+    }>;
+    assert.ok(docsArr.length >= 1);
+    assert.equal(docsArr[0].canonicalServiceLabel, 'Telemedicine / Video Consultation');
+    assert.equal(typeof docsArr[0].hasVideoSchedule, 'boolean');
+    assert.equal(typeof docsArr[0].supportsOnline, 'boolean');
+
+    // 14. Staff regression & Founder demo-login lock
+    for (const email of ['owner@arogyacare.in', 'reception@arogyacare.in', 'nurse@arogyacare.in']) {
+      const sr = await jsonPost('/api/v1/auth/demo-login', { email });
+      assert.equal(sr.status, 200);
+      assert.ok(sr.data.accessToken);
+    }
+    const founderDemo = await jsonPost('/api/v1/auth/demo-login', { email: 'taqvion91@gmail.com' });
+    assert.ok(founderDemo.status === 403 || founderDemo.status === 404);
+  } finally {
+    setOtpLogSink(null);
+    setTestWhatsAppOtpProvider(null);
+    if (server) {
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+    }
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    process.chdir(origCwd);
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});

@@ -588,56 +588,63 @@ export function PatientPortalPage() {
           <div className={`${cardCls} space-y-2.5`}>
             <div className="flex items-center justify-between">
               <h2 className={headingCls}>Video Teleconsultations ({myTeleSessions.length})</h2>
-              <StatusChip tone="blue" label="Mock WebRTC Room" />
+              <StatusChip tone="blue" label="Consent-Protected Video Room" />
             </div>
             {myTeleSessions.length === 0 ? (
               <p className="text-slate-500">No video teleconsultations booked yet.</p>
             ) : (
               <div className="space-y-2.5">
-                {myTeleSessions.map((tc) => (
-                  <div key={tc.id} className="rounded-lg border border-slate-200 p-3 flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <div className="font-bold text-[#020B2D]">
-                        {tc.scheduledDate} · {tc.slotTime} — {tc.doctorName} ({tc.roomCode})
+                {myTeleSessions.map((tc) => {
+                  const providerLabel =
+                    tc.videoProvider === 'jitsi'
+                      ? 'Jitsi Meet'
+                      : tc.videoProvider === 'manual'
+                        ? 'Verified Link'
+                        : tc.videoProvider === 'google_meet'
+                          ? 'Google Meet'
+                          : 'Pending Setup';
+                  const isReady = Boolean(tc.meetingUrl && tc.meetingProviderStatus === 'created');
+                  return (
+                    <div key={tc.id} className="rounded-lg border border-slate-200 p-3 flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="font-bold text-[#020B2D]">
+                          {tc.scheduledDate} · {tc.slotTime} — {tc.doctorName} ({tc.roomCode})
+                        </div>
+                        <div className="text-xs text-slate-600">
+                          {tc.departmentName} · {providerLabel} · Fee {formatINR(tc.feePaise)} ({tc.paymentStatus.toUpperCase()}) · {tc.chiefComplaint}
+                        </div>
+                        {(tc.status === 'booked' || tc.status === 'patient_waiting') && (
+                          <div className="text-[11px] text-amber-800 mt-0.5">
+                            {isReady
+                              ? 'Meeting link is READY — accept informed consent to join when waiting for the doctor.'
+                              : 'Waiting for doctor to prepare the video consultation room.'}
+                          </div>
+                        )}
                       </div>
-                      <div className="text-xs text-slate-600">
-                        {tc.departmentName} · Fee {formatINR(tc.feePaise)} ({tc.paymentStatus.toUpperCase()}) · {tc.chiefComplaint}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <StatusChip
+                          tone={tc.status === 'completed' ? 'green' : tc.status === 'cancelled' ? 'red' : isReady ? 'green' : 'amber'}
+                          label={tc.status === 'completed' || tc.status === 'cancelled' ? tc.status : isReady ? 'READY' : 'Waiting'}
+                        />
+                        {tc.paymentStatus === 'pending' && tc.status !== 'cancelled' && (
+                          <Button variant="outline" size="sm" onClick={() => handlePayTeleUpi(tc.id)}>
+                            Pay {formatINR(tc.feePaise)} (UPI)
+                          </Button>
+                        )}
+                        {(tc.status === 'booked' || tc.status === 'patient_waiting' || tc.status === 'in_consultation') && (
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            leftIcon={<Video className="h-3.5 w-3.5" />}
+                            onClick={() => setActiveTeleRoomId(tc.id)}
+                          >
+                            {tc.preConsultConsent ? 'Join Video Call' : 'Consent & Join'}
+                          </Button>
+                        )}
                       </div>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <StatusChip
-                        tone={tc.status === 'completed' ? 'green' : tc.status === 'patient_waiting' || tc.status === 'in_consultation' ? 'blue' : 'amber'}
-                        label={tc.status.replace('_', ' ')}
-                      />
-                      {tc.meetingUrl && tc.status !== 'completed' && tc.status !== 'cancelled' && (
-                        <a
-                          href={tc.meetingUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 rounded-lg bg-[#020B2D] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0F1D4A]"
-                        >
-                          <ExternalLink className="h-3.5 w-3.5" />
-                          Join Video Consultation
-                        </a>
-                      )}
-                      {tc.paymentStatus === 'pending' && (
-                        <Button variant="outline" size="sm" onClick={() => handlePayTeleUpi(tc.id)}>
-                          Pay {formatINR(tc.feePaise)} (UPI)
-                        </Button>
-                      )}
-                      {(tc.status === 'booked' || tc.status === 'patient_waiting' || tc.status === 'in_consultation') && (
-                        <Button
-                          variant="primary"
-                          size="sm"
-                          leftIcon={<Video className="h-3.5 w-3.5" />}
-                          onClick={() => setActiveTeleRoomId(tc.id)}
-                        >
-                          {tc.preConsultConsent ? 'Join Video Room' : 'Consent & Join'}
-                        </Button>
-                      )}
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

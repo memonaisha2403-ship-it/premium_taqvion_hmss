@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
-import { Building2, KeyRound, Lock, ShieldCheck } from 'lucide-react';
+import { Building2, KeyRound, Lock, MessageCircle, ShieldCheck } from 'lucide-react';
 import { api } from '../../api';
 import { integrationsClient, type PublicHospitalSummary } from '../../api/integrationsClient';
 import {
@@ -290,7 +290,7 @@ export function LoginPage() {
       setOtpMobile(mobile);
       setOtpChallengeId(res.challengeId ?? null);
       setOtpDigits(['', '', '', '', '', '']);
-      setOtpInfoMessage(res.message || 'OTP has been sent to your registered mobile number.');
+      setOtpInfoMessage(res.message || 'Your verification code has been sent to your registered WhatsApp number.');
       setOtpResendSeconds(res.resendCooldownSeconds ?? 60);
       setOtpExpirySeconds(res.expiresInSeconds ?? 300);
       setOtpStep('verify');
@@ -299,7 +299,7 @@ export function LoginPage() {
       setAuthError(
         err instanceof Error
           ? err.message
-          : 'SMS service is currently unavailable. Please contact the hospital.'
+          : 'WhatsApp verification service is currently unavailable. Please contact the hospital.'
       );
     } finally {
       setOtpSending(false);
@@ -320,7 +320,7 @@ export function LoginPage() {
       const res = await resendPatientOtpAsync(mobile);
       setOtpChallengeId(res.challengeId ?? null);
       setOtpDigits(['', '', '', '', '', '']);
-      setOtpInfoMessage(res.message || 'OTP has been sent to your registered mobile number.');
+      setOtpInfoMessage(res.message || 'Your verification code has been sent to your registered WhatsApp number.');
       setOtpResendSeconds(res.resendCooldownSeconds ?? 60);
       setOtpExpirySeconds(res.expiresInSeconds ?? 300);
       window.setTimeout(() => otpInputRefs.current[0]?.focus(), 30);
@@ -328,7 +328,7 @@ export function LoginPage() {
       setAuthError(
         err instanceof Error
           ? err.message
-          : 'SMS service is currently unavailable. Please contact the hospital.'
+          : 'WhatsApp verification service is currently unavailable. Please contact the hospital.'
       );
     } finally {
       setOtpSending(false);
@@ -399,7 +399,7 @@ export function LoginPage() {
     setAuthError(null);
     const code = otpDigits.join('');
     if (!/^\d{6}$/.test(code)) {
-      setAuthError('The OTP entered is incorrect. Please try again.');
+      setAuthError('The OTP entered is incorrect.');
       return;
     }
     setOtpVerifying(true);
@@ -540,7 +540,7 @@ export function LoginPage() {
                 ? `No initial founder password is configured on the server yet. Set a strong password (min 10 characters) for ${founderStatus?.founderEmail}. This setup locks immediately after completion.`
                 : authMode === 'patient_register'
                   ? 'Register under your hospital to book consultations, track the live waiting room, join Google Meet calls, and view prescriptions.'
-                  : 'Enter your registered 10-digit mobile number to receive a one-time verification code.'}
+                  : 'Receive your verification code on WhatsApp.'}
           </p>
 
           {backendOffline && (
@@ -717,8 +717,9 @@ export function LoginPage() {
                     className="w-full"
                     isLoading={otpSending}
                     disabled={otpSending}
+                    leftIcon={!otpSending ? <MessageCircle className="h-4 w-4" /> : undefined}
                   >
-                    {otpSending ? 'Sending OTP...' : 'Send OTP'}
+                    {otpSending ? 'Sending OTP...' : 'Send OTP on WhatsApp'}
                   </Button>
                 </form>
               )}

@@ -397,48 +397,102 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
     }
   };
 
-  const handleGenerateGoogleMeet = async () => {
+  const [manualMeetUrl, setManualMeetUrl] = useState('');
+  const [showManualInput, setShowManualInput] = useState(false);
+
+  const handleGenerateMeeting = async (provider: 'google_meet' | 'jitsi' | 'manual') => {
     setMeetBusy(true);
     setMeetError(null);
     try {
       const startIso = `${tc.scheduledDate}T${tc.slotTime}:00+05:30`;
-      const res = await integrationsClient.createGoogleMeetLink({
+      const res = await integrationsClient.generateVideoMeeting({
         hospitalId: tc.hospitalId,
         teleconsultId: tc.id,
+        appointmentId: tc.appointmentId,
+        provider,
+        manualUrl: provider === 'manual' ? manualMeetUrl.trim() : undefined,
         summary: `Video Consultation: ${tc.doctorName} & ${tc.patientName}`,
         description: `TAQVION HMS Teleconsultation (${tc.roomCode}) · UHID ${tc.patientUhid}`,
         startIso,
         durationMinutes: 20,
       });
+      setShowManualInput(false);
+      setManualMeetUrl('');
       pushToast({
         variant: 'success',
-        title: 'Google Meet link generated',
-        message: 'Saved to HMS and available to both doctor & patient.',
+        title:
+          provider === 'jitsi'
+            ? 'Secure Jitsi room created (READY)'
+            : provider === 'manual'
+              ? 'Manual meeting link attached (READY)'
+              : 'Google Meet link generated (READY)',
+        message: 'Saved to HMS with opaque patient join link. Recording disabled by default.',
       });
-      void integrationsClient.notifyAppointmentEvent(session, {
-        templateKey: 'join_teleconsultation',
-        hospitalId: tc.hospitalId,
-        branchId: tc.branchId,
-        appointmentId: tc.appointmentId,
-        teleconsultId: tc.id,
-        patientName: tc.patientName,
-        patientPhone: tc.patientMobile,
-        doctorName: tc.doctorName,
-        appointmentDate: tc.scheduledDate,
-        slotTime: tc.slotTime,
-        appointmentType: 'teleconsultation',
-        meetingUrl: res.meetingUrl,
-        notifyDoctor: true,
-      });
+      try {
+        const waRes = await integrationsClient.notifyAppointmentEvent(session, {
+          templateKey: 'join_teleconsultation',
+          hospitalId: tc.hospitalId,
+          branchId: tc.branchId,
+          appointmentId: tc.appointmentId,
+          teleconsultId: tc.id,
+          patientName: tc.patientName,
+          patientPhone: tc.patientMobile,
+          doctorName: tc.doctorName,
+          appointmentDate: tc.scheduledDate,
+          slotTime: tc.slotTime,
+          appointmentType: 'teleconsultation',
+          meetingUrl: res.consultJoinUrl || res.meetingUrl,
+          notifyDoctor: true,
+        });
+        const anyFailed = (waRes?.logs || []).some((l) => l.status === 'failed' || l.status === 'queued');
+        if (anyFailed || (waRes?.logs || []).length === 0) {
+          pushToast({
+            variant: 'warning',
+            title: 'WhatsApp configuration required',
+            message: 'Use "Copy Patient Join Link" to share the secure link manually.',
+          });
+        }
+      } catch {
+        pushToast({
+          variant: 'warning',
+          title: 'WhatsApp not configured',
+          message: 'Room is READY. Use "Copy Patient Join Link" to share it with the patient.',
+        });
+      }
       localRefresh();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to generate Google Meet link.';
+      const msg = err instanceof Error ? err.message : 'Unable to create video meeting.';
       setMeetError(msg);
-      pushToast({ variant: 'error', title: 'Google Meet Not Connected', message: msg });
+      pushToast({ variant: 'error', title: 'Video Link Unavailable', message: msg });
     } finally {
       setMeetBusy(false);
     }
   };
+
+  const handleCancelVideoSession = async () => {
+    setMeetBusy(true);
+    setMeetError(null);
+    try {
+      await integrationsClient.cancelVideoMeeting({
+        hospitalId: tc.hospitalId,
+        teleconsultId: tc.id,
+      });
+      pushToast({
+        variant: 'info',
+        title: 'Video session cancelled',
+        message: 'Opaque patient join links have been revoked and can no longer be used.',
+      });
+      localRefresh();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to cancel video session.';
+      setMeetError(msg);
+      pushToast({ variant: 'error', title: 'Cancel failed', message: msg });
+    } finally {
+      setMeetBusy(false);
+    }
+  };
+
+  const handleGenerateGoogleMeet = () => handleGenerateMeeting('google_meet');
 
   const handleToggleScreenShare = async () => {
     if (!providerRef.current) return;
@@ -536,85 +590,179 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
           </div>
         </div>
 
-        {/* Verified Google Meet Action Bar */}
+        {/* Multi-Provider Video Action Bar (Jitsi Meet / Google Meet / Manual Verified Link) */}
         <div className="rounded-lg border border-blue-200 bg-blue-50/70 px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
-          {tc.meetingUrl ? (
-            <>
-              <div className="min-w-0">
-                <div className="font-bold text-blue-950">Google Meet Link Ready</div>
-                <div className="font-mono text-[11px] text-blue-800 truncate max-w-md">{tc.meetingUrl}</div>
+          {tc.meetingUrl && tc.meetingProviderStatus === 'created' ? (
+            <div className="w-full space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex items-center gap-2 flex-wrap">
+                  <StatusChip tone="green" label="READY" />
+                  <span className="font-bold text-blue-950">
+                    {tc.videoProvider === 'jitsi'
+                      ? 'Jitsi Meet Room'
+                      : tc.videoProvider === 'manual'
+                        ? 'Verified Manual Link'
+                        : 'Google Meet'}
+                  </span>
+                  <span className="text-[11px] text-slate-600">Recording OFF by default</span>
+                </div>
+                <div className="font-mono text-[11px] text-blue-800 truncate max-w-md">
+                  {participantRole === 'patient' ? (tc.consultJoinUrl || 'Consent-protected room ready') : tc.meetingUrl}
+                </div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <a
-                  href={tc.meetingUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#020B2D] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0F1D4A]"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                  Join Google Meet
-                </a>
+                {participantRole === 'doctor' || tc.preConsultConsent ? (
+                  <a
+                    href={participantRole === 'patient' ? (tc.consultJoinUrl || tc.meetingUrl) : tc.meetingUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#020B2D] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0F1D4A]"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    Join Video Call
+                  </a>
+                ) : (
+                  <span className="text-[11px] font-semibold text-amber-800">
+                    Accept informed consent below to unlock Join Video Call.
+                  </span>
+                )}
                 <Button
                   variant="outline"
                   size="sm"
                   leftIcon={<Copy className="h-3.5 w-3.5" />}
                   onClick={() => {
-                    void navigator.clipboard?.writeText(tc.meetingUrl!);
-                    pushToast({ variant: 'info', title: 'Google Meet link copied' });
+                    void navigator.clipboard?.writeText(tc.consultJoinUrl || tc.meetingUrl!);
+                    pushToast({ variant: 'info', title: 'Patient join link copied' });
                   }}
                 >
-                  Copy
+                  Copy Patient Join Link
                 </Button>
                 {participantRole === 'doctor' && (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    leftIcon={<MessageSquare className="h-3.5 w-3.5" />}
-                    onClick={() => {
-                      void integrationsClient.notifyAppointmentEvent(session, {
-                        templateKey: 'join_teleconsultation',
-                        hospitalId: tc.hospitalId,
-                        branchId: tc.branchId,
-                        appointmentId: tc.appointmentId,
-                        teleconsultId: tc.id,
-                        patientName: tc.patientName,
-                        patientPhone: tc.patientMobile,
-                        doctorName: tc.doctorName,
-                        appointmentDate: tc.scheduledDate,
-                        slotTime: tc.slotTime,
-                        appointmentType: 'teleconsultation',
-                        meetingUrl: tc.meetingUrl,
-                        notifyDoctor: true,
-                      });
-                      pushToast({ variant: 'info', title: 'WhatsApp notification triggered' });
-                    }}
-                  >
-                    Send on WhatsApp
-                  </Button>
+                  <>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      leftIcon={<MessageSquare className="h-3.5 w-3.5" />}
+                      onClick={async () => {
+                        try {
+                          const waRes = await integrationsClient.notifyAppointmentEvent(session, {
+                            templateKey: 'join_teleconsultation',
+                            hospitalId: tc.hospitalId,
+                            branchId: tc.branchId,
+                            appointmentId: tc.appointmentId,
+                            teleconsultId: tc.id,
+                            patientName: tc.patientName,
+                            patientPhone: tc.patientMobile,
+                            doctorName: tc.doctorName,
+                            appointmentDate: tc.scheduledDate,
+                            slotTime: tc.slotTime,
+                            appointmentType: 'teleconsultation',
+                            meetingUrl: tc.consultJoinUrl || tc.meetingUrl,
+                            notifyDoctor: true,
+                          });
+                          const anySent = (waRes?.logs || []).some((l) => l.status === 'sent' || l.status === 'delivered' || l.status === 'read');
+                          pushToast({
+                            variant: anySent ? 'success' : 'warning',
+                            title: anySent ? 'Patient join link sent on WhatsApp' : 'WhatsApp configuration required',
+                            message: anySent
+                              ? 'WhatsApp accepted the consultation notification.'
+                              : 'Configure WhatsApp Cloud API in Branding & Integrations, or use Copy Patient Join Link.',
+                          });
+                        } catch {
+                          pushToast({
+                            variant: 'warning',
+                            title: 'WhatsApp configuration required',
+                            message: 'Use Copy Patient Join Link to share the link with the patient.',
+                          });
+                        }
+                      }}
+                    >
+                      Send Patient Join Link on WhatsApp
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      isLoading={meetBusy}
+                      onClick={() => void handleCancelVideoSession()}
+                    >
+                      Cancel Video Session
+                    </Button>
+                    {tc.status !== 'completed' && tc.status !== 'cancelled' && (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        onClick={() => handleOutcome('completed')}
+                      >
+                        Complete Consultation
+                      </Button>
+                    )}
+                  </>
                 )}
               </div>
-            </>
+            </div>
           ) : (
-            <>
-              <div className="flex items-start gap-2 text-amber-950">
-                <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
-                <div>
-                  <span className="font-bold">{providerInfo.providerName}</span> —{' '}
-                  {meetError || 'No Google Meet link generated yet. Connect Google Calendar in Admin → Branding & Integrations for authentic HD meeting links.'}
+            <div className="w-full space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-start gap-2 text-amber-950">
+                  <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+                  <div>
+                    <span className="font-bold">
+                      {tc.meetingProviderStatus === 'cancelled' ? 'Video Session Cancelled' : providerInfo.providerName}
+                    </span>{' '}
+                    —{' '}
+                    {meetError ||
+                      'No active meeting link yet. Create a secure Jitsi room, generate a Google Meet link, or attach a verified HTTPS link.'}
+                  </div>
                 </div>
+                {participantRole === 'doctor' && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      isLoading={meetBusy}
+                      leftIcon={<Video className="h-3.5 w-3.5" />}
+                      onClick={() => void handleGenerateMeeting('jitsi')}
+                    >
+                      Create Jitsi Room
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      isLoading={meetBusy}
+                      onClick={handleGenerateGoogleMeet}
+                    >
+                      Create Google Meet
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setShowManualInput((prev) => !prev)}
+                    >
+                      Add Manual Link
+                    </Button>
+                  </div>
+                )}
               </div>
-              {participantRole === 'doctor' && (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  isLoading={meetBusy}
-                  leftIcon={<Video className="h-3.5 w-3.5" />}
-                  onClick={handleGenerateGoogleMeet}
-                >
-                  Generate Google Meet Link
-                </Button>
+              {participantRole === 'doctor' && showManualInput && (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <input
+                    type="url"
+                    value={manualMeetUrl}
+                    onChange={(e) => setManualMeetUrl(e.target.value)}
+                    placeholder="https://meet.google.com/... or https://meet.jit.si/..."
+                    className="flex-1 min-w-[220px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#020B2D] focus:outline-none"
+                  />
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    isLoading={meetBusy}
+                    onClick={() => void handleGenerateMeeting('manual')}
+                  >
+                    Save Verified Link
+                  </Button>
+                </div>
               )}
-            </>
+            </div>
           )}
         </div>
 

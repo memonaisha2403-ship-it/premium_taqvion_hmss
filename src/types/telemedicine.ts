@@ -138,11 +138,16 @@ export interface TeleconsultSession extends BaseEntity {
   prescriptionId?: string;
   outcomeNotes?: string;
   cancellationReason?: string;
-  videoProvider?: 'google_meet' | 'webrtc_ready' | 'browser_room';
+  videoProvider?: 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready' | 'browser_room';
   meetingUrl?: string;
+  meetingUrlEncrypted?: string;
   meetingId?: string;
   calendarEventId?: string;
-  meetingProviderStatus?: 'not_configured' | 'pending' | 'created' | 'failed';
+  consultJoinUrl?: string;
+  linkVersion?: number;
+  meetingExpiresAt?: string;
+  meetingCancelledAt?: string;
+  meetingProviderStatus?: 'not_configured' | 'pending' | 'created' | 'failed' | 'cancelled';
   meetingProviderError?: string;
   whatsappNotifiedAt?: string;
 }

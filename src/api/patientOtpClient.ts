@@ -43,7 +43,8 @@ export interface PatientSessionStatusResponse {
   expiresAt?: string | null;
 }
 
-const DEFAULT_UNAVAILABLE_MESSAGE = 'SMS service is currently unavailable. Please contact the hospital.';
+const DEFAULT_UNAVAILABLE_MESSAGE =
+  'WhatsApp verification service is currently unavailable. Please contact the hospital.';
 
 async function safeParseJson<T>(res: Response): Promise<{ ok: boolean; data: T | null }> {
   const ct = res.headers.get('content-type') || '';
@@ -136,7 +137,7 @@ export const patientOtpClient = {
       throw new Error('Please enter a valid 10-digit Indian mobile number.');
     }
     if (!/^\d{6}$/.test(otp)) {
-      throw new Error('The OTP entered is incorrect. Please try again.');
+      throw new Error('The OTP entered is incorrect.');
     }
     const { ok, data } = await postOtpEndpoint<PatientOtpVerifyResponse>('/api/v1/auth/patient/verify-otp', {
       mobile,
@@ -144,7 +145,7 @@ export const patientOtpClient = {
       ...(params.challengeId ? { challengeId: params.challengeId } : {}),
     });
     if (!ok || !data.ok) {
-      throw new Error(data.message || 'The OTP entered is incorrect. Please try again.');
+      throw new Error(data.message || 'The OTP entered is incorrect.');
     }
     return data;
   },

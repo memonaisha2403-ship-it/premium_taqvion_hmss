@@ -83,7 +83,11 @@ export const integrationsClient = {
     clientId?: string;
     clientSecret?: string;
     refreshToken?: string;
-    videoProviderMode?: 'google_meet' | 'webrtc_ready';
+    jitsiEnabled?: boolean;
+    jitsiBaseUrl?: string;
+    jitsiRecordingDisabled?: boolean;
+    jitsiLiveStreamingDisabled?: boolean;
+    videoProviderMode?: 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
     disconnect?: boolean;
   }): Promise<HospitalIntegrationPublicConfig> {
     const res = await fetch('/api/v1/integrations/google', {
@@ -92,6 +96,154 @@ export const integrationsClient = {
       body: JSON.stringify(input),
     });
     return readJsonOrThrow<HospitalIntegrationPublicConfig>(res);
+  },
+
+  async testVideoConfig(input: {
+    hospitalId: string;
+    provider?: 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
+    jitsiBaseUrl?: string;
+  }): Promise<{
+    ok: boolean;
+    provider: 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
+    status: 'ready' | 'not_configured' | 'future';
+    message: string;
+    checkedUrl?: string;
+    allowedDomains?: string[];
+  }> {
+    const res = await fetch('/api/v1/integrations/video/test', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify(input),
+    });
+    return readJsonOrThrow(res);
+  },
+
+  async getConsultJoinInfo(token: string): Promise<{
+    ok: boolean;
+    hospital: { id: string; name: string; phone?: string; logoDataUrl?: string };
+    doctorName: string;
+    departmentName: string;
+    appointmentDate: string;
+    slotTime: string;
+    appointmentCode: string;
+    provider: 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
+    sessionStatus: string;
+    waitingForDoctor: boolean;
+    requiresConsent: boolean;
+    consentAccepted: boolean;
+    recordingDisabledByDefault: boolean;
+    expiresAt: string;
+  }> {
+    const res = await fetch(`/api/v1/public/consult/join/${encodeURIComponent(token)}`, {
+      cache: 'no-store',
+    });
+    return readJsonOrThrow(res);
+  },
+
+  async acceptConsultJoinConsent(input: {
+    token: string;
+    consentAccepted: boolean;
+    viewerName?: string;
+  }): Promise<{
+    ok: boolean;
+    provider: 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
+    meetingUrl: string;
+    recordingDisabledByDefault: boolean;
+  }> {
+    const res = await fetch(`/api/v1/public/consult/join/${encodeURIComponent(input.token)}/consent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        consentAccepted: input.consentAccepted,
+        viewerName: input.viewerName,
+      }),
+    });
+    return readJsonOrThrow(res);
+  },
+
+  async generateVideoMeeting(input: {
+    hospitalId: string;
+    teleconsultId: string;
+    appointmentId?: string;
+    provider: 'google_meet' | 'jitsi' | 'manual';
+    manualUrl?: string;
+    summary: string;
+    description?: string;
+    startIso: string;
+    durationMinutes?: number;
+    attendeeEmails?: string[];
+  }): Promise<{
+    ok: boolean;
+    provider: 'google_meet' | 'jitsi' | 'manual';
+    meetingId?: string;
+    meetingUrl: string;
+    calendarEventId?: string;
+    consultJoinUrl?: string;
+    status: string;
+    recordingDisabledByDefault?: boolean;
+  }> {
+    const res = await fetch('/api/v1/telemedicine/meeting/generate', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify(input),
+    });
+    const out = await readJsonOrThrow<{
+      ok: boolean;
+      provider: 'google_meet' | 'jitsi' | 'manual';
+      meetingId?: string;
+      meetingUrl: string;
+      calendarEventId?: string;
+      consultJoinUrl?: string;
+      status: string;
+      recordingDisabledByDefault?: boolean;
+    }>(res);
+    try {
+      const db = getDb();
+      const tc = db.teleconsultSessions.find((s) => s.id === input.teleconsultId);
+      if (tc) {
+        tc.videoProvider = out.provider;
+        tc.meetingUrl = out.meetingUrl;
+        tc.meetingId = out.meetingId;
+        tc.calendarEventId = out.calendarEventId;
+        tc.consultJoinUrl = out.consultJoinUrl;
+        tc.meetingProviderStatus = 'created';
+        tc.meetingProviderError = undefined;
+        tc.updatedAt = new Date().toISOString();
+        tc.version = (tc.version || 1) + 1;
+        persistDb(db);
+      }
+    } catch {
+      // ignore local cache sync errors
+    }
+    return out;
+  },
+
+  async cancelVideoMeeting(input: {
+    hospitalId: string;
+    teleconsultId: string;
+  }): Promise<{ ok: boolean; status: string }> {
+    const res = await fetch('/api/v1/telemedicine/meeting/cancel', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify(input),
+    });
+    const out = await readJsonOrThrow<{ ok: boolean; status: string }>(res);
+    try {
+      const db = getDb();
+      const tc = db.teleconsultSessions.find((s) => s.id === input.teleconsultId);
+      if (tc) {
+        tc.meetingUrl = undefined;
+        tc.consultJoinUrl = undefined;
+        tc.meetingProviderStatus = 'cancelled';
+        tc.meetingCancelledAt = new Date().toISOString();
+        tc.updatedAt = new Date().toISOString();
+        tc.version = (tc.version || 1) + 1;
+        persistDb(db);
+      }
+    } catch {
+      // ignore local cache sync errors
+    }
+    return out;
   },
 
   async createGoogleMeetLink(input: {
@@ -203,8 +355,11 @@ export const integrationsClient = {
       doctorId: string;
       fullName: string;
       departmentName: string;
+      canonicalServiceLabel?: string;
       designation: string;
       supportsOnline: boolean;
+      hasVideoSchedule?: boolean;
+      ineligibilityReason?: string;
       consultationFeePaise: number;
       slots: { time: string; available: boolean }[];
     }[];
@@ -498,8 +653,8 @@ export const integrationsClient = {
       meetingUrl?: string;
       notifyDoctor?: boolean;
     }
-  ): Promise<void> {
-    if (!getAuthToken()) return;
+  ): Promise<{ logs: WhatsAppNotificationLog[] }> {
+    if (!getAuthToken()) return { logs: [] };
     try {
       const db = getDb();
       const hosp = db.hospitals.find((h) => h.id === payload.hospitalId);
@@ -515,7 +670,7 @@ export const integrationsClient = {
         meetingUrl: payload.meetingUrl ?? '',
       };
 
-      const tasks: Promise<unknown>[] = [];
+      const tasks: Promise<{ log?: WhatsAppNotificationLog } | undefined>[] = [];
       if (payload.patientPhone) {
         tasks.push(
           this.sendWhatsAppNotification({
@@ -546,9 +701,16 @@ export const integrationsClient = {
           }).catch(() => undefined)
         );
       }
-      await Promise.allSettled(tasks);
+      const results = await Promise.allSettled(tasks);
+      const logs: WhatsAppNotificationLog[] = [];
+      for (const r of results) {
+        if (r.status === 'fulfilled' && r.value?.log) {
+          logs.push(r.value.log);
+        }
+      }
+      return { logs };
     } catch {
-      // Never break clinical workflow on notification failure
+      return { logs: [] };
     }
   },
 };

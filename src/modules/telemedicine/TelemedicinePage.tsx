@@ -530,8 +530,30 @@ export function TelemedicinePage() {
                             <span>Consent: {tc.preConsultConsent ? `Accepted (${tc.preConsultConsent.language.toUpperCase()})` : 'Pending'}</span>
                             <span>ID Check: {tc.identityCheck ? 'Confirmed' : 'Pending'}</span>
                             <span>Recording: {tc.recordingEnabled ? 'ON' : 'OFF (Default)'}</span>
+                            <span>
+                              Provider:{' '}
+                              <strong>
+                                {tc.videoProvider === 'jitsi'
+                                  ? 'Jitsi Meet'
+                                  : tc.videoProvider === 'manual'
+                                    ? 'Manual Link'
+                                    : tc.videoProvider === 'google_meet'
+                                      ? 'Google Meet'
+                                      : 'Not set'}
+                              </strong>
+                            </span>
+                            <span>
+                              Meeting:{' '}
+                              <strong>
+                                {tc.meetingProviderStatus === 'cancelled'
+                                  ? 'Cancelled'
+                                  : tc.meetingUrl && tc.meetingProviderStatus === 'created'
+                                    ? 'READY'
+                                    : 'Pending'}
+                              </strong>
+                            </span>
                             {tc.durationMinutes ? <span>Duration: {tc.durationMinutes}m</span> : null}
-                            {tc.meetingUrl && (
+                            {tc.meetingUrl && tc.meetingProviderStatus === 'created' && (
                               <a
                                 href={tc.meetingUrl}
                                 target="_blank"
@@ -539,7 +561,7 @@ export function TelemedicinePage() {
                                 className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:underline"
                               >
                                 <ExternalLink className="h-3 w-3" />
-                                Google Meet Ready
+                                Join Video Call
                               </a>
                             )}
                           </div>

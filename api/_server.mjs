@@ -1,6 +1,6 @@
 // server-api.ts
 import "dotenv/config";
-import crypto2 from "node:crypto";
+import crypto4 from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import express from "express";
@@ -659,6 +659,596 @@ function checkAndRecordRateLimit(map, key, windowSeconds, maxRequests, nowMs = D
   map[key] = { timestamps: recent };
   return { allowed: true };
 }
+
+// server/whatsappOtp.ts
+import crypto2 from "node:crypto";
+var WHATSAPP_OTP_MESSAGES = {
+  unavailable: "WhatsApp verification service is currently unavailable. Please contact the hospital.",
+  invalidMobile: "Please enter a valid 10-digit Indian mobile number.",
+  sent: "Your verification code has been sent to your registered WhatsApp number.",
+  incorrect: "The OTP entered is incorrect.",
+  expired: "Your OTP has expired. Please request a new OTP.",
+  tooManyAttempts: "Too many attempts. Please try again later.",
+  verified: "Verification successful. Opening your Patient Portal."
+};
+function normalizeEnv2(raw) {
+  if (typeof raw !== "string") return "";
+  let v = raw.trim();
+  if (v.length >= 2 && (v.startsWith('"') && v.endsWith('"') || v.startsWith("'") && v.endsWith("'"))) {
+    v = v.slice(1, -1).trim();
+  }
+  return v;
+}
+function clampInt2(raw, fallback, min, max) {
+  const cleaned = normalizeEnv2(raw);
+  if (!cleaned) return fallback;
+  const n = Number(cleaned);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+async function fetchWithTimeout2(url, init, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function loadWhatsAppOtpConfig(hospitalOverride) {
+  const isProd = isProductionRuntime();
+  const rawProvider = normalizeEnv2(process.env.WHATSAPP_OTP_PROVIDER).toLowerCase();
+  let providerName = "none";
+  const hasMetaCreds = Boolean(
+    (hospitalOverride?.accessToken || normalizeEnv2(process.env.WHATSAPP_ACCESS_TOKEN)) && (hospitalOverride?.phoneNumberId || normalizeEnv2(process.env.WHATSAPP_PHONE_NUMBER_ID))
+  );
+  const hasMsg91WaCreds = Boolean(
+    normalizeEnv2(process.env.MSG91_AUTH_KEY) && normalizeEnv2(process.env.MSG91_WHATSAPP_INTEGRATED_NUMBER) && normalizeEnv2(process.env.MSG91_WHATSAPP_OTP_TEMPLATE)
+  );
+  if (rawProvider === "meta" || rawProvider === "meta_cloud") {
+    providerName = "meta";
+  } else if (rawProvider === "msg91" || rawProvider === "msg91_whatsapp") {
+    providerName = "msg91_whatsapp";
+  } else if (rawProvider === "mock") {
+    providerName = "mock";
+  } else if (!rawProvider) {
+    if (hasMetaCreds) {
+      providerName = "meta";
+    } else if (hasMsg91WaCreds) {
+      providerName = "msg91_whatsapp";
+    }
+  }
+  const allowMockInDev = !isProd && providerName === "mock";
+  if (isProd && providerName === "mock") {
+    providerName = "none";
+  }
+  return {
+    providerName,
+    expirySeconds: clampInt2(process.env.OTP_EXPIRY_SECONDS, 300, 60, 300),
+    resendCooldownSeconds: clampInt2(process.env.OTP_RESEND_COOLDOWN_SECONDS, 60, 30, 300),
+    maxAttempts: clampInt2(process.env.OTP_MAX_ATTEMPTS, 5, 1, 10),
+    lockoutSeconds: clampInt2(process.env.OTP_LOCKOUT_MINUTES, 15, 1, 120) * 60,
+    dailyLimit: clampInt2(process.env.OTP_DAILY_LIMIT || process.env.OTP_DAILY_SMS_LIMIT, 250, 1, 1e5),
+    perMobileWindowSeconds: 15 * 60,
+    perMobileWindowMax: clampInt2(process.env.OTP_PER_MOBILE_LIMIT, 5, 1, 20),
+    perIpWindowSeconds: 15 * 60,
+    perIpWindowMax: clampInt2(process.env.OTP_PER_IP_LIMIT, 12, 1, 100),
+    appSecret: normalizeEnv2(hospitalOverride?.appSecret || process.env.WHATSAPP_APP_SECRET),
+    isProduction: isProd,
+    allowMockInDev,
+    timeoutMs: 1e4
+  };
+}
+var MetaCloudAPIProvider = class {
+  constructor(opts) {
+    this.name = "meta";
+    this.accessToken = normalizeEnv2(opts?.accessToken ?? process.env.WHATSAPP_ACCESS_TOKEN);
+    this.phoneNumberId = normalizeEnv2(opts?.phoneNumberId ?? process.env.WHATSAPP_PHONE_NUMBER_ID);
+    this.apiVersion = normalizeEnv2(opts?.apiVersion ?? process.env.WHATSAPP_API_VERSION) || "v21.0";
+    this.templateName = normalizeEnv2(opts?.templateName ?? process.env.WHATSAPP_OTP_TEMPLATE_NAME) || "taqvion_patient_otp";
+    this.languageCode = normalizeEnv2(opts?.languageCode ?? process.env.WHATSAPP_OTP_TEMPLATE_LANG) || "en";
+    this.includeUrlCopyButton = opts?.includeUrlCopyButton ?? normalizeEnv2(process.env.WHATSAPP_OTP_TEMPLATE_HAS_BUTTON).toLowerCase() === "true";
+    this.timeoutMs = opts?.timeoutMs ?? 1e4;
+  }
+  isConfigured() {
+    return Boolean(this.accessToken && this.phoneNumberId && this.templateName);
+  }
+  async sendOtp(params) {
+    if (!this.isConfigured()) {
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "rejected",
+        errorCode: "NOT_CONFIGURED",
+        safeMessage: "Meta WhatsApp Business Cloud API credentials missing."
+      };
+    }
+    const components = [
+      {
+        type: "body",
+        parameters: [{ type: "text", text: params.otpCode }]
+      }
+    ];
+    if (this.includeUrlCopyButton) {
+      components.push({
+        type: "button",
+        sub_type: "url",
+        index: "0",
+        parameters: [{ type: "text", text: params.otpCode }]
+      });
+    }
+    const url = `https://graph.facebook.com/${encodeURIComponent(this.apiVersion)}/${encodeURIComponent(this.phoneNumberId)}/messages`;
+    try {
+      const res = await fetchWithTimeout2(
+        url,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${this.accessToken}`,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            messaging_product: "whatsapp",
+            to: params.mobileDigits.replace(/\D/g, ""),
+            type: "template",
+            template: {
+              name: this.templateName,
+              language: { code: this.languageCode },
+              components
+            }
+          })
+        },
+        this.timeoutMs
+      );
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.messages?.[0]?.id) {
+        return {
+          accepted: false,
+          provider: this.name,
+          deliveryStatus: "rejected",
+          errorCode: "PROVIDER_REJECTED",
+          safeMessage: "Meta WhatsApp API rejected the OTP template request."
+        };
+      }
+      return {
+        accepted: true,
+        provider: this.name,
+        providerRequestId: json.messages[0].id,
+        deliveryStatus: json.messages[0].message_status === "sent" ? "sent" : "accepted_by_provider"
+      };
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "failed",
+        errorCode: isAbort ? "PROVIDER_TIMEOUT" : "NETWORK_ERROR",
+        safeMessage: isAbort ? "Meta WhatsApp request timed out." : "Meta WhatsApp network error."
+      };
+    }
+  }
+};
+var MSG91WhatsAppProvider = class {
+  constructor(opts) {
+    this.name = "msg91_whatsapp";
+    this.authKey = normalizeEnv2(opts?.authKey ?? process.env.MSG91_AUTH_KEY);
+    this.integratedNumber = normalizeEnv2(
+      opts?.integratedNumber ?? process.env.MSG91_WHATSAPP_INTEGRATED_NUMBER
+    ).replace(/\D/g, "");
+    this.templateName = normalizeEnv2(opts?.templateName ?? process.env.MSG91_WHATSAPP_OTP_TEMPLATE);
+    this.namespace = normalizeEnv2(opts?.namespace ?? process.env.MSG91_WHATSAPP_NAMESPACE);
+    this.timeoutMs = opts?.timeoutMs ?? 1e4;
+  }
+  isConfigured() {
+    return Boolean(this.authKey && this.integratedNumber && this.templateName);
+  }
+  async sendOtp(params) {
+    if (!this.isConfigured()) {
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "rejected",
+        errorCode: "NOT_CONFIGURED",
+        safeMessage: "MSG91 WhatsApp credentials missing."
+      };
+    }
+    const url = "https://api.msg91.com/api/v5/whatsapp/whatsapp-outbound-message/bulk/";
+    const payload = {
+      integrated_number: this.integratedNumber,
+      content_type: "template",
+      payload: {
+        messaging_product: "whatsapp",
+        type: "template",
+        template: {
+          name: this.templateName,
+          language: { code: "en", policy: "deterministic" },
+          ...this.namespace ? { namespace: this.namespace } : {},
+          to_and_components: [
+            {
+              to: [params.mobileDigits.replace(/\D/g, "")],
+              components: {
+                body_1: { type: "text", value: params.otpCode },
+                button_1: { subtype: "url", type: "text", value: params.otpCode }
+              }
+            }
+          ]
+        }
+      }
+    };
+    try {
+      const res = await fetchWithTimeout2(
+        url,
+        {
+          method: "POST",
+          headers: {
+            authkey: this.authKey,
+            "Content-Type": "application/json",
+            Accept: "application/json"
+          },
+          body: JSON.stringify(payload)
+        },
+        this.timeoutMs
+      );
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.hasError || json.status === "fail") {
+        return {
+          accepted: false,
+          provider: this.name,
+          deliveryStatus: "rejected",
+          errorCode: "PROVIDER_REJECTED",
+          safeMessage: "MSG91 WhatsApp API rejected the OTP request."
+        };
+      }
+      return {
+        accepted: true,
+        provider: this.name,
+        providerRequestId: json.data?.request_id || json.request_id || `msg91wa-${crypto2.randomUUID().slice(0, 8)}`,
+        deliveryStatus: "accepted_by_provider"
+      };
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "failed",
+        errorCode: isAbort ? "PROVIDER_TIMEOUT" : "NETWORK_ERROR",
+        safeMessage: isAbort ? "MSG91 WhatsApp request timed out." : "MSG91 WhatsApp network error."
+      };
+    }
+  }
+};
+var DevelopmentMockWhatsAppProvider = class {
+  constructor(sink) {
+    this.name = "mock";
+    this.sink = sink;
+  }
+  isConfigured() {
+    return !isProductionRuntime();
+  }
+  async sendOtp(params) {
+    if (isProductionRuntime()) {
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "rejected",
+        errorCode: "NOT_CONFIGURED",
+        safeMessage: "Mock WhatsApp provider is disabled in production."
+      };
+    }
+    const requestId = `wamock-${crypto2.randomUUID().slice(0, 8)}`;
+    if (this.sink) {
+      this.sink({ mobileE164: params.mobileE164, otpCode: params.otpCode, requestId });
+    }
+    return {
+      accepted: true,
+      provider: this.name,
+      providerRequestId: requestId,
+      deliveryStatus: "accepted_by_provider"
+    };
+  }
+};
+var testWhatsAppProviderOverride = null;
+function createWhatsAppOtpProvider(config, hospitalOverride) {
+  if (!config.isProduction && testWhatsAppProviderOverride) {
+    return testWhatsAppProviderOverride;
+  }
+  if (config.providerName === "meta") {
+    return new MetaCloudAPIProvider({
+      accessToken: hospitalOverride?.accessToken,
+      phoneNumberId: hospitalOverride?.phoneNumberId,
+      apiVersion: hospitalOverride?.apiVersion,
+      templateName: hospitalOverride?.otpTemplateName,
+      timeoutMs: config.timeoutMs
+    });
+  }
+  if (config.providerName === "msg91_whatsapp") {
+    return new MSG91WhatsAppProvider({ timeoutMs: config.timeoutMs });
+  }
+  if (config.providerName === "mock" && config.allowMockInDev && !config.isProduction) {
+    return new DevelopmentMockWhatsAppProvider();
+  }
+  return null;
+}
+function verifyMetaWebhookSignature(rawBody, headerSignature, appSecret) {
+  if (!headerSignature || !appSecret) return false;
+  const cleaned = headerSignature.trim().toLowerCase();
+  const expected = `sha256=${crypto2.createHmac("sha256", appSecret).update(rawBody, "utf8").digest("hex")}`;
+  const a = Buffer.from(cleaned, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto2.timingSafeEqual(a, b);
+}
+function mapWhatsAppDeliveryToOtpStatus(raw) {
+  const s = raw.trim().toLowerCase();
+  if (s === "delivered" || s === "read") return "delivered";
+  if (s === "sent") return "accepted_by_provider";
+  if (s === "failed" || s === "rejected") return "failed";
+  return null;
+}
+
+// server/videoProviders.ts
+import crypto3 from "node:crypto";
+var DEFAULT_ALLOWED_MANUAL_HOSTS = [
+  "meet.google.com",
+  "meet.jit.si",
+  "8x8.vc",
+  "zoom.us",
+  "daily.co"
+];
+function getEncryptionKey(serverSecret) {
+  return crypto3.createHash("sha256").update(`taqvion-meeting-enc:${serverSecret}`).digest();
+}
+function encryptMeetingUrl(url, serverSecret) {
+  const iv = crypto3.randomBytes(12);
+  const key = getEncryptionKey(serverSecret);
+  const cipher = crypto3.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(url, "utf8"), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return `${iv.toString("base64url")}.${authTag.toString("base64url")}.${encrypted.toString("base64url")}`;
+}
+function decryptMeetingUrl(cipherText, serverSecret) {
+  try {
+    const parts = cipherText.split(".");
+    if (parts.length !== 3) return null;
+    const [ivB64, tagB64, dataB64] = parts;
+    const key = getEncryptionKey(serverSecret);
+    const decipher = crypto3.createDecipheriv("aes-256-gcm", key, Buffer.from(ivB64, "base64url"));
+    decipher.setAuthTag(Buffer.from(tagB64, "base64url"));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(dataB64, "base64url")),
+      decipher.final()
+    ]);
+    return decrypted.toString("utf8");
+  } catch {
+    return null;
+  }
+}
+function generateOpaqueConsultToken() {
+  return crypto3.randomBytes(24).toString("base64url");
+}
+function normalizeJitsiBaseUrl(raw) {
+  const value = (raw || process.env.JITSI_BASE_URL || "https://meet.jit.si").trim().replace(/\/+$/, "");
+  try {
+    const u = new URL(value);
+    if (u.protocol !== "https:") return "https://meet.jit.si";
+    return u.origin + u.pathname.replace(/\/+$/, "");
+  } catch {
+    return "https://meet.jit.si";
+  }
+}
+function isAllowedManualMeetingUrl(rawUrl, customJitsiBaseUrl) {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { valid: false, reason: "Meeting URL is required." };
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { valid: false, reason: "Enter a valid HTTPS video meeting URL." };
+  }
+  if (parsed.protocol !== "https:") {
+    return { valid: false, reason: "Only HTTPS video meeting links are allowed." };
+  }
+  const host = parsed.hostname.toLowerCase();
+  const allowedHosts = [...DEFAULT_ALLOWED_MANUAL_HOSTS];
+  const jitsiHost = (() => {
+    try {
+      return new URL(normalizeJitsiBaseUrl(customJitsiBaseUrl)).hostname.toLowerCase();
+    } catch {
+      return "";
+    }
+  })();
+  if (jitsiHost && !allowedHosts.includes(jitsiHost)) {
+    allowedHosts.push(jitsiHost);
+  }
+  const extraHosts = (process.env.ALLOWED_MEETING_DOMAINS || "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
+  allowedHosts.push(...extraHosts);
+  const isAllowed = allowedHosts.some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
+  if (!isAllowed) {
+    return {
+      valid: false,
+      reason: "Use a verified provider link (Google Meet, Jitsi Meet, Zoom, or Daily)."
+    };
+  }
+  return { valid: true, normalizedUrl: parsed.toString() };
+}
+function createJitsiMeeting(ctx, baseUrl) {
+  const origin = normalizeJitsiBaseUrl(baseUrl);
+  const opaqueRoomId = `taqvion-${crypto3.randomBytes(16).toString("hex")}`;
+  const roomUrl = `${origin}/${opaqueRoomId}#config.prejoinPageEnabled=true&config.startWithAudioMuted=false&config.startWithVideoMuted=false&config.disableDeepLinking=true&config.localRecording.disable=true&config.fileRecordingsEnabled=false&config.liveStreamingEnabled=false`;
+  return {
+    ok: true,
+    provider: "jitsi",
+    meetingId: opaqueRoomId,
+    meetingUrl: roomUrl,
+    status: "created"
+  };
+}
+async function createGoogleMeetEvent(ctx, creds) {
+  let accessToken = (creds.liveAccessToken || "").trim();
+  const calendarId = (creds.calendarId || "primary").trim() || "primary";
+  if (!accessToken) {
+    if (!creds.clientId || !creds.clientSecret || !creds.refreshToken) {
+      return {
+        ok: false,
+        provider: "google_meet",
+        status: "not_configured",
+        errorCode: "GOOGLE_NOT_CONNECTED",
+        errorMessage: "Google Calendar & Meet is not connected for this hospital. Configure Google OAuth credentials in Admin \u2192 Branding & Integrations, switch to Jitsi Meet, or assign a verified manual link."
+      };
+    }
+    try {
+      const tokenResp = await fetch("https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id: creds.clientId,
+          client_secret: creds.clientSecret,
+          refresh_token: creds.refreshToken,
+          grant_type: "refresh_token"
+        })
+      });
+      const tokenJson = await tokenResp.json().catch(() => ({}));
+      if (!tokenResp.ok || !tokenJson.access_token) {
+        return {
+          ok: false,
+          provider: "google_meet",
+          status: "failed",
+          errorCode: "GOOGLE_AUTH_FAILED",
+          errorMessage: tokenJson.error_description || "Failed to exchange Google OAuth refresh token."
+        };
+      }
+      accessToken = tokenJson.access_token;
+    } catch (err) {
+      return {
+        ok: false,
+        provider: "google_meet",
+        status: "failed",
+        errorCode: "GOOGLE_AUTH_ERROR",
+        errorMessage: err instanceof Error ? err.message : "Network error reaching Google OAuth."
+      };
+    }
+  }
+  const startMs = new Date(ctx.startIso).getTime();
+  const validStart = Number.isNaN(startMs) ? /* @__PURE__ */ new Date() : new Date(startMs);
+  const validEnd = new Date(validStart.getTime() + Math.max(5, Math.min(180, ctx.durationMinutes || 20)) * 6e4);
+  const requestId = `hms-${ctx.teleconsultId || crypto3.randomUUID()}-${Date.now()}`;
+  try {
+    const gResp = await fetch(
+      `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?conferenceDataVersion=1`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          summary: ctx.summary,
+          description: ctx.description,
+          start: { dateTime: validStart.toISOString(), timeZone: ctx.timezone || "Asia/Kolkata" },
+          end: { dateTime: validEnd.toISOString(), timeZone: ctx.timezone || "Asia/Kolkata" },
+          attendees: (ctx.attendeeEmails || []).filter((e) => e.includes("@")).map((email) => ({ email })),
+          conferenceData: {
+            createRequest: {
+              requestId,
+              conferenceSolutionKey: { type: "hangoutsMeet" }
+            }
+          }
+        })
+      }
+    );
+    const eventJson = await gResp.json().catch(() => ({}));
+    if (!gResp.ok) {
+      return {
+        ok: false,
+        provider: "google_meet",
+        status: "failed",
+        errorCode: "GOOGLE_API_ERROR",
+        errorMessage: eventJson?.error?.message || `Google Calendar API error (HTTP ${gResp.status})`
+      };
+    }
+    const meetingUrl = eventJson.hangoutLink || eventJson.conferenceData?.entryPoints?.find((ep) => ep.entryPointType === "video")?.uri;
+    if (!meetingUrl) {
+      return {
+        ok: false,
+        provider: "google_meet",
+        status: "failed",
+        errorCode: "GOOGLE_MEET_MISSING",
+        errorMessage: "Google Calendar event was created, but no Meet link was returned."
+      };
+    }
+    return {
+      ok: true,
+      provider: "google_meet",
+      meetingUrl,
+      meetingId: eventJson.conferenceData?.conferenceId,
+      calendarEventId: eventJson.id,
+      status: "created"
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      provider: "google_meet",
+      status: "failed",
+      errorCode: "GOOGLE_API_ERROR",
+      errorMessage: err instanceof Error ? err.message : "Network error calling Google Calendar API."
+    };
+  }
+}
+async function cancelGoogleMeetEvent(calendarEventId, creds) {
+  if (!calendarEventId || !creds.clientId || !creds.clientSecret || !creds.refreshToken) {
+    return { ok: false, error: "Google Calendar credentials or event ID missing." };
+  }
+  const calendarId = (creds.calendarId || "primary").trim() || "primary";
+  try {
+    const tokenResp = await fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: creds.clientId,
+        client_secret: creds.clientSecret,
+        refresh_token: creds.refreshToken,
+        grant_type: "refresh_token"
+      })
+    });
+    const tokenJson = await tokenResp.json().catch(() => ({}));
+    if (!tokenResp.ok || !tokenJson.access_token) {
+      return { ok: false, error: "Failed to refresh Google OAuth token." };
+    }
+    const delResp = await fetch(
+      `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(calendarEventId)}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${tokenJson.access_token}` }
+      }
+    );
+    if (!delResp.ok && delResp.status !== 404 && delResp.status !== 410) {
+      return { ok: false, error: `Google Calendar cancel failed (HTTP ${delResp.status}).` };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : "Network error cancelling event." };
+  }
+}
+
+// src/api/storage.ts
+var MemoryStorageAdapter = class {
+  constructor() {
+    this.map = /* @__PURE__ */ new Map();
+  }
+  getItem(key) {
+    return this.map.get(key) ?? null;
+  }
+  setItem(key, value) {
+    this.map.set(key, value);
+  }
+  removeItem(key) {
+    this.map.delete(key);
+  }
+};
+var memoryFallback = new MemoryStorageAdapter();
+var activeAdapter = typeof window !== "undefined" && typeof window.localStorage !== "undefined" ? window.localStorage : memoryFallback;
 
 // src/api/permissions.ts
 var PERMISSION_RESOURCES = [
@@ -8079,10 +8669,43 @@ function buildSeedDatabase() {
   };
 }
 
+// src/utils/format.ts
+var inrFormatter = new Intl.NumberFormat("en-IN", {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2
+});
+
+// src/api/doctorDirectory.ts
+var CANONICAL_TELEMEDICINE_LABEL = "Telemedicine / Video Consultation";
+var TELEMEDICINE_DEPT_ALIASES = /* @__PURE__ */ new Set([
+  "teleconsult",
+  "teleconsultation",
+  "tele-consult",
+  "tele-opd",
+  "teleopd",
+  "telemedicine",
+  "tele medicine",
+  "video consult",
+  "video consultation",
+  "online consultation",
+  "telemedicine / video consultation"
+]);
+function isTelemedicineDepartment(raw) {
+  if (!raw) return false;
+  const cleaned = raw.trim().toLowerCase().replace(/[-_]+/g, " ").replace(/\s+/g, " ");
+  const compact = cleaned.replace(/\s+/g, "");
+  return TELEMEDICINE_DEPT_ALIASES.has(cleaned) || TELEMEDICINE_DEPT_ALIASES.has(compact) || compact.includes("teleconsult") || compact.includes("telemedicine");
+}
+function normalizeDepartmentLabel(raw) {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "General Medicine";
+  return isTelemedicineDepartment(trimmed) ? CANONICAL_TELEMEDICINE_LABEL : trimmed;
+}
+
 // server-api.ts
 var DJANGO_BACKEND_URL = (process.env.DJANGO_BACKEND_URL || "").trim().replace(/\/+$/, "");
 var IS_VERCEL = Boolean(process.env.VERCEL);
-var TOKEN_SECRET = process.env.JWT_SECRET || crypto2.randomBytes(32).toString("hex");
+var TOKEN_SECRET = process.env.JWT_SECRET || crypto4.randomBytes(32).toString("hex");
 var DATA_DIR = IS_VERCEL ? path.resolve("/tmp", "taqvion-data") : path.resolve(process.cwd(), ".data");
 var BACKUP_DIR = path.resolve(DATA_DIR, "backups");
 var DB_FILE = path.resolve(DATA_DIR, "taqvion_server_db.json");
@@ -8140,8 +8763,8 @@ function writeFileAtomic(targetPath, content) {
   }
 }
 function hashPasswordScrypt(password, salt) {
-  const usedSalt = salt || crypto2.randomBytes(16).toString("hex");
-  const derived = crypto2.scryptSync(password, usedSalt, 64).toString("hex");
+  const usedSalt = salt || crypto4.randomBytes(16).toString("hex");
+  const derived = crypto4.scryptSync(password, usedSalt, 64).toString("hex");
   return { salt: usedSalt, hash: derived };
 }
 function isValidCredEntry(entry) {
@@ -8153,29 +8776,29 @@ function verifyPasswordScrypt(password, salt, storedHash) {
   if (typeof salt !== "string" || salt.length === 0) return false;
   if (typeof storedHash !== "string" || !/^[0-9a-f]{128}$/i.test(storedHash)) return false;
   try {
-    const derived = crypto2.scryptSync(password, salt, 64);
+    const derived = crypto4.scryptSync(password, salt, 64);
     const expected = Buffer.from(storedHash, "hex");
     if (derived.length !== expected.length) return false;
-    return crypto2.timingSafeEqual(derived, expected);
+    return crypto4.timingSafeEqual(derived, expected);
   } catch {
     return false;
   }
 }
 function signToken(payload) {
-  const jti = crypto2.randomUUID();
+  const jti = crypto4.randomUUID();
   const exp = Math.floor(Date.now() / 1e3) + 60 * 60 * 12;
   const fullPayload = Buffer.from(JSON.stringify({ ...payload, jti, exp })).toString("base64url");
-  const sig = crypto2.createHmac("sha256", TOKEN_SECRET).update(fullPayload).digest("base64url");
+  const sig = crypto4.createHmac("sha256", TOKEN_SECRET).update(fullPayload).digest("base64url");
   return { token: `${fullPayload}.${sig}`, jti, exp };
 }
 function verifyToken(token) {
   const parts = token.split(".");
   if (parts.length !== 2) return null;
   const [body, sig] = parts;
-  const expectedSig = crypto2.createHmac("sha256", TOKEN_SECRET).update(body).digest("base64url");
+  const expectedSig = crypto4.createHmac("sha256", TOKEN_SECRET).update(body).digest("base64url");
   const a = Buffer.from(sig);
   const b = Buffer.from(expectedSig);
-  if (a.length !== b.length || !crypto2.timingSafeEqual(a, b)) return null;
+  if (a.length !== b.length || !crypto4.timingSafeEqual(a, b)) return null;
   try {
     const parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
     if (typeof parsed.exp !== "number" || parsed.exp < Math.floor(Date.now() / 1e3)) return null;
@@ -8197,7 +8820,7 @@ function getOtpHashSecret() {
   const fromEnv = normalizeEnvValue(process.env.OTP_HASH_SECRET);
   if (fromEnv) return fromEnv;
   if (!OTP_SECRET) {
-    OTP_SECRET = crypto2.createHash("sha256").update(`otp:${TOKEN_SECRET}`).digest("hex");
+    OTP_SECRET = crypto4.createHash("sha256").update(`otp:${TOKEN_SECRET}`).digest("hex");
   }
   return OTP_SECRET;
 }
@@ -8524,7 +9147,7 @@ function listBackupFiles() {
   }
 }
 function sha256Hex(content) {
-  return crypto2.createHash("sha256").update(content, "utf8").digest("hex");
+  return crypto4.createHash("sha256").update(content, "utf8").digest("hex");
 }
 function createBackupSnapshot(prefix = "auto", force = false) {
   if (IS_VERCEL && prefix === "auto") {
@@ -8958,7 +9581,7 @@ function appendServerAudit(actor, action, resource, recordId, summary) {
   serverDb.auditSequence = (serverDb.auditSequence || 0) + 1;
   serverDb.auditEvents = serverDb.auditEvents || [];
   serverDb.auditEvents.unshift({
-    id: `aud-${crypto2.randomBytes(6).toString("hex")}`,
+    id: `aud-${crypto4.randomBytes(6).toString("hex")}`,
     tenantId: actor.tenantId,
     hospitalId: actor.hospitalId,
     branchId: actor.branchId,
@@ -9148,7 +9771,8 @@ async function createApiApp() {
     express.json({
       limit: "25mb",
       verify: (req, _res, buf) => {
-        if (buf && buf.length > 0 && String(req.url || "").includes("/webhooks/sms/")) {
+        const url = String(req.url || "");
+        if (buf && buf.length > 0 && (url.includes("/webhooks/sms/") || url.includes("/webhooks/whatsapp"))) {
           req.rawBody = buf.toString("utf8");
         }
       }
@@ -9264,7 +9888,7 @@ async function createApiApp() {
       res.setHeader("X-Accel-Buffering", "no");
       res.flushHeaders?.();
       const client = {
-        id: crypto2.randomUUID(),
+        id: crypto4.randomUUID(),
         res,
         userId: claims.sub,
         isSuperAdmin: claims.isSuperAdmin,
@@ -9889,7 +10513,6 @@ async function createApiApp() {
       return { token, exp, session };
     };
     const handlePatientSendOrResendOtp = async (req, res, isResend) => {
-      const cfg = loadOtpConfig();
       const secret = getOtpHashSecret();
       const ipKey = getClientIpKey(req);
       const norm = normalizeIndianMobile(req.body?.mobile);
@@ -9897,16 +10520,20 @@ async function createApiApp() {
         safeOtpLog("warn", "otp_validation_failed", { reason: "invalid_indian_mobile" });
         res.status(400).json({
           code: "INVALID_MOBILE",
-          message: "Please enter a valid 10-digit Indian mobile number."
+          message: WHATSAPP_OTP_MESSAGES.invalidMobile
         });
         return;
       }
-      const provider = createSmsProvider(cfg);
-      if (!provider || !provider.isConfigured()) {
+      const matchedPatients = findEligiblePatientsByMobile(norm.mobile10);
+      const primaryHospitalId = matchedPatients[0]?.hospitalId || "";
+      const hospWa = primaryHospitalId ? serverIntegrations[primaryHospitalId]?.whatsapp : void 0;
+      const cfg = loadWhatsAppOtpConfig(hospWa);
+      const waProvider = createWhatsAppOtpProvider(cfg, hospWa);
+      if (!waProvider || !waProvider.isConfigured()) {
         safeOtpLog("error", "otp_provider_unconfigured", { provider: cfg.providerName });
         res.status(503).json({
-          code: "SMS_UNAVAILABLE",
-          message: "SMS service is currently unavailable. Please contact the hospital."
+          code: "WHATSAPP_UNAVAILABLE",
+          message: WHATSAPP_OTP_MESSAGES.unavailable
         });
         return;
       }
@@ -9920,7 +10547,7 @@ async function createApiApp() {
         safeOtpLog("warn", "otp_rate_limited", { mobileLast4, reason: "locked" });
         res.status(429).json({
           code: "TOO_MANY_ATTEMPTS",
-          message: "Too many attempts. Please try again later.",
+          message: WHATSAPP_OTP_MESSAGES.tooManyAttempts,
           retryAfterSeconds
         });
         return;
@@ -9953,7 +10580,7 @@ async function createApiApp() {
         safeOtpLog("warn", "otp_rate_limited", { reason: "ip_limit" });
         res.status(429).json({
           code: "RATE_LIMITED",
-          message: "Too many attempts. Please try again later.",
+          message: WHATSAPP_OTP_MESSAGES.tooManyAttempts,
           retryAfterSeconds: ipCheck.retryAfterSeconds
         });
         return;
@@ -9970,17 +10597,17 @@ async function createApiApp() {
         safeOtpLog("warn", "otp_rate_limited", { mobileLast4, reason: "mobile_limit" });
         res.status(429).json({
           code: "RATE_LIMITED",
-          message: "Too many attempts. Please try again later.",
+          message: WHATSAPP_OTP_MESSAGES.tooManyAttempts,
           retryAfterSeconds: mobCheck.retryAfterSeconds
         });
         return;
       }
-      if (serverOtpState.dailyCounter.count >= cfg.dailySmsLimit) {
+      if (serverOtpState.dailyCounter.count >= cfg.dailyLimit) {
         persistOtpState();
         safeOtpLog("error", "otp_daily_limit_reached", { dailyCount: serverOtpState.dailyCounter.count });
         res.status(429).json({
           code: "DAILY_LIMIT_EXCEEDED",
-          message: "SMS service is currently unavailable. Please contact the hospital."
+          message: WHATSAPP_OTP_MESSAGES.unavailable
         });
         return;
       }
@@ -9989,8 +10616,7 @@ async function createApiApp() {
           ch.status = "invalidated";
         }
       }
-      const matchedPatients = findEligiblePatientsByMobile(norm.mobile10);
-      const challengeId = `potp-${crypto2.randomUUID()}`;
+      const challengeId = `potp-${crypto4.randomUUID()}`;
       const ts = new Date(nowMs).toISOString();
       const expiresAt = new Date(nowMs + cfg.expirySeconds * 1e3).toISOString();
       if (matchedPatients.length === 0) {
@@ -9999,8 +10625,8 @@ async function createApiApp() {
           mobileHash: mobileKey,
           mobileLast4,
           mobileE164: norm.mobileE164,
-          provider: provider.name,
-          providerMode: provider.mode,
+          provider: "none",
+          providerMode: "server_generated",
           deliveryStatus: "pending_provider",
           tenantId: "",
           hospitalId: "",
@@ -10021,37 +10647,39 @@ async function createApiApp() {
           mobileLast4,
           isDecoy: true,
           matchedCount: 0,
-          provider: provider.name
+          provider: waProvider.name
         });
         res.json({
           ok: true,
           challengeId,
-          message: "OTP has been sent to your registered mobile number.",
+          channel: "whatsapp",
+          message: WHATSAPP_OTP_MESSAGES.sent,
           expiresInSeconds: cfg.expirySeconds,
           resendCooldownSeconds: cfg.resendCooldownSeconds,
           deliveryStatus: "accepted_by_provider"
         });
         return;
       }
-      const otpCode = provider.mode === "server_generated" ? generateSecureOtp() : void 0;
-      const otpHash = otpCode ? hashOtpValue(challengeId, norm.mobileE164, otpCode, secret) : void 0;
-      const sendResult = await provider.sendOtp({
+      const otpCode = generateSecureOtp();
+      const otpHash = hashOtpValue(challengeId, norm.mobileE164, otpCode, secret);
+      const sendResult = await waProvider.sendOtp({
         mobileE164: norm.mobileE164,
-        mobile10: norm.mobile10,
+        mobileDigits: norm.mobileE164.replace(/\D/g, ""),
         otpCode,
         expirySeconds: cfg.expirySeconds
       });
       const primary = matchedPatients[0];
+      const mappedStatus = mapWhatsAppDeliveryToOtpStatus(sendResult.deliveryStatus) ?? "pending_provider";
       const record = {
         id: challengeId,
         mobileHash: mobileKey,
         mobileLast4,
         mobileE164: norm.mobileE164,
         otpHash,
-        provider: provider.name,
-        providerMode: provider.mode,
+        provider: waProvider.name === "mock" ? "mock" : "none",
+        providerMode: "server_generated",
         providerRequestId: sendResult.providerRequestId,
-        deliveryStatus: sendResult.deliveryStatus,
+        deliveryStatus: sendResult.accepted ? mappedStatus : "failed",
         tenantId: primary.tenantId,
         hospitalId: primary.hospitalId,
         patientIds: matchedPatients.map((p) => p.id),
@@ -10070,13 +10698,13 @@ async function createApiApp() {
         safeOtpLog("error", sendResult.errorCode === "PROVIDER_TIMEOUT" ? "otp_provider_timeout" : "otp_provider_rejected", {
           challengeId,
           mobileLast4,
-          provider: provider.name,
+          provider: waProvider.name,
           errorCode: sendResult.errorCode,
           deliveryStatus: sendResult.deliveryStatus
         });
         res.status(503).json({
-          code: "SMS_DELIVERY_FAILED",
-          message: "SMS service is currently unavailable. Please contact the hospital."
+          code: "WHATSAPP_DELIVERY_FAILED",
+          message: WHATSAPP_OTP_MESSAGES.unavailable
         });
         return;
       }
@@ -10085,20 +10713,21 @@ async function createApiApp() {
       safeOtpLog("info", "otp_provider_accepted", {
         challengeId,
         mobileLast4,
-        provider: provider.name,
+        provider: waProvider.name,
         tenantId: primary.tenantId,
         hospitalId: primary.hospitalId,
         matchedCount: matchedPatients.length,
         expirySeconds: cfg.expirySeconds,
-        deliveryStatus: "accepted_by_provider"
+        deliveryStatus: sendResult.deliveryStatus
       });
       res.json({
         ok: true,
         challengeId,
-        message: "OTP has been sent to your registered mobile number.",
+        channel: "whatsapp",
+        message: WHATSAPP_OTP_MESSAGES.sent,
         expiresInSeconds: cfg.expirySeconds,
         resendCooldownSeconds: cfg.resendCooldownSeconds,
-        deliveryStatus: "accepted_by_provider"
+        deliveryStatus: sendResult.deliveryStatus
       });
     };
     app.post("/api/v1/auth/patient/send-otp", async (req, res) => {
@@ -10187,7 +10816,7 @@ async function createApiApp() {
       if (!/^\d{6}$/.test(otpCode)) {
         res.status(400).json({
           code: "INVALID_OTP_FORMAT",
-          message: "The OTP entered is incorrect. Please try again."
+          message: WHATSAPP_OTP_MESSAGES.incorrect
         });
         return;
       }
@@ -10259,7 +10888,7 @@ async function createApiApp() {
           persistOtpState();
           res.status(503).json({
             code: "SMS_UNAVAILABLE",
-            message: "SMS service is currently unavailable. Please contact the hospital."
+            message: WHATSAPP_OTP_MESSAGES.unavailable
           });
           return;
         }
@@ -10300,7 +10929,7 @@ async function createApiApp() {
         safeOtpLog("warn", "otp_verify_failed", { challengeId: challenge.id, mobileLast4, attempts: challenge.attempts, reason: "incorrect" });
         res.status(401).json({
           code: "INVALID_OTP",
-          message: "The OTP entered is incorrect. Please try again."
+          message: WHATSAPP_OTP_MESSAGES.incorrect
         });
         return;
       }
@@ -10319,7 +10948,7 @@ async function createApiApp() {
       if (matchedPatients.length === 0) {
         res.status(401).json({
           code: "INVALID_OTP",
-          message: "The OTP entered is incorrect. Please try again."
+          message: WHATSAPP_OTP_MESSAGES.incorrect
         });
         return;
       }
@@ -10784,13 +11413,20 @@ async function createApiApp() {
       });
     });
     const DEFAULT_WA_TEMPLATES = {
+      patient_otp: "taqvion_patient_otp",
       appointment_confirmation: "hms_appointment_confirmation",
+      video_consultation_confirmation: "hms_video_consult_confirmation",
       appointment_rescheduled: "hms_appointment_rescheduled",
       appointment_cancelled: "hms_appointment_cancelled",
       appointment_reminder: "hms_appointment_reminder",
+      doctor_delay: "hms_doctor_delay",
       doctor_ready: "hms_doctor_ready",
       join_teleconsultation: "hms_join_teleconsultation",
       consultation_completed: "hms_consultation_completed",
+      followup_reminder: "hms_followup_reminder",
+      payment_confirmation: "hms_payment_confirmation",
+      prescription_available: "hms_prescription_available",
+      lab_report_available: "hms_lab_report_available",
       guest_invite: "hms_guest_teleconsult_invite",
       guest_otp: "hms_guest_otp_code"
     };
@@ -10821,6 +11457,23 @@ async function createApiApp() {
       const gRefresh = rec?.google?.refreshToken || envGRefresh;
       const gSource = rec?.google?.refreshToken || rec?.google?.clientId ? "hospital" : envGRefresh ? "env" : "none";
       const gConnected = Boolean(gClientId && gSecret && gRefresh);
+      const envModeRaw = (process.env.VIDEO_PROVIDER || "").trim().toLowerCase();
+      const allowedModes = ["google_meet", "jitsi", "manual", "webrtc_ready"];
+      const envDefaultMode = allowedModes.includes(envModeRaw) ? envModeRaw : "jitsi";
+      const activeMode = rec?.google?.videoProviderMode || envDefaultMode;
+      const jitsiEnabled = rec?.google?.jitsiEnabled !== false;
+      const jitsiBaseUrl = normalizeJitsiBaseUrl(rec?.google?.jitsiBaseUrl || (process.env.JITSI_BASE_URL || "").trim() || "https://meet.jit.si");
+      const allowedMeetingDomains = Array.from(
+        /* @__PURE__ */ new Set([
+          "meet.google.com",
+          "meet.jit.si",
+          "8x8.vc",
+          "zoom.us",
+          "daily.co",
+          ...(process.env.ALLOWED_MEETING_DOMAINS || "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean)
+        ])
+      );
+      const videoProviderStatus = activeMode === "jitsi" ? jitsiEnabled ? "ready" : "not_configured" : activeMode === "manual" ? "ready" : activeMode === "google_meet" ? gConnected ? "ready" : "not_configured" : "future";
       return {
         hospitalId,
         tenantId,
@@ -10834,6 +11487,8 @@ async function createApiApp() {
           hasAccessToken: Boolean(waToken),
           tokenLast4: waToken ? waToken.slice(-4) : "",
           webhookVerifyTokenSet: Boolean(rec?.whatsapp?.webhookVerifyToken || envWaVerify),
+          hasAppSecret: Boolean(rec?.whatsapp?.appSecret || process.env.WHATSAPP_APP_SECRET),
+          otpTemplateName: rec?.whatsapp?.otpTemplateName || (process.env.WHATSAPP_OTP_TEMPLATE_NAME || "").trim() || "taqvion_patient_otp",
           templates: { ...DEFAULT_WA_TEMPLATES, ...rec?.whatsapp?.templates || {} },
           source: waSource,
           updatedAt: rec?.whatsapp?.updatedAt
@@ -10845,7 +11500,13 @@ async function createApiApp() {
           hasClientId: Boolean(gClientId),
           hasClientSecret: Boolean(gSecret),
           hasRefreshToken: Boolean(gRefresh),
-          videoProviderMode: rec?.google?.videoProviderMode || "google_meet",
+          jitsiEnabled,
+          jitsiBaseUrl,
+          jitsiRecordingDisabled: rec?.google?.jitsiRecordingDisabled !== false,
+          jitsiLiveStreamingDisabled: rec?.google?.jitsiLiveStreamingDisabled !== false,
+          allowedMeetingDomains,
+          videoProviderMode: activeMode,
+          videoProviderStatus,
           source: gSource,
           lastConnectedAt: rec?.google?.lastConnectedAt,
           updatedAt: rec?.google?.updatedAt
@@ -10882,12 +11543,12 @@ async function createApiApp() {
     const isValidWhatsAppE164 = (digits) => {
       return /^[1-9]\d{6,14}$/.test(digits);
     };
-    const sha256Hex2 = (value) => crypto2.createHash("sha256").update(value).digest("hex");
+    const sha256Hex2 = (value) => crypto4.createHash("sha256").update(value).digest("hex");
     const safeEqualsHex = (a, b) => {
       const bufA = Buffer.from(a, "utf8");
       const bufB = Buffer.from(b, "utf8");
       if (bufA.length !== bufB.length) return false;
-      return crypto2.timingSafeEqual(bufA, bufB);
+      return crypto4.timingSafeEqual(bufA, bufB);
     };
     const getOriginForLinks = (req) => {
       const appUrl = (process.env.APP_URL || "").trim().replace(/\/+$/, "");
@@ -10918,16 +11579,22 @@ async function createApiApp() {
       const doc = vars.doctorName || "Doctor";
       const when = `${vars.date || ""} ${vars.time || ""}`.trim();
       const aptId = vars.appointmentId ? ` [${vars.appointmentId}]` : "";
-      const link = vars.meetingUrl ? ` Link: ${vars.meetingUrl}` : vars.trackingUrl ? ` Track: ${vars.trackingUrl}` : "";
+      const link = vars.consultJoinUrl ? ` Join: ${vars.consultJoinUrl}` : vars.meetingUrl ? ` Link: ${vars.meetingUrl}` : vars.trackingUrl ? ` Track: ${vars.trackingUrl}` : "";
       switch (templateKey) {
+        case "patient_otp":
+          return `Your TAQVION HMS verification code is [6-digit code]. This code expires in 5 minutes. Do not share this code with anyone.`;
         case "appointment_confirmation":
           return `${hosp}: Confirmed appointment${aptId} for ${pat} with ${doc} on ${when} (${vars.type || "In-Person"}).${link}`;
+        case "video_consultation_confirmation":
+          return `${hosp}: Video consultation confirmed${aptId} for ${pat} with ${doc} on ${when}. Please join 5 minutes before your appointment.${link}`;
         case "appointment_rescheduled":
           return `${hosp}: Appointment${aptId} rescheduled for ${pat} with ${doc} to ${when}.${link}`;
         case "appointment_cancelled":
           return `${hosp}: Appointment${aptId} for ${pat} with ${doc} on ${when} has been cancelled.`;
         case "appointment_reminder":
-          return `${hosp}: Reminder for ${pat}'s upcoming appointment with ${doc} on ${when}.${link}`;
+          return `${hosp}: Reminder for ${pat}'s upcoming appointment with ${doc} on ${when}. Please join 5 minutes early.${link}`;
+        case "doctor_delay":
+          return `${hosp}: Update for appointment${aptId} \u2014 ${doc} is running slightly delayed. Updated estimate: ${vars.delayMinutes || "15"} minutes.`;
         case "doctor_ready":
           return `${hosp}: ${doc} is ready for your consultation${aptId}.${link}`;
         case "join_teleconsultation":
@@ -10935,9 +11602,17 @@ async function createApiApp() {
         case "guest_invite":
           return `${hosp}: Secure consultation invite${aptId} for ${pat} with ${doc} on ${when}. Open link & verify with OTP to enter waiting room.${link}`;
         case "guest_otp":
-          return `${hosp}: Your one-time verification code for consultation access is ${vars.otpCode || "******"}. Valid for 10 minutes. Do not share.`;
+          return `${hosp}: Your one-time verification code for consultation access is [6-digit code]. Valid for 10 minutes. Do not share.`;
         case "consultation_completed":
           return `${hosp}: Your consultation${aptId} with ${doc} is completed. Thank you for visiting ${hosp}.`;
+        case "followup_reminder":
+          return `${hosp}: Follow-up reminder${aptId} for ${pat} with ${doc} on ${when}. Book or track securely in your Patient Portal.`;
+        case "payment_confirmation":
+          return `${hosp}: Payment received for appointment${aptId}. Receipt is available in your Patient Portal.`;
+        case "prescription_available":
+          return `${hosp}: Your digital prescription for consultation${aptId} is now available securely in your Patient Portal.`;
+        case "lab_report_available":
+          return `${hosp}: Your released lab report is now available securely in your Patient Portal.`;
         default:
           return `${hosp}: Notification for ${pat} regarding ${doc} (${when}).${link}`;
       }
@@ -11052,9 +11727,9 @@ async function createApiApp() {
         return;
       }
       const ts = (/* @__PURE__ */ new Date()).toISOString();
-      const userId = `usr-pat-${crypto2.randomUUID().slice(0, 8)}`;
-      const memId = `mem-pat-${crypto2.randomUUID().slice(0, 8)}`;
-      const patId = `pat-reg-${crypto2.randomUUID().slice(0, 8)}`;
+      const userId = `usr-pat-${crypto4.randomUUID().slice(0, 8)}`;
+      const memId = `mem-pat-${crypto4.randomUUID().slice(0, 8)}`;
+      const patId = `pat-reg-${crypto4.randomUUID().slice(0, 8)}`;
       const uhidSeq = (serverDb.patients || []).filter((p) => p.tenantId === hosp.tenantId).length + 1;
       const uhid = `${branch.code}/PT/${String(uhidSeq).padStart(5, "0")}`;
       const newUser = {
@@ -11175,24 +11850,138 @@ async function createApiApp() {
         };
       } else {
         const prev = existing.google;
-        const clientId = String(req.body?.clientId ?? "").trim() || prev?.clientId;
+        const incomingClientId = String(req.body?.clientId ?? "").trim();
+        if (incomingClientId && incomingClientId.includes("@")) {
+          res.status(400).json({
+            code: "INVALID_OAUTH_CLIENT_ID",
+            message: "OAuth Client ID and Gmail address are different values. Enter a Google OAuth Client ID ending in .apps.googleusercontent.com (not an email address)."
+          });
+          return;
+        }
+        const rawJitsiInput = req.body?.jitsiBaseUrl !== void 0 ? String(req.body.jitsiBaseUrl).trim() : "";
+        if (rawJitsiInput) {
+          try {
+            const parsedJitsi = new URL(rawJitsiInput);
+            if (parsedJitsi.protocol !== "https:") {
+              res.status(400).json({
+                code: "INVALID_JITSI_URL",
+                message: "Jitsi Base URL must use HTTPS (e.g., https://meet.jit.si)."
+              });
+              return;
+            }
+          } catch {
+            res.status(400).json({
+              code: "INVALID_JITSI_URL",
+              message: "Enter a valid HTTPS Jitsi Base URL (e.g., https://meet.jit.si)."
+            });
+            return;
+          }
+        }
+        const clientId = incomingClientId || prev?.clientId;
         const clientSecret = String(req.body?.clientSecret ?? "").trim() || prev?.clientSecret;
         const refreshToken = String(req.body?.refreshToken ?? "").trim() || prev?.refreshToken;
+        const allowedModes = ["google_meet", "jitsi", "manual", "webrtc_ready"];
+        const rawMode = String(req.body?.videoProviderMode || prev?.videoProviderMode || "jitsi").trim();
+        const videoProviderMode = allowedModes.includes(rawMode) ? rawMode : "jitsi";
+        const jitsiEnabled = req.body?.jitsiEnabled !== void 0 ? Boolean(req.body.jitsiEnabled) : prev?.jitsiEnabled !== false;
+        const jitsiRecordingDisabled = req.body?.jitsiRecordingDisabled !== void 0 ? Boolean(req.body.jitsiRecordingDisabled) : prev?.jitsiRecordingDisabled !== false;
+        const jitsiLiveStreamingDisabled = req.body?.jitsiLiveStreamingDisabled !== void 0 ? Boolean(req.body.jitsiLiveStreamingDisabled) : prev?.jitsiLiveStreamingDisabled !== false;
+        const isGoogleConnected = Boolean(clientId && !clientId.includes("@") && clientSecret && refreshToken);
         existing.google = {
-          connected: Boolean(clientId && clientSecret && refreshToken),
+          connected: isGoogleConnected,
           accountEmail: String(req.body?.accountEmail ?? prev?.accountEmail ?? "").trim(),
           calendarId: String(req.body?.calendarId ?? prev?.calendarId ?? "primary").trim() || "primary",
           clientId,
           clientSecret,
           refreshToken,
-          videoProviderMode: req.body?.videoProviderMode === "webrtc_ready" ? "webrtc_ready" : "google_meet",
-          lastConnectedAt: Boolean(clientId && clientSecret && refreshToken) ? ts : prev?.lastConnectedAt,
+          jitsiEnabled,
+          jitsiBaseUrl: rawJitsiInput ? normalizeJitsiBaseUrl(rawJitsiInput) : prev?.jitsiBaseUrl || void 0,
+          jitsiRecordingDisabled,
+          jitsiLiveStreamingDisabled,
+          videoProviderMode,
+          lastConnectedAt: isGoogleConnected ? ts : prev?.lastConnectedAt,
           updatedAt: ts
         };
       }
       serverIntegrations[hospitalId] = existing;
       writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
       res.json(buildPublicIntegrationConfig(hospitalId, access.tenantId));
+    });
+    app.post("/api/v1/integrations/video/test", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!isAdminClaims(claims)) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Only Hospital Admin or Owner can test video configuration." });
+        return;
+      }
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || "").trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Access denied to this hospital." });
+        return;
+      }
+      const cfg = buildPublicIntegrationConfig(hospitalId, access.tenantId).google;
+      const targetProvider = String(req.body?.provider || cfg.videoProviderMode || "jitsi").trim();
+      if (targetProvider === "jitsi") {
+        const candidate = String(req.body?.jitsiBaseUrl || cfg.jitsiBaseUrl || "https://meet.jit.si").trim();
+        let parsed = null;
+        try {
+          parsed = new URL(candidate);
+        } catch {
+          parsed = null;
+        }
+        if (!parsed || parsed.protocol !== "https:") {
+          res.status(400).json({
+            ok: false,
+            provider: "jitsi",
+            status: "not_configured",
+            message: "Jitsi Base URL must be a valid HTTPS URL (e.g., https://meet.jit.si)."
+          });
+          return;
+        }
+        res.json({
+          ok: true,
+          provider: "jitsi",
+          status: cfg.jitsiEnabled === false ? "not_configured" : "ready",
+          checkedUrl: normalizeJitsiBaseUrl(candidate),
+          message: cfg.jitsiEnabled === false ? "Jitsi Base URL is valid, but Jitsi Meet is currently disabled. Enable Jitsi Meet and save settings." : `Jitsi Meet is ready using ${normalizeJitsiBaseUrl(candidate)}. Unique opaque rooms will be created with recording and live streaming disabled by default.`
+        });
+        return;
+      }
+      if (targetProvider === "manual") {
+        res.json({
+          ok: true,
+          provider: "manual",
+          status: "ready",
+          allowedDomains: cfg.allowedMeetingDomains,
+          message: `Manual Verified Meeting Link mode is ready. Allowed HTTPS domains: ${(cfg.allowedMeetingDomains || []).join(", ")}.`
+        });
+        return;
+      }
+      if (targetProvider === "google_meet") {
+        if (!cfg.connected) {
+          res.json({
+            ok: false,
+            provider: "google_meet",
+            status: "not_configured",
+            message: "Google Calendar & Meet is NOT CONNECTED. Add a valid OAuth Client ID (not an email address), Client Secret, and Refresh Token \u2014 or switch to Jitsi Meet."
+          });
+          return;
+        }
+        res.json({
+          ok: true,
+          provider: "google_meet",
+          status: "ready",
+          message: "Google OAuth credentials are configured on the backend. Ready to create Calendar + Meet events."
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        provider: "webrtc_ready",
+        status: "future",
+        message: "WebRTC SFU adapter is reserved for a future dedicated media server integration. Use Jitsi Meet, Google Meet, or Manual Verified Link today."
+      });
     });
     app.post("/api/v1/integrations/google/create-meet", async (req, res) => {
       const claims = requireAuth(req, res);
@@ -11254,7 +12043,7 @@ async function createApiApp() {
       const startMs = new Date(startIso).getTime();
       const validStart = Number.isNaN(startMs) ? /* @__PURE__ */ new Date() : new Date(startMs);
       const validEnd = new Date(validStart.getTime() + durationMinutes * 6e4);
-      const requestId = `hms-${teleconsultId || crypto2.randomUUID()}-${Date.now()}`;
+      const requestId = `hms-${teleconsultId || crypto4.randomUUID()}-${Date.now()}`;
       try {
         const gResp = await fetch(
           `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?conferenceDataVersion=1`,
@@ -11319,6 +12108,348 @@ async function createApiApp() {
           message: err instanceof Error ? err.message : "Network error calling Google Calendar API."
         });
       }
+    });
+    app.post("/api/v1/telemedicine/meeting/generate", async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || "").trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId || !isHospitalStaffClaims(claims, hospitalId)) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Only authorized hospital staff can generate video meetings." });
+        return;
+      }
+      const teleconsultId = String(req.body?.teleconsultId || "").trim();
+      const appointmentId = String(req.body?.appointmentId || teleconsultId || "").trim();
+      const rec = serverIntegrations[hospitalId]?.google;
+      const envVideoDefault = (process.env.VIDEO_PROVIDER || "").trim().toLowerCase();
+      const requestedProvider = String(
+        req.body?.provider || rec?.videoProviderMode || (["google_meet", "jitsi", "manual", "webrtc_ready"].includes(envVideoDefault) ? envVideoDefault : "jitsi")
+      ).trim();
+      const tc = (serverDb.teleconsultSessions || []).find(
+        (t) => t.id === teleconsultId && t.tenantId === access.tenantId
+      );
+      if (tc && tc.hospitalId !== hospitalId) {
+        res.status(403).json({ code: "CROSS_HOSPITAL_DENIED", message: "Teleconsultation does not belong to this hospital." });
+        return;
+      }
+      const linkedAppt = (serverDb.appointments || []).find(
+        (a) => (a.id === appointmentId || a.id === tc?.appointmentId) && a.tenantId === access.tenantId
+      );
+      const summary = String(req.body?.summary || `TAQVION Video Consultation${appointmentId ? ` [${appointmentId}]` : ""}`).trim();
+      const description = String(req.body?.description || "Online medical consultation via TAQVION HMS").trim();
+      const startIso = String(req.body?.startIso || (/* @__PURE__ */ new Date()).toISOString());
+      const durationMinutes = Math.max(5, Math.min(180, Number(req.body?.durationMinutes) || 20));
+      const attendeeEmails = Array.isArray(req.body?.attendeeEmails) ? req.body.attendeeEmails.filter((e) => typeof e === "string" && e.includes("@")) : [];
+      let result;
+      if (requestedProvider === "manual") {
+        const check = isAllowedManualMeetingUrl(String(req.body?.manualUrl || ""), rec?.jitsiBaseUrl);
+        if (!check.valid || !check.normalizedUrl) {
+          res.status(400).json({ code: "INVALID_MEETING_URL", message: check.reason || "Invalid meeting link." });
+          return;
+        }
+        result = {
+          ok: true,
+          provider: "manual",
+          meetingId: `manual-${crypto4.randomBytes(6).toString("hex")}`,
+          meetingUrl: check.normalizedUrl,
+          status: "created"
+        };
+      } else if (requestedProvider === "jitsi") {
+        if (rec?.jitsiEnabled === false) {
+          res.status(422).json({
+            code: "JITSI_DISABLED",
+            provider: "jitsi",
+            message: "Jitsi Meet is disabled for this hospital. Enable Jitsi Meet in Branding & Integrations first."
+          });
+          return;
+        }
+        result = createJitsiMeeting(
+          { hospitalId, teleconsultId, appointmentId, summary, description, startIso, durationMinutes, attendeeEmails },
+          rec?.jitsiBaseUrl
+        );
+      } else {
+        const liveAccessToken = String(req.headers["x-google-access-token"] || "").trim();
+        result = await createGoogleMeetEvent(
+          { hospitalId, teleconsultId, appointmentId, summary, description, startIso, durationMinutes, attendeeEmails },
+          {
+            clientId: rec?.clientId || (process.env.GOOGLE_CLIENT_ID || "").trim(),
+            clientSecret: rec?.clientSecret || (process.env.GOOGLE_CLIENT_SECRET || "").trim(),
+            refreshToken: rec?.refreshToken || (process.env.GOOGLE_REFRESH_TOKEN || "").trim(),
+            calendarId: rec?.calendarId || (process.env.GOOGLE_CALENDAR_ID || "primary").trim() || "primary",
+            liveAccessToken
+          }
+        );
+      }
+      if (!result.ok || !result.meetingUrl) {
+        if (tc) {
+          tc.meetingProviderStatus = result.status === "not_configured" ? "not_configured" : "failed";
+          tc.meetingProviderError = result.errorMessage;
+          tc.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+          tc.version = (tc.version || 1) + 1;
+          persistServerState("video-meeting-error", /* @__PURE__ */ new Set([access.tenantId]), false);
+        }
+        res.status(result.status === "not_configured" ? 422 : 502).json({
+          code: result.errorCode || "MEETING_CREATE_FAILED",
+          provider: result.provider,
+          message: result.errorMessage || "Unable to create video meeting."
+        });
+        return;
+      }
+      const encryptedUrl = encryptMeetingUrl(result.meetingUrl, getOtpHashSecret());
+      const opaqueJoinToken = generateOpaqueConsultToken();
+      const tokenHash = crypto4.createHash("sha256").update(opaqueJoinToken, "utf8").digest("hex");
+      const origin = getOriginForLinks(req);
+      const consultJoinUrl = `${origin || ""}/consult/join/${opaqueJoinToken}`;
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1e3).toISOString();
+      const hospRec = serverIntegrations[hospitalId] || { hospitalId, tenantId: access.tenantId };
+      const existingTokens = hospRec.consultJoinTokens || [];
+      for (const tok of existingTokens) {
+        if (teleconsultId && tok.teleconsultId === teleconsultId && !tok.revokedAt) {
+          tok.revokedAt = ts;
+        }
+      }
+      const scheduledDate = tc?.scheduledDate || linkedAppt?.appointmentDate || ts.slice(0, 10);
+      const slotTime = tc?.slotTime || linkedAppt?.slotTime || "09:00";
+      existingTokens.push({
+        id: `cjt-${crypto4.randomUUID().slice(0, 12)}`,
+        tokenHash,
+        tenantId: access.tenantId,
+        hospitalId,
+        branchId: tc?.branchId || linkedAppt?.branchId || "",
+        teleconsultId: teleconsultId || appointmentId || `tc-${crypto4.randomUUID().slice(0, 8)}`,
+        appointmentId: appointmentId || tc?.appointmentId || "",
+        patientId: tc?.patientId || linkedAppt?.patientId,
+        doctorId: tc?.doctorId || linkedAppt?.doctorId,
+        doctorName: tc?.doctorName || linkedAppt?.doctorName || "Consultant Doctor",
+        departmentName: normalizeDepartmentLabel(tc?.departmentName || linkedAppt?.departmentName || CANONICAL_TELEMEDICINE_LABEL),
+        appointmentCode: tc?.roomCode || linkedAppt?.tokenNumber || appointmentId || "CONSULT",
+        appointmentDate: scheduledDate,
+        slotTime,
+        provider: result.provider,
+        encryptedMeetingUrl: encryptedUrl,
+        recordingDisabledByDefault: true,
+        expiresAt,
+        createdAt: ts,
+        auditEvents: []
+      });
+      hospRec.consultJoinTokens = existingTokens.slice(-500);
+      serverIntegrations[hospitalId] = hospRec;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      if (tc) {
+        tc.videoProvider = result.provider;
+        tc.meetingUrl = result.meetingUrl;
+        tc.meetingUrlEncrypted = encryptedUrl;
+        tc.meetingId = result.meetingId;
+        tc.calendarEventId = result.calendarEventId;
+        tc.consultJoinUrl = consultJoinUrl;
+        tc.linkVersion = (tc.linkVersion || 0) + 1;
+        tc.meetingExpiresAt = expiresAt;
+        tc.meetingCancelledAt = void 0;
+        tc.meetingProviderStatus = "created";
+        tc.meetingProviderError = void 0;
+        tc.updatedAt = ts;
+        tc.version = (tc.version || 1) + 1;
+        persistServerState("video-meeting", /* @__PURE__ */ new Set([access.tenantId]), false);
+      }
+      res.json({
+        ok: true,
+        provider: result.provider,
+        meetingId: result.meetingId,
+        meetingUrl: result.meetingUrl,
+        calendarEventId: result.calendarEventId || "",
+        consultJoinUrl,
+        status: "READY",
+        expiresAt,
+        recordingDisabledByDefault: true
+      });
+    });
+    app.post("/api/v1/telemedicine/meeting/cancel", async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || "").trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId || !isHospitalStaffClaims(claims, hospitalId)) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Only authorized hospital staff can cancel video meetings." });
+        return;
+      }
+      const teleconsultId = String(req.body?.teleconsultId || "").trim();
+      const tc = (serverDb.teleconsultSessions || []).find(
+        (t) => t.id === teleconsultId && t.tenantId === access.tenantId
+      );
+      if (!tc) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Teleconsultation session not found." });
+        return;
+      }
+      if (tc.hospitalId !== hospitalId) {
+        res.status(403).json({ code: "CROSS_HOSPITAL_DENIED", message: "Teleconsultation does not belong to this hospital." });
+        return;
+      }
+      if (tc.videoProvider === "google_meet" && tc.calendarEventId) {
+        const rec = serverIntegrations[hospitalId]?.google;
+        await cancelGoogleMeetEvent(tc.calendarEventId, {
+          clientId: rec?.clientId || (process.env.GOOGLE_CLIENT_ID || "").trim(),
+          clientSecret: rec?.clientSecret || (process.env.GOOGLE_CLIENT_SECRET || "").trim(),
+          refreshToken: rec?.refreshToken || (process.env.GOOGLE_REFRESH_TOKEN || "").trim(),
+          calendarId: rec?.calendarId || (process.env.GOOGLE_CALENDAR_ID || "primary").trim() || "primary"
+        });
+      }
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const hospRec = serverIntegrations[hospitalId];
+      if (hospRec?.consultJoinTokens) {
+        for (const tok of hospRec.consultJoinTokens) {
+          if (tok.teleconsultId === teleconsultId && !tok.revokedAt) {
+            tok.revokedAt = ts;
+            tok.auditEvents.push({ at: ts, action: "lookup_denied", reason: "cancelled_by_staff" });
+          }
+        }
+        writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      }
+      tc.meetingUrl = void 0;
+      tc.meetingUrlEncrypted = void 0;
+      tc.consultJoinUrl = void 0;
+      tc.meetingCancelledAt = ts;
+      tc.meetingProviderStatus = "cancelled";
+      tc.updatedAt = ts;
+      tc.version = (tc.version || 1) + 1;
+      persistServerState("video-meeting-cancel", /* @__PURE__ */ new Set([access.tenantId]), false);
+      res.json({ ok: true, status: "cancelled" });
+    });
+    const resolveConsultJoinToken = (rawToken) => {
+      const cleaned = String(rawToken || "").trim();
+      if (cleaned.length < 16) return null;
+      const hashHex = crypto4.createHash("sha256").update(cleaned, "utf8").digest("hex");
+      for (const [hospitalId, rec] of Object.entries(serverIntegrations)) {
+        const tok = (rec.consultJoinTokens || []).find(
+          (t) => t.tokenHash.length === hashHex.length && crypto4.timingSafeEqual(Buffer.from(t.tokenHash, "hex"), Buffer.from(hashHex, "hex"))
+        );
+        if (tok) {
+          return { hospitalId, rec, tok };
+        }
+      }
+      return null;
+    };
+    const evaluateConsultJoinAccess = (tok) => {
+      const nowMs = Date.now();
+      if (tok.revokedAt) {
+        return { ok: false, status: 410, code: "TOKEN_REVOKED", message: "This consultation link has been cancelled or replaced." };
+      }
+      const expMs = new Date(tok.expiresAt).getTime();
+      if (Number.isNaN(expMs) || expMs <= nowMs) {
+        return { ok: false, status: 410, code: "TOKEN_EXPIRED", message: "This consultation link has expired." };
+      }
+      const tc = (serverDb.teleconsultSessions || []).find(
+        (t) => t.id === tok.teleconsultId && t.tenantId === tok.tenantId && t.hospitalId === tok.hospitalId
+      );
+      if (tc && (tc.status === "cancelled" || tc.status === "completed" || tc.status === "no_show" || tc.meetingProviderStatus === "cancelled")) {
+        return { ok: false, status: 410, code: "SESSION_CLOSED", message: `This consultation is ${tc.status.replace("_", " ")} and can no longer be joined.` };
+      }
+      const appt = (serverDb.appointments || []).find(
+        (a) => a.id === tok.appointmentId && a.tenantId === tok.tenantId
+      );
+      if (appt && (appt.status === "cancelled" || appt.status === "completed" || appt.status === "no_show")) {
+        return { ok: false, status: 410, code: "APPOINTMENT_CLOSED", message: `This appointment is ${appt.status.replace("_", " ")} and can no longer be joined.` };
+      }
+      const scheduledIso = `${tok.appointmentDate}T${tok.slotTime || "09:00"}:00+05:30`;
+      const schedMs = new Date(scheduledIso).getTime();
+      if (!Number.isNaN(schedMs)) {
+        const earliestMs = schedMs - 24 * 60 * 60 * 1e3;
+        const latestMs = schedMs + 6 * 60 * 60 * 1e3;
+        const isLive = tc?.status === "in_consultation" || tc?.status === "patient_waiting";
+        if (!isLive && (nowMs < earliestMs || nowMs > latestMs)) {
+          return {
+            ok: false,
+            status: 403,
+            code: "OUTSIDE_CONSULT_WINDOW",
+            message: `This consultation link is only active near the scheduled time (${tok.appointmentDate} ${tok.slotTime}).`
+          };
+        }
+      }
+      return { ok: true, tc, appt };
+    };
+    app.get("/api/v1/public/consult/join/:token", (req, res) => {
+      const found = resolveConsultJoinToken(String(req.params.token || ""));
+      if (!found) {
+        res.status(404).json({ code: "INVALID_JOIN_TOKEN", message: "Consultation join link is invalid or not found." });
+        return;
+      }
+      const { hospitalId, tok } = found;
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const access = evaluateConsultJoinAccess(tok);
+      if (!access.ok) {
+        tok.auditEvents = [...(tok.auditEvents || []).slice(-49), { at: ts, action: "lookup_denied", reason: access.code }];
+        writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+        res.status(access.status).json({ code: access.code, message: access.message });
+        return;
+      }
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.tenantId === tok.tenantId);
+      if (!hosp) {
+        res.status(404).json({ code: "HOSPITAL_NOT_FOUND", message: "Hospital record not found." });
+        return;
+      }
+      tok.auditEvents = [...(tok.auditEvents || []).slice(-49), { at: ts, action: "lookup" }];
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      const sessionStatus = access.tc?.status || "booked";
+      res.json({
+        ok: true,
+        hospital: {
+          id: hosp.id,
+          name: hosp.name,
+          phone: hosp.phone,
+          logoDataUrl: hosp.letterhead?.logoDataUrl
+        },
+        doctorName: tok.doctorName,
+        departmentName: tok.departmentName,
+        appointmentDate: tok.appointmentDate,
+        slotTime: tok.slotTime,
+        appointmentCode: tok.appointmentCode,
+        provider: tok.provider,
+        sessionStatus,
+        waitingForDoctor: sessionStatus !== "in_consultation",
+        requiresConsent: true,
+        consentAccepted: Boolean(tok.consentAcceptedAt),
+        recordingDisabledByDefault: tok.recordingDisabledByDefault,
+        expiresAt: tok.expiresAt
+      });
+    });
+    app.post("/api/v1/public/consult/join/:token/consent", (req, res) => {
+      const found = resolveConsultJoinToken(String(req.params.token || ""));
+      if (!found) {
+        res.status(404).json({ code: "INVALID_JOIN_TOKEN", message: "Consultation join link is invalid or not found." });
+        return;
+      }
+      const { tok } = found;
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const access = evaluateConsultJoinAccess(tok);
+      if (!access.ok) {
+        tok.auditEvents = [...(tok.auditEvents || []).slice(-49), { at: ts, action: "lookup_denied", reason: access.code }];
+        writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+        res.status(access.status).json({ code: access.code, message: access.message });
+        return;
+      }
+      if (req.body?.consentAccepted !== true) {
+        res.status(400).json({ code: "CONSENT_REQUIRED", message: "You must accept the informed consent before joining the video consultation." });
+        return;
+      }
+      const meetingUrl = decryptMeetingUrl(tok.encryptedMeetingUrl, getOtpHashSecret());
+      if (!meetingUrl) {
+        res.status(500).json({ code: "MEETING_UNAVAILABLE", message: "Unable to unlock the consultation room. Please ask the doctor to regenerate the link." });
+        return;
+      }
+      const viewerName = String(req.body?.viewerName || "").trim().slice(0, 80) || void 0;
+      tok.consentAcceptedAt = tok.consentAcceptedAt || ts;
+      tok.auditEvents = [
+        ...(tok.auditEvents || []).slice(-49),
+        { at: ts, action: "consent_accepted", viewerName },
+        { at: ts, action: "join_granted", viewerName }
+      ];
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      res.json({
+        ok: true,
+        provider: tok.provider,
+        meetingUrl,
+        recordingDisabledByDefault: true
+      });
     });
     app.post("/api/v1/integrations/whatsapp", (req, res) => {
       const claims = requireAuth(req, res);
@@ -11410,7 +12541,7 @@ async function createApiApp() {
         variables
       });
       const logEntry = {
-        id: `wa-${crypto2.randomUUID().slice(0, 10)}`,
+        id: `wa-${crypto4.randomUUID().slice(0, 10)}`,
         tenantId: access.tenantId,
         hospitalId,
         branchId: req.body?.branchId ? String(req.body.branchId) : void 0,
@@ -11493,9 +12624,22 @@ async function createApiApp() {
       res.status(403).send("Verification failed");
     });
     app.post("/api/v1/webhooks/whatsapp", (req, res) => {
+      const envAppSecret = normalizeEnvValue(process.env.WHATSAPP_APP_SECRET);
+      const hospAppSecret = Object.values(serverIntegrations).find((r) => r.whatsapp?.appSecret)?.whatsapp?.appSecret;
+      const appSecret = envAppSecret || hospAppSecret || "";
+      if (appSecret) {
+        const rawBody = req.rawBody ?? JSON.stringify(req.body || {});
+        const sigHeader = String(req.headers["x-hub-signature-256"] || "");
+        if (!verifyMetaWebhookSignature(rawBody, sigHeader, appSecret)) {
+          safeOtpLog("warn", "whatsapp_webhook_rejected", { reason: "invalid_signature" });
+          res.status(401).json({ code: "INVALID_SIGNATURE", message: "Invalid WhatsApp webhook signature." });
+          return;
+        }
+      }
       try {
         const entries = Array.isArray(req.body?.entry) ? req.body.entry : [];
-        let touched = false;
+        let touchedDb = false;
+        let touchedOtp = false;
         const ts = (/* @__PURE__ */ new Date()).toISOString();
         for (const entry of entries) {
           const changes = Array.isArray(entry?.changes) ? entry.changes : [];
@@ -11515,13 +12659,25 @@ async function createApiApp() {
                 }
                 log.updatedAt = ts;
                 log.version = (log.version || 1) + 1;
-                touched = true;
+                touchedDb = true;
+              }
+              const otpChallenge = serverOtpState.challenges.find((c) => c.providerRequestId === msgId);
+              if (otpChallenge) {
+                const mapped = mapWhatsAppDeliveryToOtpStatus(state);
+                if (mapped) {
+                  otpChallenge.deliveryStatus = mapped;
+                  otpChallenge.deliveryUpdatedAt = ts;
+                  touchedOtp = true;
+                }
               }
             }
           }
         }
-        if (touched) {
+        if (touchedDb) {
           persistServerState("whatsapp-webhook", null, false);
+        }
+        if (touchedOtp) {
+          persistOtpState();
         }
       } catch {
       }
@@ -11550,7 +12706,7 @@ async function createApiApp() {
         variables: input.variables
       });
       const logEntry = {
-        id: `wa-${crypto2.randomUUID().slice(0, 10)}`,
+        id: `wa-${crypto4.randomUUID().slice(0, 10)}`,
         tenantId: input.tenantId,
         hospitalId: input.hospitalId,
         branchId: input.branchId,
@@ -11665,12 +12821,20 @@ async function createApiApp() {
           ).map((a) => a.slotTime)
         );
         const slots = defaultSlots.map((time) => ({ time, available: !bookedSlots.has(time) }));
+        const rawDept = opdSch?.departmentName || teleSch?.departmentName || doc.departmentName || "General Medicine";
+        const normalizedDept = normalizeDepartmentLabel(rawDept);
+        const hasOnlineSchedule = Boolean(teleSch && teleSch.isActive);
+        const supportsOnline = hasOnlineSchedule || Boolean(opdSch);
+        const ineligibilityReason = !supportsOnline ? "No active OPD or video consultation schedule configured." : !hasOnlineSchedule ? "Available for clinic visits; enable a Telemedicine schedule for dedicated online slots." : void 0;
         return {
           doctorId: doc.id,
           fullName: doc.fullName,
-          departmentName: opdSch?.departmentName || teleSch?.departmentName || doc.departmentName || "General Medicine",
+          departmentName: normalizedDept,
+          canonicalServiceLabel: CANONICAL_TELEMEDICINE_LABEL,
           designation: doc.designation || "Consultant Doctor",
-          supportsOnline: true,
+          supportsOnline,
+          hasVideoSchedule: hasOnlineSchedule,
+          ineligibilityReason,
           consultationFeePaise: teleSch?.feePaise ?? 5e4,
           slots
         };
@@ -11758,7 +12922,7 @@ async function createApiApp() {
         (s) => s.tenantId === hosp.tenantId && s.doctorId === doctor.id && s.deletedAt === null
       );
       const departmentName = departmentNameInput || opdSch?.departmentName || doctor.departmentName || "General Medicine";
-      const guestPatId = `pat-gst-${crypto2.randomUUID().slice(0, 8)}`;
+      const guestPatId = `pat-gst-${crypto4.randomUUID().slice(0, 8)}`;
       const uhidSeq = (serverDb.patients || []).filter((p) => p.tenantId === hosp.tenantId).length + 1;
       const uhid = `${branch.code}/GST/${String(uhidSeq).padStart(5, "0")}`;
       const newPatient = {
@@ -11785,7 +12949,7 @@ async function createApiApp() {
         deletedAt: null
       };
       serverDb.patients.unshift(newPatient);
-      const aptId = `apt-gst-${crypto2.randomUUID().slice(0, 8)}`;
+      const aptId = `apt-gst-${crypto4.randomUUID().slice(0, 8)}`;
       const newApt = {
         id: aptId,
         tenantId: hosp.tenantId,
@@ -11818,8 +12982,8 @@ async function createApiApp() {
         const teleSch = (serverDb.teleconsultSchedules || []).find(
           (s) => s.tenantId === hosp.tenantId && s.doctorId === doctor.id && s.deletedAt === null
         );
-        teleconsultId = `tc-gst-${crypto2.randomUUID().slice(0, 8)}`;
-        const roomCode = `GST-${crypto2.randomBytes(3).toString("hex").toUpperCase()}`;
+        teleconsultId = `tc-gst-${crypto4.randomUUID().slice(0, 8)}`;
+        const roomCode = `GST-${crypto4.randomBytes(3).toString("hex").toUpperCase()}`;
         serverDb.teleconsultSessions.unshift({
           id: teleconsultId,
           tenantId: hosp.tenantId,
@@ -11854,12 +13018,12 @@ async function createApiApp() {
           deletedAt: null
         });
       }
-      const rawTrackingToken = crypto2.randomBytes(24).toString("base64url");
-      const rawInviteToken = crypto2.randomBytes(24).toString("base64url");
+      const rawTrackingToken = crypto4.randomBytes(24).toString("base64url");
+      const rawInviteToken = crypto4.randomBytes(24).toString("base64url");
       const expiresAt = new Date(Date.now() + 1e3 * 60 * 60 * 24 * 7).toISOString();
-      const handoffCode = String(crypto2.randomInt(1e5, 999999));
+      const handoffCode = String(crypto4.randomInt(1e5, 999999));
       const inviteRecord = {
-        id: `ginv-${crypto2.randomUUID().slice(0, 8)}`,
+        id: `ginv-${crypto4.randomUUID().slice(0, 8)}`,
         tenantId: hosp.tenantId,
         hospitalId: hosp.id,
         branchId: branch.id,
@@ -12063,8 +13227,8 @@ async function createApiApp() {
         res.status(429).json({ code: "RATE_LIMITED", message: "Please wait 30 seconds before requesting another OTP." });
         return;
       }
-      const otpCode = String(crypto2.randomInt(1e5, 999999));
-      const salt = crypto2.randomBytes(16).toString("hex");
+      const otpCode = String(crypto4.randomInt(1e5, 999999));
+      const salt = crypto4.randomBytes(16).toString("hex");
       const otpHash = sha256Hex2(`${salt}:${otpCode}`);
       const ts = (/* @__PURE__ */ new Date()).toISOString();
       invite.otpHash = otpHash;
@@ -12304,9 +13468,9 @@ async function createApiApp() {
       const pat = (serverDb.patients || []).find((p) => p.id === apt.patientId);
       const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId);
       const tc = (serverDb.teleconsultSessions || []).find((t) => t.appointmentId === apt.id && t.deletedAt === null);
-      const rawInviteToken = crypto2.randomBytes(24).toString("base64url");
-      const rawTrackingToken = crypto2.randomBytes(24).toString("base64url");
-      const handoffCode = String(crypto2.randomInt(1e5, 999999));
+      const rawInviteToken = crypto4.randomBytes(24).toString("base64url");
+      const rawTrackingToken = crypto4.randomBytes(24).toString("base64url");
+      const handoffCode = String(crypto4.randomInt(1e5, 999999));
       const ts = (/* @__PURE__ */ new Date()).toISOString();
       const expiresAt = new Date(Date.now() + 1e3 * 60 * 60 * 24 * 7).toISOString();
       const waPhone = normalizePhoneE164(recipientPhoneOverride || pat?.mobile || "");
@@ -12322,7 +13486,7 @@ async function createApiApp() {
         invite.updatedAt = ts;
       } else {
         invite = {
-          id: `ginv-${crypto2.randomUUID().slice(0, 8)}`,
+          id: `ginv-${crypto4.randomUUID().slice(0, 8)}`,
           tenantId: access.tenantId,
           hospitalId,
           branchId: apt.branchId,

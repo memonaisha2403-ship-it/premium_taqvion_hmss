@@ -40,13 +40,20 @@ export interface NursingTaskEntry extends BaseEntity {
 }
 
 export type WhatsAppTemplateKey =
+  | 'patient_otp'
   | 'appointment_confirmation'
+  | 'video_consultation_confirmation'
   | 'appointment_rescheduled'
   | 'appointment_cancelled'
   | 'appointment_reminder'
+  | 'doctor_delay'
   | 'doctor_ready'
   | 'join_teleconsultation'
   | 'consultation_completed'
+  | 'followup_reminder'
+  | 'payment_confirmation'
+  | 'prescription_available'
+  | 'lab_report_available'
   | 'guest_invite'
   | 'guest_otp';
 
@@ -96,6 +103,8 @@ export interface HospitalIntegrationPublicConfig {
     hasAccessToken: boolean;
     tokenLast4: string;
     webhookVerifyTokenSet: boolean;
+    hasAppSecret?: boolean;
+    otpTemplateName?: string;
     templates: Record<WhatsAppTemplateKey, string>;
     source: 'hospital' | 'env' | 'none';
     updatedAt?: string;
@@ -107,7 +116,13 @@ export interface HospitalIntegrationPublicConfig {
     hasClientId: boolean;
     hasClientSecret: boolean;
     hasRefreshToken: boolean;
-    videoProviderMode: 'google_meet' | 'webrtc_ready';
+    jitsiEnabled?: boolean;
+    jitsiBaseUrl?: string;
+    jitsiRecordingDisabled?: boolean;
+    jitsiLiveStreamingDisabled?: boolean;
+    allowedMeetingDomains?: string[];
+    videoProviderMode: 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
+    videoProviderStatus?: 'ready' | 'not_configured' | 'future';
     source: 'hospital' | 'env' | 'none';
     lastConnectedAt?: string;
     updatedAt?: string;

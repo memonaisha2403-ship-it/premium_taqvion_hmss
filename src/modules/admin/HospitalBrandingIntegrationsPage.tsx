@@ -29,13 +29,20 @@ import { Button, EmptyState, Input, Select, StatusChip } from '../../components/
 type SettingsTab = 'branding' | 'whatsapp' | 'google';
 
 const WA_TEMPLATE_LABELS: { key: WhatsAppTemplateKey; label: string; desc: string }[] = [
+  { key: 'patient_otp', label: 'Patient Login OTP (WhatsApp)', desc: 'Approved Meta authentication template for Patient Portal login' },
   { key: 'appointment_confirmation', label: 'Appointment Confirmation', desc: 'Sent to patient & doctor on booking' },
+  { key: 'video_consultation_confirmation', label: 'Video Consultation Confirmation', desc: 'Sent with secure HMS join link for online visits' },
   { key: 'appointment_rescheduled', label: 'Appointment Rescheduled', desc: 'Sent when appointment slot changes' },
   { key: 'appointment_cancelled', label: 'Appointment Cancellation', desc: 'Sent when appointment is cancelled' },
   { key: 'appointment_reminder', label: 'Appointment Reminder', desc: 'Pre-visit reminder notification' },
+  { key: 'doctor_delay', label: 'Doctor Delay Notice', desc: 'Notifies patient of updated wait time' },
   { key: 'doctor_ready', label: 'Doctor is Ready', desc: 'Sent when doctor calls next patient' },
-  { key: 'join_teleconsultation', label: 'Join Teleconsultation', desc: 'Includes verified Google Meet link' },
+  { key: 'join_teleconsultation', label: 'Join Teleconsultation', desc: 'Includes secure consultation join link' },
   { key: 'consultation_completed', label: 'Consultation Completed', desc: 'Post-visit summary & Rx link' },
+  { key: 'followup_reminder', label: 'Follow-Up Reminder', desc: 'Upcoming follow-up reminder (no medical details)' },
+  { key: 'payment_confirmation', label: 'Payment Confirmation', desc: 'Sent when online payment receipt is recorded' },
+  { key: 'prescription_available', label: 'Prescription Available', desc: 'Alerts patient to open Patient Portal securely' },
+  { key: 'lab_report_available', label: 'Lab Report Available', desc: 'Alerts patient when released lab report is ready' },
   { key: 'guest_invite', label: 'Guest Consultation Invite', desc: 'Secure link for unregistered patients/guests' },
   { key: 'guest_otp', label: 'Guest OTP Verification', desc: 'One-time 6-digit code for waiting room access' },
 ];
@@ -87,13 +94,20 @@ export function HospitalBrandingIntegrationsPage() {
   const [waAccessToken, setWaAccessToken] = useState('');
   const [waVerifyToken, setWaVerifyToken] = useState('');
   const [waTemplates, setWaTemplates] = useState<Record<WhatsAppTemplateKey, string>>({
+    patient_otp: 'taqvion_patient_otp',
     appointment_confirmation: 'hms_appointment_confirmation',
+    video_consultation_confirmation: 'hms_video_consult_confirmation',
     appointment_rescheduled: 'hms_appointment_rescheduled',
     appointment_cancelled: 'hms_appointment_cancelled',
     appointment_reminder: 'hms_appointment_reminder',
+    doctor_delay: 'hms_doctor_delay',
     doctor_ready: 'hms_doctor_ready',
     join_teleconsultation: 'hms_join_teleconsultation',
     consultation_completed: 'hms_consultation_completed',
+    followup_reminder: 'hms_followup_reminder',
+    payment_confirmation: 'hms_payment_confirmation',
+    prescription_available: 'hms_prescription_available',
+    lab_report_available: 'hms_lab_report_available',
     guest_invite: 'hms_guest_teleconsult_invite',
     guest_otp: 'hms_guest_otp_code',
   });
@@ -106,13 +120,23 @@ export function HospitalBrandingIntegrationsPage() {
   const [anyConsent, setAnyConsent] = useState(false);
   const [sendingAny, setSendingAny] = useState(false);
 
-  // Google Meet state
+  // Video Provider & Google Meet state
   const [gEmail, setGEmail] = useState('');
   const [gCalendarId, setGCalendarId] = useState('primary');
   const [gClientId, setGClientId] = useState('');
   const [gClientSecret, setGClientSecret] = useState('');
   const [gRefreshToken, setGRefreshToken] = useState('');
-  const [gMode, setGMode] = useState<'google_meet' | 'webrtc_ready'>('google_meet');
+  const [gMode, setGMode] = useState<'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready'>('jitsi');
+  const [jitsiEnabled, setJitsiEnabled] = useState(true);
+  const [jitsiBaseUrl, setJitsiBaseUrl] = useState('https://meet.jit.si');
+  const [jitsiRecordingDisabled, setJitsiRecordingDisabled] = useState(true);
+  const [jitsiLiveStreamingDisabled, setJitsiLiveStreamingDisabled] = useState(true);
+  const [testingVideo, setTestingVideo] = useState(false);
+  const [videoTestResult, setVideoTestResult] = useState<{
+    ok: boolean;
+    message: string;
+    status: 'ready' | 'not_configured' | 'future';
+  } | null>(null);
 
   // Sync branding fields whenever active hospital switches
   useEffect(() => {
@@ -157,6 +181,10 @@ export function HospitalBrandingIntegrationsPage() {
       setGEmail(cfg.google.accountEmail);
       setGCalendarId(cfg.google.calendarId);
       setGMode(cfg.google.videoProviderMode);
+      setJitsiEnabled(cfg.google.jitsiEnabled !== false);
+      setJitsiBaseUrl(cfg.google.jitsiBaseUrl || 'https://meet.jit.si');
+      setJitsiRecordingDisabled(cfg.google.jitsiRecordingDisabled !== false);
+      setJitsiLiveStreamingDisabled(cfg.google.jitsiLiveStreamingDisabled !== false);
       setWaLogs(logs);
     } catch {
       // Backend might be unreachable in offline mode
@@ -312,7 +340,36 @@ export function HospitalBrandingIntegrationsPage() {
   };
 
   const handleSaveGoogle = async () => {
+    if (gClientId.trim() && gClientId.trim().includes('@')) {
+      pushToast({
+        variant: 'error',
+        title: 'Invalid OAuth Client ID',
+        message: 'OAuth Client ID and Gmail address are different values. Use a Google OAuth Client ID (ending in .apps.googleusercontent.com), not an email address.',
+      });
+      return;
+    }
+    if (jitsiBaseUrl.trim()) {
+      try {
+        const u = new URL(jitsiBaseUrl.trim());
+        if (u.protocol !== 'https:') {
+          pushToast({
+            variant: 'error',
+            title: 'HTTPS required',
+            message: 'Jitsi Base URL must start with https:// (e.g., https://meet.jit.si).',
+          });
+          return;
+        }
+      } catch {
+        pushToast({
+          variant: 'error',
+          title: 'Invalid Jitsi Base URL',
+          message: 'Enter a valid HTTPS URL such as https://meet.jit.si.',
+        });
+        return;
+      }
+    }
     setSaving(true);
+    setVideoTestResult(null);
     try {
       const cfg = await integrationsClient.saveGoogleConfig({
         hospitalId: hospital.id,
@@ -321,22 +378,60 @@ export function HospitalBrandingIntegrationsPage() {
         clientId: gClientId || undefined,
         clientSecret: gClientSecret || undefined,
         refreshToken: gRefreshToken || undefined,
+        jitsiEnabled,
+        jitsiBaseUrl: jitsiBaseUrl.trim() || 'https://meet.jit.si',
+        jitsiRecordingDisabled,
+        jitsiLiveStreamingDisabled,
         videoProviderMode: gMode,
       });
       setIntegrationCfg(cfg);
       setGClientSecret('');
       setGRefreshToken('');
+      setJitsiBaseUrl(cfg.google.jitsiBaseUrl || 'https://meet.jit.si');
       pushToast({
         variant: 'success',
-        title: 'Google Calendar & Meet settings saved',
-        message: cfg.google.connected
-          ? 'Ready to generate real Google Meet links for teleconsultations.'
-          : 'Saved. Add Client ID, Client Secret, and Refresh Token to enable live Meet link creation.',
+        title: 'Video provider settings saved',
+        message:
+          gMode === 'jitsi'
+            ? cfg.google.jitsiEnabled !== false
+              ? 'Jitsi Meet is enabled and ready to generate secure appointment rooms.'
+              : 'Saved. Enable Jitsi Meet to start creating rooms.'
+            : gMode === 'manual'
+              ? 'Manual Verified Meeting Link mode is active.'
+              : gMode === 'google_meet'
+                ? cfg.google.connected
+                  ? 'Ready to generate real Google Meet links for teleconsultations.'
+                  : 'Saved. Add a valid OAuth Client ID, Client Secret, and Refresh Token to enable Google Meet.'
+                : 'Saved as WebRTC (Future Integration).',
       });
     } catch (err) {
       pushToast({ variant: 'error', title: 'Save failed', message: err instanceof Error ? err.message : '' });
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleTestVideoConfig = async () => {
+    setTestingVideo(true);
+    setVideoTestResult(null);
+    try {
+      const res = await integrationsClient.testVideoConfig({
+        hospitalId: hospital.id,
+        provider: gMode,
+        jitsiBaseUrl: jitsiBaseUrl.trim() || 'https://meet.jit.si',
+      });
+      setVideoTestResult({ ok: res.ok, message: res.message, status: res.status });
+      pushToast({
+        variant: res.ok && res.status === 'ready' ? 'success' : 'warning',
+        title: 'Video configuration check',
+        message: res.message,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to test video configuration.';
+      setVideoTestResult({ ok: false, message: msg, status: 'not_configured' });
+      pushToast({ variant: 'error', title: 'Test failed', message: msg });
+    } finally {
+      setTestingVideo(false);
     }
   };
 
@@ -731,70 +826,187 @@ export function HospitalBrandingIntegrationsPage() {
         </div>
       )}
 
-      {/* GOOGLE MEET TAB */}
+      {/* VIDEO PROVIDER & GOOGLE MEET TAB */}
       {tab === 'google' && (
-        <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+        <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-sm font-bold text-[#020B2D]">Google Calendar &amp; Google Meet Integration</h2>
+              <h2 className="text-sm font-bold text-[#020B2D]">Video Provider Architecture &amp; Consultation Settings</h2>
               <p className="text-xs text-slate-600">
-                Creates authentic Google Meet links via the official Google Calendar API (`hangoutsMeet`). No fake URLs are ever generated.
+                Configure real video consultations with Jitsi Meet (no Google OAuth required), Google Meet (official Calendar API), or verified manual HTTPS links.
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <StatusChip
-                tone={integrationCfg?.google.connected ? 'green' : 'amber'}
-                label={integrationCfg?.google.connected ? 'Google Meet Connected' : 'Not Connected'}
+                tone={
+                  integrationCfg?.google.videoProviderStatus === 'ready'
+                    ? 'green'
+                    : integrationCfg?.google.videoProviderStatus === 'future'
+                      ? 'blue'
+                      : 'amber'
+                }
+                label={
+                  integrationCfg?.google.videoProviderMode === 'jitsi'
+                    ? integrationCfg.google.jitsiEnabled !== false
+                      ? 'Jitsi Meet Ready'
+                      : 'Jitsi Disabled'
+                    : integrationCfg?.google.videoProviderMode === 'manual'
+                      ? 'Manual Link Ready'
+                      : integrationCfg?.google.videoProviderMode === 'webrtc_ready'
+                        ? 'Future Integration'
+                        : integrationCfg?.google.connected
+                          ? 'Google Meet Connected'
+                          : 'Google Meet Not Connected'
+                }
               />
-              {integrationCfg?.google.connected && (
-                <Button variant="outline" size="sm" onClick={handleDisconnectGoogle} disabled={saving}>
-                  Disconnect
-                </Button>
-              )}
+              <Button variant="outline" size="sm" isLoading={testingVideo} onClick={handleTestVideoConfig}>
+                Test Configuration
+              </Button>
               <Button variant="primary" size="sm" leftIcon={<Save className="h-4 w-4" />} isLoading={saving} onClick={handleSaveGoogle}>
-                Save Google Settings
+                Save Settings
               </Button>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <Input label="Connected Google Account Email" value={gEmail} onChange={(e) => setGEmail(e.target.value)} placeholder="teleconsult@hospital.com" />
-            <Input label="Google Calendar ID" value={gCalendarId} onChange={(e) => setGCalendarId(e.target.value)} placeholder="primary" />
-            <Input
-              label={`OAuth Client ID ${integrationCfg?.google.hasClientId ? '(configured)' : ''}`}
-              value={gClientId}
-              onChange={(e) => setGClientId(e.target.value)}
-              placeholder={integrationCfg?.google.hasClientId ? 'Saved — leave blank to keep' : 'xxxx.apps.googleusercontent.com'}
-            />
-            <Input
-              label={`OAuth Client Secret ${integrationCfg?.google.hasClientSecret ? '(configured)' : ''}`}
-              type="password"
-              value={gClientSecret}
-              onChange={(e) => setGClientSecret(e.target.value)}
-              placeholder={integrationCfg?.google.hasClientSecret ? 'Saved — leave blank to keep' : 'GOCSPX-...'}
-            />
-            <Input
-              label={`OAuth Refresh Token ${integrationCfg?.google.hasRefreshToken ? '(configured)' : ''}`}
-              type="password"
-              value={gRefreshToken}
-              onChange={(e) => setGRefreshToken(e.target.value)}
-              placeholder={integrationCfg?.google.hasRefreshToken ? 'Saved — leave blank to keep' : '1//0g...'}
-            />
+          {videoTestResult && (
+            <div
+              className={`rounded-lg border px-3.5 py-2.5 text-xs ${
+                videoTestResult.ok && videoTestResult.status === 'ready'
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+                  : 'border-amber-200 bg-amber-50 text-amber-950'
+              }`}
+            >
+              <strong>Configuration Test:</strong> {videoTestResult.message}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <Select
               label="Video Provider Architecture"
               value={gMode}
-              onChange={(e) => setGMode(e.target.value as 'google_meet' | 'webrtc_ready')}
+              onChange={(e) => {
+                setGMode(e.target.value as 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready');
+                setVideoTestResult(null);
+              }}
               options={[
-                { value: 'google_meet', label: 'Google Meet (Calendar API)' },
-                { value: 'webrtc_ready', label: 'WebRTC Ready (Future SFU Adapter)' },
+                { value: 'jitsi', label: 'Jitsi Meet (Opaque Secure Room)' },
+                { value: 'google_meet', label: 'Google Meet (Official Calendar API)' },
+                { value: 'manual', label: 'Manual Verified Meeting Link' },
+                { value: 'webrtc_ready', label: 'WebRTC (Future Integration)' },
               ]}
             />
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700 flex flex-col justify-center">
+              <div className="font-semibold text-[#020B2D]">Allowed Verified HTTPS Domains</div>
+              <div className="font-mono text-[11px] text-slate-600 mt-0.5">
+                {(integrationCfg?.google.allowedMeetingDomains || ['meet.google.com', 'meet.jit.si', '8x8.vc', 'zoom.us', 'daily.co']).join(', ')}
+              </div>
+            </div>
+          </div>
+
+          {/* JITSI MEET SETTINGS */}
+          <div className="rounded-xl border border-cyan-200 bg-cyan-50/40 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-bold text-[#020B2D]">Jitsi Meet Settings</h3>
+                <p className="text-[11px] text-slate-600">
+                  Generates a cryptographically random, non-guessable room identifier per appointment without requiring Google OAuth.
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#020B2D] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={jitsiEnabled}
+                  onChange={(e) => setJitsiEnabled(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300"
+                />
+                Enable Jitsi Meet
+              </label>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Input
+                label="Jitsi Base URL (HTTPS)"
+                value={jitsiBaseUrl}
+                onChange={(e) => setJitsiBaseUrl(e.target.value)}
+                placeholder="https://meet.jit.si"
+              />
+              <div className="space-y-2 pt-1 text-xs text-slate-700">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={jitsiRecordingDisabled}
+                    onChange={(e) => setJitsiRecordingDisabled(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300"
+                  />
+                  Recording disabled by default
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={jitsiLiveStreamingDisabled}
+                    onChange={(e) => setJitsiLiveStreamingDisabled(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300"
+                  />
+                  Live streaming disabled by default
+                </label>
+              </div>
+            </div>
+            <div className="rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-[11px] text-amber-950">
+              <strong>Important Notice:</strong> The public <code className="font-mono">https://meet.jit.si</code> service does not guarantee hospital-grade privacy, 24×7 availability, authenticated room ownership, or server-enforced recording locks. For strict clinical governance, configure a self-hosted HTTPS Jitsi deployment above.
+            </div>
+          </div>
+
+          {/* GOOGLE MEET (OFFICIAL CALENDAR API) */}
+          <div className="rounded-xl border border-slate-200 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-bold text-[#020B2D]">Google Calendar &amp; Meet (Optional — Official Calendar API)</h3>
+                <p className="text-[11px] text-slate-600">
+                  OAuth Client ID and Gmail address are different values. Do not enter an email address in the OAuth Client ID field.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <StatusChip
+                  tone={integrationCfg?.google.connected ? 'green' : 'amber'}
+                  label={integrationCfg?.google.connected ? 'Google Meet Connected' : 'Not Connected'}
+                />
+                {integrationCfg?.google.connected && (
+                  <Button variant="outline" size="sm" onClick={handleDisconnectGoogle} disabled={saving}>
+                    Disconnect
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Input label="Connected Google Account Email (Gmail)" value={gEmail} onChange={(e) => setGEmail(e.target.value)} placeholder="teleconsult@hospital.com" />
+              <Input label="Google Calendar ID" value={gCalendarId} onChange={(e) => setGCalendarId(e.target.value)} placeholder="primary" />
+              <Input
+                label={`OAuth Client ID ${integrationCfg?.google.hasClientId ? '(configured)' : ''}`}
+                value={gClientId}
+                onChange={(e) => setGClientId(e.target.value)}
+                placeholder={integrationCfg?.google.hasClientId ? 'Saved — leave blank to keep' : 'xxxx.apps.googleusercontent.com'}
+              />
+              <Input
+                label={`OAuth Client Secret ${integrationCfg?.google.hasClientSecret ? '(configured)' : ''}`}
+                type="password"
+                value={gClientSecret}
+                onChange={(e) => setGClientSecret(e.target.value)}
+                placeholder={integrationCfg?.google.hasClientSecret ? 'Saved — leave blank to keep' : 'GOCSPX-...'}
+              />
+              <Input
+                label={`OAuth Refresh Token ${integrationCfg?.google.hasRefreshToken ? '(configured)' : ''}`}
+                type="password"
+                value={gRefreshToken}
+                onChange={(e) => setGRefreshToken(e.target.value)}
+                placeholder={integrationCfg?.google.hasRefreshToken ? 'Saved — leave blank to keep' : '1//0g...'}
+              />
+            </div>
           </div>
 
           <div className="rounded-lg border border-blue-200 bg-blue-50/70 p-3.5 text-xs text-blue-950 flex items-start gap-2">
             <CheckCircle2 className="h-4 w-4 text-blue-700 shrink-0 mt-0.5" />
             <div>
-              <strong>Security Guarantee:</strong> OAuth secrets and refresh tokens are stored exclusively on the backend (or server environment variables <code className="font-mono">GOOGLE_CLIENT_ID</code>, <code className="font-mono">GOOGLE_CLIENT_SECRET</code>, <code className="font-mono">GOOGLE_REFRESH_TOKEN</code>) and are never sent to the browser.
+              <strong>Security Guarantee:</strong> OAuth secrets, refresh tokens, and encrypted room URLs are stored exclusively on the backend (or server environment variables <code className="font-mono">VIDEO_PROVIDER</code>, <code className="font-mono">JITSI_BASE_URL</code>, <code className="font-mono">ALLOWED_MEETING_DOMAINS</code>, <code className="font-mono">GOOGLE_CLIENT_ID</code>, <code className="font-mono">GOOGLE_CLIENT_SECRET</code>, <code className="font-mono">GOOGLE_REFRESH_TOKEN</code>) and are never exposed in frontend code.
             </div>
           </div>
         </div>

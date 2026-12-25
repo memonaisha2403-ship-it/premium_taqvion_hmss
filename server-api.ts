@@ -21,6 +21,25 @@ import {
   type OtpChallengeRecord,
   type OtpStateStore,
 } from './server/smsOtp';
+import {
+  WHATSAPP_OTP_MESSAGES,
+  createWhatsAppOtpProvider,
+  loadWhatsAppOtpConfig,
+  mapWhatsAppDeliveryToOtpStatus,
+  verifyMetaWebhookSignature,
+} from './server/whatsappOtp';
+import {
+  cancelGoogleMeetEvent,
+  createGoogleMeetEvent,
+  createJitsiMeeting,
+  decryptMeetingUrl,
+  encryptMeetingUrl,
+  generateOpaqueConsultToken,
+  isAllowedManualMeetingUrl,
+  normalizeJitsiBaseUrl,
+  type VideoProviderType,
+} from './server/videoProviders';
+import { CANONICAL_TELEMEDICINE_LABEL, normalizeDepartmentLabel } from './src/api/doctorDirectory';
 import { buildSeedDatabase } from './src/api/seed';
 import type { HmsDatabase } from './src/api/store';
 
@@ -231,6 +250,38 @@ interface GuestInviteSecretRecord {
   updatedAt: string;
 }
 
+interface ConsultJoinAuditEvent {
+  at: string;
+  action: 'lookup' | 'lookup_denied' | 'consent_accepted' | 'join_granted';
+  reason?: string;
+  viewerName?: string;
+}
+
+interface ConsultJoinTokenRecord {
+  id: string;
+  tokenHash: string;
+  tenantId: string;
+  hospitalId: string;
+  branchId: string;
+  teleconsultId: string;
+  appointmentId: string;
+  patientId?: string;
+  doctorId?: string;
+  doctorName: string;
+  departmentName: string;
+  appointmentCode: string;
+  appointmentDate: string;
+  slotTime: string;
+  provider: VideoProviderType;
+  encryptedMeetingUrl: string;
+  recordingDisabledByDefault: boolean;
+  consentAcceptedAt?: string;
+  expiresAt: string;
+  revokedAt?: string;
+  createdAt: string;
+  auditEvents: ConsultJoinAuditEvent[];
+}
+
 interface HospitalIntegrationSecretRecord {
   hospitalId: string;
   tenantId: string;
@@ -243,6 +294,8 @@ interface HospitalIntegrationSecretRecord {
     receptionWhatsAppNumber?: string;
     accessToken?: string;
     webhookVerifyToken?: string;
+    appSecret?: string;
+    otpTemplateName?: string;
     templates: Record<string, string>;
     updatedAt?: string;
   };
@@ -253,11 +306,16 @@ interface HospitalIntegrationSecretRecord {
     clientId?: string;
     clientSecret?: string;
     refreshToken?: string;
-    videoProviderMode: 'google_meet' | 'webrtc_ready';
+    jitsiEnabled?: boolean;
+    jitsiBaseUrl?: string;
+    jitsiRecordingDisabled?: boolean;
+    jitsiLiveStreamingDisabled?: boolean;
+    videoProviderMode: 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
     lastConnectedAt?: string;
     updatedAt?: string;
   };
   guestInvites?: GuestInviteSecretRecord[];
+  consultJoinTokens?: ConsultJoinTokenRecord[];
 }
 
 let serverDb: HmsDatabase;
@@ -1397,7 +1455,8 @@ export async function createApiApp(): Promise<express.Express> {
     express.json({
       limit: '25mb',
       verify: (req, _res, buf) => {
-        if (buf && buf.length > 0 && String(req.url || '').includes('/webhooks/sms/')) {
+        const url = String(req.url || '');
+        if (buf && buf.length > 0 && (url.includes('/webhooks/sms/') || url.includes('/webhooks/whatsapp'))) {
           (req as Request & { rawBody?: string }).rawBody = buf.toString('utf8');
         }
       },
@@ -2247,7 +2306,6 @@ export async function createApiApp(): Promise<express.Express> {
     };
 
     const handlePatientSendOrResendOtp = async (req: Request, res: Response, isResend: boolean) => {
-      const cfg = loadOtpConfig();
       const secret = getOtpHashSecret();
       const ipKey = getClientIpKey(req);
       const norm = normalizeIndianMobile(req.body?.mobile);
@@ -2256,17 +2314,22 @@ export async function createApiApp(): Promise<express.Express> {
         safeOtpLog('warn', 'otp_validation_failed', { reason: 'invalid_indian_mobile' });
         res.status(400).json({
           code: 'INVALID_MOBILE',
-          message: 'Please enter a valid 10-digit Indian mobile number.',
+          message: WHATSAPP_OTP_MESSAGES.invalidMobile,
         });
         return;
       }
 
-      const provider = createSmsProvider(cfg);
-      if (!provider || !provider.isConfigured()) {
+      const matchedPatients = findEligiblePatientsByMobile(norm.mobile10);
+      const primaryHospitalId = matchedPatients[0]?.hospitalId || '';
+      const hospWa = primaryHospitalId ? serverIntegrations[primaryHospitalId]?.whatsapp : undefined;
+      const cfg = loadWhatsAppOtpConfig(hospWa);
+      const waProvider = createWhatsAppOtpProvider(cfg, hospWa);
+
+      if (!waProvider || !waProvider.isConfigured()) {
         safeOtpLog('error', 'otp_provider_unconfigured', { provider: cfg.providerName });
         res.status(503).json({
-          code: 'SMS_UNAVAILABLE',
-          message: 'SMS service is currently unavailable. Please contact the hospital.',
+          code: 'WHATSAPP_UNAVAILABLE',
+          message: WHATSAPP_OTP_MESSAGES.unavailable,
         });
         return;
       }
@@ -2284,7 +2347,7 @@ export async function createApiApp(): Promise<express.Express> {
         safeOtpLog('warn', 'otp_rate_limited', { mobileLast4, reason: 'locked' });
         res.status(429).json({
           code: 'TOO_MANY_ATTEMPTS',
-          message: 'Too many attempts. Please try again later.',
+          message: WHATSAPP_OTP_MESSAGES.tooManyAttempts,
           retryAfterSeconds,
         });
         return;
@@ -2321,7 +2384,7 @@ export async function createApiApp(): Promise<express.Express> {
         safeOtpLog('warn', 'otp_rate_limited', { reason: 'ip_limit' });
         res.status(429).json({
           code: 'RATE_LIMITED',
-          message: 'Too many attempts. Please try again later.',
+          message: WHATSAPP_OTP_MESSAGES.tooManyAttempts,
           retryAfterSeconds: ipCheck.retryAfterSeconds,
         });
         return;
@@ -2339,19 +2402,19 @@ export async function createApiApp(): Promise<express.Express> {
         safeOtpLog('warn', 'otp_rate_limited', { mobileLast4, reason: 'mobile_limit' });
         res.status(429).json({
           code: 'RATE_LIMITED',
-          message: 'Too many attempts. Please try again later.',
+          message: WHATSAPP_OTP_MESSAGES.tooManyAttempts,
           retryAfterSeconds: mobCheck.retryAfterSeconds,
         });
         return;
       }
 
-      // Daily SMS safety cap (SMS pumping protection)
-      if (serverOtpState.dailyCounter.count >= cfg.dailySmsLimit) {
+      // Daily WhatsApp OTP safety cap (pumping protection)
+      if (serverOtpState.dailyCounter.count >= cfg.dailyLimit) {
         persistOtpState();
         safeOtpLog('error', 'otp_daily_limit_reached', { dailyCount: serverOtpState.dailyCounter.count });
         res.status(429).json({
           code: 'DAILY_LIMIT_EXCEEDED',
-          message: 'SMS service is currently unavailable. Please contact the hospital.',
+          message: WHATSAPP_OTP_MESSAGES.unavailable,
         });
         return;
       }
@@ -2363,20 +2426,19 @@ export async function createApiApp(): Promise<express.Express> {
         }
       }
 
-      const matchedPatients = findEligiblePatientsByMobile(norm.mobile10);
       const challengeId = `potp-${crypto.randomUUID()}`;
       const ts = new Date(nowMs).toISOString();
       const expiresAt = new Date(nowMs + cfg.expirySeconds * 1000).toISOString();
 
-      // Anti-enumeration: never send SMS to unregistered numbers and never reveal registration status
+      // Anti-enumeration: never send WhatsApp message to unregistered numbers and never reveal registration status
       if (matchedPatients.length === 0) {
         const decoyChallenge: OtpChallengeRecord = {
           id: challengeId,
           mobileHash: mobileKey,
           mobileLast4,
           mobileE164: norm.mobileE164,
-          provider: provider.name,
-          providerMode: provider.mode,
+          provider: 'none',
+          providerMode: 'server_generated',
           deliveryStatus: 'pending_provider',
           tenantId: '',
           hospitalId: '',
@@ -2397,12 +2459,13 @@ export async function createApiApp(): Promise<express.Express> {
           mobileLast4,
           isDecoy: true,
           matchedCount: 0,
-          provider: provider.name,
+          provider: waProvider.name,
         });
         res.json({
           ok: true,
           challengeId,
-          message: 'OTP has been sent to your registered mobile number.',
+          channel: 'whatsapp',
+          message: WHATSAPP_OTP_MESSAGES.sent,
           expiresInSeconds: cfg.expirySeconds,
           resendCooldownSeconds: cfg.resendCooldownSeconds,
           deliveryStatus: 'accepted_by_provider',
@@ -2410,27 +2473,27 @@ export async function createApiApp(): Promise<express.Express> {
         return;
       }
 
-      const otpCode = provider.mode === 'server_generated' ? generateSecureOtp() : undefined;
-      const otpHash = otpCode ? hashOtpValue(challengeId, norm.mobileE164, otpCode, secret) : undefined;
-
-      const sendResult = await provider.sendOtp({
+      const otpCode = generateSecureOtp();
+      const otpHash = hashOtpValue(challengeId, norm.mobileE164, otpCode, secret);
+      const sendResult = await waProvider.sendOtp({
         mobileE164: norm.mobileE164,
-        mobile10: norm.mobile10,
+        mobileDigits: norm.mobileE164.replace(/\D/g, ''),
         otpCode,
         expirySeconds: cfg.expirySeconds,
       });
 
       const primary = matchedPatients[0];
+      const mappedStatus = mapWhatsAppDeliveryToOtpStatus(sendResult.deliveryStatus) ?? 'pending_provider';
       const record: OtpChallengeRecord = {
         id: challengeId,
         mobileHash: mobileKey,
         mobileLast4,
         mobileE164: norm.mobileE164,
         otpHash,
-        provider: provider.name,
-        providerMode: provider.mode,
+        provider: waProvider.name === 'mock' ? 'mock' : 'none',
+        providerMode: 'server_generated',
         providerRequestId: sendResult.providerRequestId,
-        deliveryStatus: sendResult.deliveryStatus,
+        deliveryStatus: sendResult.accepted ? mappedStatus : 'failed',
         tenantId: primary.tenantId,
         hospitalId: primary.hospitalId,
         patientIds: matchedPatients.map((p) => p.id),
@@ -2450,13 +2513,13 @@ export async function createApiApp(): Promise<express.Express> {
         safeOtpLog('error', sendResult.errorCode === 'PROVIDER_TIMEOUT' ? 'otp_provider_timeout' : 'otp_provider_rejected', {
           challengeId,
           mobileLast4,
-          provider: provider.name,
+          provider: waProvider.name,
           errorCode: sendResult.errorCode,
           deliveryStatus: sendResult.deliveryStatus,
         });
         res.status(503).json({
-          code: 'SMS_DELIVERY_FAILED',
-          message: 'SMS service is currently unavailable. Please contact the hospital.',
+          code: 'WHATSAPP_DELIVERY_FAILED',
+          message: WHATSAPP_OTP_MESSAGES.unavailable,
         });
         return;
       }
@@ -2466,22 +2529,23 @@ export async function createApiApp(): Promise<express.Express> {
       safeOtpLog('info', 'otp_provider_accepted', {
         challengeId,
         mobileLast4,
-        provider: provider.name,
+        provider: waProvider.name,
         tenantId: primary.tenantId,
         hospitalId: primary.hospitalId,
         matchedCount: matchedPatients.length,
         expirySeconds: cfg.expirySeconds,
-        deliveryStatus: 'accepted_by_provider',
+        deliveryStatus: sendResult.deliveryStatus,
       });
 
       // NEVER return the OTP code, patient name, or UHID before verification
       res.json({
         ok: true,
         challengeId,
-        message: 'OTP has been sent to your registered mobile number.',
+        channel: 'whatsapp',
+        message: WHATSAPP_OTP_MESSAGES.sent,
         expiresInSeconds: cfg.expirySeconds,
         resendCooldownSeconds: cfg.resendCooldownSeconds,
-        deliveryStatus: 'accepted_by_provider',
+        deliveryStatus: sendResult.deliveryStatus,
       });
     };
 
@@ -2583,7 +2647,7 @@ export async function createApiApp(): Promise<express.Express> {
       if (!/^\d{6}$/.test(otpCode)) {
         res.status(400).json({
           code: 'INVALID_OTP_FORMAT',
-          message: 'The OTP entered is incorrect. Please try again.',
+          message: WHATSAPP_OTP_MESSAGES.incorrect,
         });
         return;
       }
@@ -2664,7 +2728,7 @@ export async function createApiApp(): Promise<express.Express> {
           persistOtpState();
           res.status(503).json({
             code: 'SMS_UNAVAILABLE',
-            message: 'SMS service is currently unavailable. Please contact the hospital.',
+            message: WHATSAPP_OTP_MESSAGES.unavailable,
           });
           return;
         }
@@ -2706,7 +2770,7 @@ export async function createApiApp(): Promise<express.Express> {
         safeOtpLog('warn', 'otp_verify_failed', { challengeId: challenge.id, mobileLast4, attempts: challenge.attempts, reason: 'incorrect' });
         res.status(401).json({
           code: 'INVALID_OTP',
-          message: 'The OTP entered is incorrect. Please try again.',
+          message: WHATSAPP_OTP_MESSAGES.incorrect,
         });
         return;
       }
@@ -2731,7 +2795,7 @@ export async function createApiApp(): Promise<express.Express> {
       if (matchedPatients.length === 0) {
         res.status(401).json({
           code: 'INVALID_OTP',
-          message: 'The OTP entered is incorrect. Please try again.',
+          message: WHATSAPP_OTP_MESSAGES.incorrect,
         });
         return;
       }
@@ -3268,13 +3332,20 @@ export async function createApiApp(): Promise<express.Express> {
     // Hospital-Scoped Google Calendar/Meet API, Official WhatsApp Cloud API
     // =========================================================================
     const DEFAULT_WA_TEMPLATES: Record<string, string> = {
+      patient_otp: 'taqvion_patient_otp',
       appointment_confirmation: 'hms_appointment_confirmation',
+      video_consultation_confirmation: 'hms_video_consult_confirmation',
       appointment_rescheduled: 'hms_appointment_rescheduled',
       appointment_cancelled: 'hms_appointment_cancelled',
       appointment_reminder: 'hms_appointment_reminder',
+      doctor_delay: 'hms_doctor_delay',
       doctor_ready: 'hms_doctor_ready',
       join_teleconsultation: 'hms_join_teleconsultation',
       consultation_completed: 'hms_consultation_completed',
+      followup_reminder: 'hms_followup_reminder',
+      payment_confirmation: 'hms_payment_confirmation',
+      prescription_available: 'hms_prescription_available',
+      lab_report_available: 'hms_lab_report_available',
       guest_invite: 'hms_guest_teleconsult_invite',
       guest_otp: 'hms_guest_otp_code',
     };
@@ -3311,6 +3382,40 @@ export async function createApiApp(): Promise<express.Express> {
       const gSource = rec?.google?.refreshToken || rec?.google?.clientId ? 'hospital' : envGRefresh ? 'env' : 'none';
       const gConnected = Boolean(gClientId && gSecret && gRefresh);
 
+      const envModeRaw = (process.env.VIDEO_PROVIDER || '').trim().toLowerCase();
+      const allowedModes = ['google_meet', 'jitsi', 'manual', 'webrtc_ready'] as const;
+      const envDefaultMode = (allowedModes as readonly string[]).includes(envModeRaw)
+        ? (envModeRaw as (typeof allowedModes)[number])
+        : 'jitsi';
+      const activeMode = rec?.google?.videoProviderMode || envDefaultMode;
+      const jitsiEnabled = rec?.google?.jitsiEnabled !== false;
+      const jitsiBaseUrl = normalizeJitsiBaseUrl(rec?.google?.jitsiBaseUrl || (process.env.JITSI_BASE_URL || '').trim() || 'https://meet.jit.si');
+      const allowedMeetingDomains = Array.from(
+        new Set([
+          'meet.google.com',
+          'meet.jit.si',
+          '8x8.vc',
+          'zoom.us',
+          'daily.co',
+          ...(process.env.ALLOWED_MEETING_DOMAINS || '')
+            .split(',')
+            .map((h) => h.trim().toLowerCase())
+            .filter(Boolean),
+        ])
+      );
+      const videoProviderStatus: 'ready' | 'not_configured' | 'future' =
+        activeMode === 'jitsi'
+          ? jitsiEnabled
+            ? 'ready'
+            : 'not_configured'
+          : activeMode === 'manual'
+            ? 'ready'
+            : activeMode === 'google_meet'
+              ? gConnected
+                ? 'ready'
+                : 'not_configured'
+              : 'future';
+
       return {
         hospitalId,
         tenantId,
@@ -3324,6 +3429,11 @@ export async function createApiApp(): Promise<express.Express> {
           hasAccessToken: Boolean(waToken),
           tokenLast4: waToken ? waToken.slice(-4) : '',
           webhookVerifyTokenSet: Boolean(rec?.whatsapp?.webhookVerifyToken || envWaVerify),
+          hasAppSecret: Boolean(rec?.whatsapp?.appSecret || process.env.WHATSAPP_APP_SECRET),
+          otpTemplateName:
+            rec?.whatsapp?.otpTemplateName ||
+            (process.env.WHATSAPP_OTP_TEMPLATE_NAME || '').trim() ||
+            'taqvion_patient_otp',
           templates: { ...DEFAULT_WA_TEMPLATES, ...(rec?.whatsapp?.templates || {}) },
           source: waSource,
           updatedAt: rec?.whatsapp?.updatedAt,
@@ -3335,7 +3445,13 @@ export async function createApiApp(): Promise<express.Express> {
           hasClientId: Boolean(gClientId),
           hasClientSecret: Boolean(gSecret),
           hasRefreshToken: Boolean(gRefresh),
-          videoProviderMode: rec?.google?.videoProviderMode || 'google_meet',
+          jitsiEnabled,
+          jitsiBaseUrl,
+          jitsiRecordingDisabled: rec?.google?.jitsiRecordingDisabled !== false,
+          jitsiLiveStreamingDisabled: rec?.google?.jitsiLiveStreamingDisabled !== false,
+          allowedMeetingDomains,
+          videoProviderMode: activeMode,
+          videoProviderStatus,
           source: gSource,
           lastConnectedAt: rec?.google?.lastConnectedAt,
           updatedAt: rec?.google?.updatedAt,
@@ -3419,16 +3535,28 @@ export async function createApiApp(): Promise<express.Express> {
       const doc = vars.doctorName || 'Doctor';
       const when = `${vars.date || ''} ${vars.time || ''}`.trim();
       const aptId = vars.appointmentId ? ` [${vars.appointmentId}]` : '';
-      const link = vars.meetingUrl ? ` Link: ${vars.meetingUrl}` : vars.trackingUrl ? ` Track: ${vars.trackingUrl}` : '';
+      const link = vars.consultJoinUrl
+        ? ` Join: ${vars.consultJoinUrl}`
+        : vars.meetingUrl
+          ? ` Link: ${vars.meetingUrl}`
+          : vars.trackingUrl
+            ? ` Track: ${vars.trackingUrl}`
+            : '';
       switch (templateKey) {
+        case 'patient_otp':
+          return `Your TAQVION HMS verification code is [6-digit code]. This code expires in 5 minutes. Do not share this code with anyone.`;
         case 'appointment_confirmation':
           return `${hosp}: Confirmed appointment${aptId} for ${pat} with ${doc} on ${when} (${vars.type || 'In-Person'}).${link}`;
+        case 'video_consultation_confirmation':
+          return `${hosp}: Video consultation confirmed${aptId} for ${pat} with ${doc} on ${when}. Please join 5 minutes before your appointment.${link}`;
         case 'appointment_rescheduled':
           return `${hosp}: Appointment${aptId} rescheduled for ${pat} with ${doc} to ${when}.${link}`;
         case 'appointment_cancelled':
           return `${hosp}: Appointment${aptId} for ${pat} with ${doc} on ${when} has been cancelled.`;
         case 'appointment_reminder':
-          return `${hosp}: Reminder for ${pat}'s upcoming appointment with ${doc} on ${when}.${link}`;
+          return `${hosp}: Reminder for ${pat}'s upcoming appointment with ${doc} on ${when}. Please join 5 minutes early.${link}`;
+        case 'doctor_delay':
+          return `${hosp}: Update for appointment${aptId} — ${doc} is running slightly delayed. Updated estimate: ${vars.delayMinutes || '15'} minutes.`;
         case 'doctor_ready':
           return `${hosp}: ${doc} is ready for your consultation${aptId}.${link}`;
         case 'join_teleconsultation':
@@ -3436,9 +3564,17 @@ export async function createApiApp(): Promise<express.Express> {
         case 'guest_invite':
           return `${hosp}: Secure consultation invite${aptId} for ${pat} with ${doc} on ${when}. Open link & verify with OTP to enter waiting room.${link}`;
         case 'guest_otp':
-          return `${hosp}: Your one-time verification code for consultation access is ${vars.otpCode || '******'}. Valid for 10 minutes. Do not share.`;
+          return `${hosp}: Your one-time verification code for consultation access is [6-digit code]. Valid for 10 minutes. Do not share.`;
         case 'consultation_completed':
           return `${hosp}: Your consultation${aptId} with ${doc} is completed. Thank you for visiting ${hosp}.`;
+        case 'followup_reminder':
+          return `${hosp}: Follow-up reminder${aptId} for ${pat} with ${doc} on ${when}. Book or track securely in your Patient Portal.`;
+        case 'payment_confirmation':
+          return `${hosp}: Payment received for appointment${aptId}. Receipt is available in your Patient Portal.`;
+        case 'prescription_available':
+          return `${hosp}: Your digital prescription for consultation${aptId} is now available securely in your Patient Portal.`;
+        case 'lab_report_available':
+          return `${hosp}: Your released lab report is now available securely in your Patient Portal.`;
         default:
           return `${hosp}: Notification for ${pat} regarding ${doc} (${when}).${link}`;
       }
@@ -3722,24 +3858,156 @@ export async function createApiApp(): Promise<express.Express> {
         };
       } else {
         const prev = existing.google;
-        const clientId = String(req.body?.clientId ?? '').trim() || prev?.clientId;
+        const incomingClientId = String(req.body?.clientId ?? '').trim();
+        if (incomingClientId && incomingClientId.includes('@')) {
+          res.status(400).json({
+            code: 'INVALID_OAUTH_CLIENT_ID',
+            message: 'OAuth Client ID and Gmail address are different values. Enter a Google OAuth Client ID ending in .apps.googleusercontent.com (not an email address).',
+          });
+          return;
+        }
+        const rawJitsiInput = req.body?.jitsiBaseUrl !== undefined ? String(req.body.jitsiBaseUrl).trim() : '';
+        if (rawJitsiInput) {
+          try {
+            const parsedJitsi = new URL(rawJitsiInput);
+            if (parsedJitsi.protocol !== 'https:') {
+              res.status(400).json({
+                code: 'INVALID_JITSI_URL',
+                message: 'Jitsi Base URL must use HTTPS (e.g., https://meet.jit.si).',
+              });
+              return;
+            }
+          } catch {
+            res.status(400).json({
+              code: 'INVALID_JITSI_URL',
+              message: 'Enter a valid HTTPS Jitsi Base URL (e.g., https://meet.jit.si).',
+            });
+            return;
+          }
+        }
+        const clientId = incomingClientId || prev?.clientId;
         const clientSecret = String(req.body?.clientSecret ?? '').trim() || prev?.clientSecret;
         const refreshToken = String(req.body?.refreshToken ?? '').trim() || prev?.refreshToken;
+        const allowedModes = ['google_meet', 'jitsi', 'manual', 'webrtc_ready'] as const;
+        const rawMode = String(req.body?.videoProviderMode || prev?.videoProviderMode || 'jitsi').trim();
+        const videoProviderMode = (allowedModes as readonly string[]).includes(rawMode)
+          ? (rawMode as (typeof allowedModes)[number])
+          : 'jitsi';
+        const jitsiEnabled = req.body?.jitsiEnabled !== undefined ? Boolean(req.body.jitsiEnabled) : (prev?.jitsiEnabled !== false);
+        const jitsiRecordingDisabled =
+          req.body?.jitsiRecordingDisabled !== undefined ? Boolean(req.body.jitsiRecordingDisabled) : (prev?.jitsiRecordingDisabled !== false);
+        const jitsiLiveStreamingDisabled =
+          req.body?.jitsiLiveStreamingDisabled !== undefined
+            ? Boolean(req.body.jitsiLiveStreamingDisabled)
+            : (prev?.jitsiLiveStreamingDisabled !== false);
+        const isGoogleConnected = Boolean(clientId && !clientId.includes('@') && clientSecret && refreshToken);
         existing.google = {
-          connected: Boolean(clientId && clientSecret && refreshToken),
+          connected: isGoogleConnected,
           accountEmail: String(req.body?.accountEmail ?? prev?.accountEmail ?? '').trim(),
           calendarId: String(req.body?.calendarId ?? prev?.calendarId ?? 'primary').trim() || 'primary',
           clientId,
           clientSecret,
           refreshToken,
-          videoProviderMode: req.body?.videoProviderMode === 'webrtc_ready' ? 'webrtc_ready' : 'google_meet',
-          lastConnectedAt: Boolean(clientId && clientSecret && refreshToken) ? ts : prev?.lastConnectedAt,
+          jitsiEnabled,
+          jitsiBaseUrl: rawJitsiInput ? normalizeJitsiBaseUrl(rawJitsiInput) : (prev?.jitsiBaseUrl || undefined),
+          jitsiRecordingDisabled,
+          jitsiLiveStreamingDisabled,
+          videoProviderMode,
+          lastConnectedAt: isGoogleConnected ? ts : prev?.lastConnectedAt,
           updatedAt: ts,
         };
       }
       serverIntegrations[hospitalId] = existing;
       writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
       res.json(buildPublicIntegrationConfig(hospitalId, access.tenantId));
+    });
+
+    app.post('/api/v1/integrations/video/test', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!isAdminClaims(claims)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Only Hospital Admin or Owner can test video configuration.' });
+        return;
+      }
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Access denied to this hospital.' });
+        return;
+      }
+      const cfg = buildPublicIntegrationConfig(hospitalId, access.tenantId).google;
+      const targetProvider = String(req.body?.provider || cfg.videoProviderMode || 'jitsi').trim() as
+        | 'google_meet'
+        | 'jitsi'
+        | 'manual'
+        | 'webrtc_ready';
+
+      if (targetProvider === 'jitsi') {
+        const candidate = String(req.body?.jitsiBaseUrl || cfg.jitsiBaseUrl || 'https://meet.jit.si').trim();
+        let parsed: URL | null = null;
+        try {
+          parsed = new URL(candidate);
+        } catch {
+          parsed = null;
+        }
+        if (!parsed || parsed.protocol !== 'https:') {
+          res.status(400).json({
+            ok: false,
+            provider: 'jitsi',
+            status: 'not_configured',
+            message: 'Jitsi Base URL must be a valid HTTPS URL (e.g., https://meet.jit.si).',
+          });
+          return;
+        }
+        res.json({
+          ok: true,
+          provider: 'jitsi',
+          status: cfg.jitsiEnabled === false ? 'not_configured' : 'ready',
+          checkedUrl: normalizeJitsiBaseUrl(candidate),
+          message:
+            cfg.jitsiEnabled === false
+              ? 'Jitsi Base URL is valid, but Jitsi Meet is currently disabled. Enable Jitsi Meet and save settings.'
+              : `Jitsi Meet is ready using ${normalizeJitsiBaseUrl(candidate)}. Unique opaque rooms will be created with recording and live streaming disabled by default.`,
+        });
+        return;
+      }
+
+      if (targetProvider === 'manual') {
+        res.json({
+          ok: true,
+          provider: 'manual',
+          status: 'ready',
+          allowedDomains: cfg.allowedMeetingDomains,
+          message: `Manual Verified Meeting Link mode is ready. Allowed HTTPS domains: ${(cfg.allowedMeetingDomains || []).join(', ')}.`,
+        });
+        return;
+      }
+
+      if (targetProvider === 'google_meet') {
+        if (!cfg.connected) {
+          res.json({
+            ok: false,
+            provider: 'google_meet',
+            status: 'not_configured',
+            message: 'Google Calendar & Meet is NOT CONNECTED. Add a valid OAuth Client ID (not an email address), Client Secret, and Refresh Token — or switch to Jitsi Meet.',
+          });
+          return;
+        }
+        res.json({
+          ok: true,
+          provider: 'google_meet',
+          status: 'ready',
+          message: 'Google OAuth credentials are configured on the backend. Ready to create Calendar + Meet events.',
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        provider: 'webrtc_ready',
+        status: 'future',
+        message: 'WebRTC SFU adapter is reserved for a future dedicated media server integration. Use Jitsi Meet, Google Meet, or Manual Verified Link today.',
+      });
     });
 
     app.post('/api/v1/integrations/google/create-meet', async (req, res) => {
@@ -3889,6 +4157,385 @@ export async function createApiApp(): Promise<express.Express> {
           message: err instanceof Error ? err.message : 'Network error calling Google Calendar API.',
         });
       }
+    });
+
+    // Configurable VideoProvider endpoint: Google Meet, Jitsi Meet (opaque room), or validated manual HTTPS link
+    app.post('/api/v1/telemedicine/meeting/generate', async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId || !isHospitalStaffClaims(claims, hospitalId)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Only authorized hospital staff can generate video meetings.' });
+        return;
+      }
+
+      const teleconsultId = String(req.body?.teleconsultId || '').trim();
+      const appointmentId = String(req.body?.appointmentId || teleconsultId || '').trim();
+      const rec = serverIntegrations[hospitalId]?.google;
+      const envVideoDefault = (process.env.VIDEO_PROVIDER || '').trim().toLowerCase();
+      const requestedProvider = String(
+        req.body?.provider ||
+          rec?.videoProviderMode ||
+          (['google_meet', 'jitsi', 'manual', 'webrtc_ready'].includes(envVideoDefault) ? envVideoDefault : 'jitsi')
+      ).trim() as VideoProviderType;
+
+      const tc = (serverDb.teleconsultSessions || []).find(
+        (t) => t.id === teleconsultId && t.tenantId === access.tenantId
+      );
+      if (tc && tc.hospitalId !== hospitalId) {
+        res.status(403).json({ code: 'CROSS_HOSPITAL_DENIED', message: 'Teleconsultation does not belong to this hospital.' });
+        return;
+      }
+      const linkedAppt = (serverDb.appointments || []).find(
+        (a) => (a.id === appointmentId || a.id === tc?.appointmentId) && a.tenantId === access.tenantId
+      );
+      const summary = String(req.body?.summary || `TAQVION Video Consultation${appointmentId ? ` [${appointmentId}]` : ''}`).trim();
+      const description = String(req.body?.description || 'Online medical consultation via TAQVION HMS').trim();
+      const startIso = String(req.body?.startIso || new Date().toISOString());
+      const durationMinutes = Math.max(5, Math.min(180, Number(req.body?.durationMinutes) || 20));
+      const attendeeEmails = Array.isArray(req.body?.attendeeEmails)
+        ? req.body.attendeeEmails.filter((e: unknown) => typeof e === 'string' && e.includes('@'))
+        : [];
+
+      let result: {
+        ok: boolean;
+        provider: VideoProviderType;
+        meetingId?: string;
+        meetingUrl?: string;
+        calendarEventId?: string;
+        status: 'created' | 'failed' | 'not_configured';
+        errorCode?: string;
+        errorMessage?: string;
+      };
+
+      if (requestedProvider === 'manual') {
+        const check = isAllowedManualMeetingUrl(String(req.body?.manualUrl || ''), rec?.jitsiBaseUrl);
+        if (!check.valid || !check.normalizedUrl) {
+          res.status(400).json({ code: 'INVALID_MEETING_URL', message: check.reason || 'Invalid meeting link.' });
+          return;
+        }
+        result = {
+          ok: true,
+          provider: 'manual',
+          meetingId: `manual-${crypto.randomBytes(6).toString('hex')}`,
+          meetingUrl: check.normalizedUrl,
+          status: 'created',
+        };
+      } else if (requestedProvider === 'jitsi') {
+        if (rec?.jitsiEnabled === false) {
+          res.status(422).json({
+            code: 'JITSI_DISABLED',
+            provider: 'jitsi',
+            message: 'Jitsi Meet is disabled for this hospital. Enable Jitsi Meet in Branding & Integrations first.',
+          });
+          return;
+        }
+        result = createJitsiMeeting(
+          { hospitalId, teleconsultId, appointmentId, summary, description, startIso, durationMinutes, attendeeEmails },
+          rec?.jitsiBaseUrl
+        );
+      } else {
+        const liveAccessToken = String(req.headers['x-google-access-token'] || '').trim();
+        result = await createGoogleMeetEvent(
+          { hospitalId, teleconsultId, appointmentId, summary, description, startIso, durationMinutes, attendeeEmails },
+          {
+            clientId: rec?.clientId || (process.env.GOOGLE_CLIENT_ID || '').trim(),
+            clientSecret: rec?.clientSecret || (process.env.GOOGLE_CLIENT_SECRET || '').trim(),
+            refreshToken: rec?.refreshToken || (process.env.GOOGLE_REFRESH_TOKEN || '').trim(),
+            calendarId: rec?.calendarId || (process.env.GOOGLE_CALENDAR_ID || 'primary').trim() || 'primary',
+            liveAccessToken,
+          }
+        );
+      }
+
+      if (!result.ok || !result.meetingUrl) {
+        if (tc) {
+          tc.meetingProviderStatus = result.status === 'not_configured' ? 'not_configured' : 'failed';
+          tc.meetingProviderError = result.errorMessage;
+          tc.updatedAt = new Date().toISOString();
+          tc.version = (tc.version || 1) + 1;
+          persistServerState('video-meeting-error', new Set([access.tenantId]), false);
+        }
+        res.status(result.status === 'not_configured' ? 422 : 502).json({
+          code: result.errorCode || 'MEETING_CREATE_FAILED',
+          provider: result.provider,
+          message: result.errorMessage || 'Unable to create video meeting.',
+        });
+        return;
+      }
+
+      const encryptedUrl = encryptMeetingUrl(result.meetingUrl, getOtpHashSecret());
+      const opaqueJoinToken = generateOpaqueConsultToken();
+      const tokenHash = crypto.createHash('sha256').update(opaqueJoinToken, 'utf8').digest('hex');
+      const origin = getOriginForLinks(req);
+      const consultJoinUrl = `${origin || ''}/consult/join/${opaqueJoinToken}`;
+      const ts = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+
+      // Store hashed opaque join token securely (revoke any previous token for this teleconsult session)
+      const hospRec = serverIntegrations[hospitalId] || { hospitalId, tenantId: access.tenantId };
+      const existingTokens = hospRec.consultJoinTokens || [];
+      for (const tok of existingTokens) {
+        if (teleconsultId && tok.teleconsultId === teleconsultId && !tok.revokedAt) {
+          tok.revokedAt = ts;
+        }
+      }
+      const scheduledDate = tc?.scheduledDate || linkedAppt?.appointmentDate || ts.slice(0, 10);
+      const slotTime = tc?.slotTime || linkedAppt?.slotTime || '09:00';
+      existingTokens.push({
+        id: `cjt-${crypto.randomUUID().slice(0, 12)}`,
+        tokenHash,
+        tenantId: access.tenantId,
+        hospitalId,
+        branchId: tc?.branchId || linkedAppt?.branchId || '',
+        teleconsultId: teleconsultId || appointmentId || `tc-${crypto.randomUUID().slice(0, 8)}`,
+        appointmentId: appointmentId || tc?.appointmentId || '',
+        patientId: tc?.patientId || linkedAppt?.patientId,
+        doctorId: tc?.doctorId || linkedAppt?.doctorId,
+        doctorName: tc?.doctorName || linkedAppt?.doctorName || 'Consultant Doctor',
+        departmentName: normalizeDepartmentLabel(tc?.departmentName || linkedAppt?.departmentName || CANONICAL_TELEMEDICINE_LABEL),
+        appointmentCode: tc?.roomCode || (linkedAppt?.id ? linkedAppt.id.slice(-8).toUpperCase() : undefined) || appointmentId || 'CONSULT',
+        appointmentDate: scheduledDate,
+        slotTime,
+        provider: result.provider,
+        encryptedMeetingUrl: encryptedUrl,
+        recordingDisabledByDefault: true,
+        expiresAt,
+        createdAt: ts,
+        auditEvents: [],
+      });
+      // Keep bounded history per hospital (most recent 500 tokens)
+      hospRec.consultJoinTokens = existingTokens.slice(-500);
+      serverIntegrations[hospitalId] = hospRec;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+
+      if (tc) {
+        tc.videoProvider = result.provider;
+        tc.meetingUrl = result.meetingUrl;
+        tc.meetingUrlEncrypted = encryptedUrl;
+        tc.meetingId = result.meetingId;
+        tc.calendarEventId = result.calendarEventId;
+        tc.consultJoinUrl = consultJoinUrl;
+        tc.linkVersion = (tc.linkVersion || 0) + 1;
+        tc.meetingExpiresAt = expiresAt;
+        tc.meetingCancelledAt = undefined;
+        tc.meetingProviderStatus = 'created';
+        tc.meetingProviderError = undefined;
+        tc.updatedAt = ts;
+        tc.version = (tc.version || 1) + 1;
+        persistServerState('video-meeting', new Set([access.tenantId]), false);
+      }
+
+      res.json({
+        ok: true,
+        provider: result.provider,
+        meetingId: result.meetingId,
+        meetingUrl: result.meetingUrl,
+        calendarEventId: result.calendarEventId || '',
+        consultJoinUrl,
+        status: 'READY',
+        expiresAt,
+        recordingDisabledByDefault: true,
+      });
+    });
+
+    app.post('/api/v1/telemedicine/meeting/cancel', async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId || !isHospitalStaffClaims(claims, hospitalId)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Only authorized hospital staff can cancel video meetings.' });
+        return;
+      }
+      const teleconsultId = String(req.body?.teleconsultId || '').trim();
+      const tc = (serverDb.teleconsultSessions || []).find(
+        (t) => t.id === teleconsultId && t.tenantId === access.tenantId
+      );
+      if (!tc) {
+        res.status(404).json({ code: 'NOT_FOUND', message: 'Teleconsultation session not found.' });
+        return;
+      }
+      if (tc.hospitalId !== hospitalId) {
+        res.status(403).json({ code: 'CROSS_HOSPITAL_DENIED', message: 'Teleconsultation does not belong to this hospital.' });
+        return;
+      }
+      if (tc.videoProvider === 'google_meet' && tc.calendarEventId) {
+        const rec = serverIntegrations[hospitalId]?.google;
+        await cancelGoogleMeetEvent(tc.calendarEventId, {
+          clientId: rec?.clientId || (process.env.GOOGLE_CLIENT_ID || '').trim(),
+          clientSecret: rec?.clientSecret || (process.env.GOOGLE_CLIENT_SECRET || '').trim(),
+          refreshToken: rec?.refreshToken || (process.env.GOOGLE_REFRESH_TOKEN || '').trim(),
+          calendarId: rec?.calendarId || (process.env.GOOGLE_CALENDAR_ID || 'primary').trim() || 'primary',
+        });
+      }
+      const ts = new Date().toISOString();
+      const hospRec = serverIntegrations[hospitalId];
+      if (hospRec?.consultJoinTokens) {
+        for (const tok of hospRec.consultJoinTokens) {
+          if (tok.teleconsultId === teleconsultId && !tok.revokedAt) {
+            tok.revokedAt = ts;
+            tok.auditEvents.push({ at: ts, action: 'lookup_denied', reason: 'cancelled_by_staff' });
+          }
+        }
+        writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      }
+      tc.meetingUrl = undefined;
+      tc.meetingUrlEncrypted = undefined;
+      tc.consultJoinUrl = undefined;
+      tc.meetingCancelledAt = ts;
+      tc.meetingProviderStatus = 'cancelled';
+      tc.updatedAt = ts;
+      tc.version = (tc.version || 1) + 1;
+      persistServerState('video-meeting-cancel', new Set([access.tenantId]), false);
+      res.json({ ok: true, status: 'cancelled' });
+    });
+
+    // Helper: lookup & validate an opaque /consult/join/:token record across hospitals
+    const resolveConsultJoinToken = (rawToken: string) => {
+      const cleaned = String(rawToken || '').trim();
+      if (cleaned.length < 16) return null;
+      const hashHex = crypto.createHash('sha256').update(cleaned, 'utf8').digest('hex');
+      for (const [hospitalId, rec] of Object.entries(serverIntegrations)) {
+        const tok = (rec.consultJoinTokens || []).find((t) =>
+          t.tokenHash.length === hashHex.length &&
+          crypto.timingSafeEqual(Buffer.from(t.tokenHash, 'hex'), Buffer.from(hashHex, 'hex'))
+        );
+        if (tok) {
+          return { hospitalId, rec, tok };
+        }
+      }
+      return null;
+    };
+
+    const evaluateConsultJoinAccess = (tok: ConsultJoinTokenRecord) => {
+      const nowMs = Date.now();
+      if (tok.revokedAt) {
+        return { ok: false as const, status: 410, code: 'TOKEN_REVOKED', message: 'This consultation link has been cancelled or replaced.' };
+      }
+      const expMs = new Date(tok.expiresAt).getTime();
+      if (Number.isNaN(expMs) || expMs <= nowMs) {
+        return { ok: false as const, status: 410, code: 'TOKEN_EXPIRED', message: 'This consultation link has expired.' };
+      }
+      const tc = (serverDb.teleconsultSessions || []).find(
+        (t) => t.id === tok.teleconsultId && t.tenantId === tok.tenantId && t.hospitalId === tok.hospitalId
+      );
+      if (tc && (tc.status === 'cancelled' || tc.status === 'completed' || tc.status === 'no_show' || tc.meetingProviderStatus === 'cancelled')) {
+        return { ok: false as const, status: 410, code: 'SESSION_CLOSED', message: `This consultation is ${tc.status.replace('_', ' ')} and can no longer be joined.` };
+      }
+      const appt = (serverDb.appointments || []).find(
+        (a) => a.id === tok.appointmentId && a.tenantId === tok.tenantId
+      );
+      if (appt && (appt.status === 'cancelled' || appt.status === 'completed' || appt.status === 'no_show')) {
+        return { ok: false as const, status: 410, code: 'APPOINTMENT_CLOSED', message: `This appointment is ${appt.status.replace('_', ' ')} and can no longer be joined.` };
+      }
+      // Consultation time window check (allow joining from 24h before to 6h after scheduled start)
+      const scheduledIso = `${tok.appointmentDate}T${tok.slotTime || '09:00'}:00+05:30`;
+      const schedMs = new Date(scheduledIso).getTime();
+      if (!Number.isNaN(schedMs)) {
+        const earliestMs = schedMs - 24 * 60 * 60 * 1000;
+        const latestMs = schedMs + 6 * 60 * 60 * 1000;
+        // Skip future lock if doctor already started or session is live
+        const isLive = tc?.status === 'in_consultation' || tc?.status === 'patient_waiting';
+        if (!isLive && (nowMs < earliestMs || nowMs > latestMs)) {
+          return {
+            ok: false as const,
+            status: 403,
+            code: 'OUTSIDE_CONSULT_WINDOW',
+            message: `This consultation link is only active near the scheduled time (${tok.appointmentDate} ${tok.slotTime}).`,
+          };
+        }
+      }
+      return { ok: true as const, tc, appt };
+    };
+
+    // Public Secure Join Gateway: metadata only (NEVER returns meetingUrl before consent!)
+    app.get('/api/v1/public/consult/join/:token', (req, res) => {
+      const found = resolveConsultJoinToken(String(req.params.token || ''));
+      if (!found) {
+        res.status(404).json({ code: 'INVALID_JOIN_TOKEN', message: 'Consultation join link is invalid or not found.' });
+        return;
+      }
+      const { hospitalId, tok } = found;
+      const ts = new Date().toISOString();
+      const access = evaluateConsultJoinAccess(tok);
+      if (!access.ok) {
+        tok.auditEvents = [...(tok.auditEvents || []).slice(-49), { at: ts, action: 'lookup_denied', reason: access.code }];
+        writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+        res.status(access.status).json({ code: access.code, message: access.message });
+        return;
+      }
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.tenantId === tok.tenantId);
+      if (!hosp) {
+        res.status(404).json({ code: 'HOSPITAL_NOT_FOUND', message: 'Hospital record not found.' });
+        return;
+      }
+      tok.auditEvents = [...(tok.auditEvents || []).slice(-49), { at: ts, action: 'lookup' }];
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      const sessionStatus = access.tc?.status || 'booked';
+      res.json({
+        ok: true,
+        hospital: {
+          id: hosp.id,
+          name: hosp.name,
+          phone: hosp.phone,
+          logoDataUrl: hosp.letterhead?.logoDataUrl,
+        },
+        doctorName: tok.doctorName,
+        departmentName: tok.departmentName,
+        appointmentDate: tok.appointmentDate,
+        slotTime: tok.slotTime,
+        appointmentCode: tok.appointmentCode,
+        provider: tok.provider,
+        sessionStatus,
+        waitingForDoctor: sessionStatus !== 'in_consultation',
+        requiresConsent: true,
+        consentAccepted: Boolean(tok.consentAcceptedAt),
+        recordingDisabledByDefault: tok.recordingDisabledByDefault,
+        expiresAt: tok.expiresAt,
+      });
+    });
+
+    // Public Secure Join Gateway: record explicit informed consent & unlock decrypted provider URL
+    app.post('/api/v1/public/consult/join/:token/consent', (req, res) => {
+      const found = resolveConsultJoinToken(String(req.params.token || ''));
+      if (!found) {
+        res.status(404).json({ code: 'INVALID_JOIN_TOKEN', message: 'Consultation join link is invalid or not found.' });
+        return;
+      }
+      const { tok } = found;
+      const ts = new Date().toISOString();
+      const access = evaluateConsultJoinAccess(tok);
+      if (!access.ok) {
+        tok.auditEvents = [...(tok.auditEvents || []).slice(-49), { at: ts, action: 'lookup_denied', reason: access.code }];
+        writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+        res.status(access.status).json({ code: access.code, message: access.message });
+        return;
+      }
+      if (req.body?.consentAccepted !== true) {
+        res.status(400).json({ code: 'CONSENT_REQUIRED', message: 'You must accept the informed consent before joining the video consultation.' });
+        return;
+      }
+      const meetingUrl = decryptMeetingUrl(tok.encryptedMeetingUrl, getOtpHashSecret());
+      if (!meetingUrl) {
+        res.status(500).json({ code: 'MEETING_UNAVAILABLE', message: 'Unable to unlock the consultation room. Please ask the doctor to regenerate the link.' });
+        return;
+      }
+      const viewerName = String(req.body?.viewerName || '').trim().slice(0, 80) || undefined;
+      tok.consentAcceptedAt = tok.consentAcceptedAt || ts;
+      tok.auditEvents = [
+        ...(tok.auditEvents || []).slice(-49),
+        { at: ts, action: 'consent_accepted', viewerName },
+        { at: ts, action: 'join_granted', viewerName },
+      ];
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      res.json({
+        ok: true,
+        provider: tok.provider,
+        meetingUrl,
+        recordingDisabledByDefault: true,
+      });
     });
 
     app.post('/api/v1/integrations/whatsapp', (req, res) => {
@@ -4074,11 +4721,25 @@ export async function createApiApp(): Promise<express.Express> {
       res.status(403).send('Verification failed');
     });
 
-    // Meta WhatsApp delivery status webhook (sent -> delivered -> read | failed)
+    // Meta WhatsApp delivery status webhook (signature verified when WHATSAPP_APP_SECRET is set)
     app.post('/api/v1/webhooks/whatsapp', (req, res) => {
+      const envAppSecret = normalizeEnvValue(process.env.WHATSAPP_APP_SECRET);
+      const hospAppSecret = Object.values(serverIntegrations).find((r) => r.whatsapp?.appSecret)?.whatsapp?.appSecret;
+      const appSecret = envAppSecret || hospAppSecret || '';
+      if (appSecret) {
+        const rawBody = (req as Request & { rawBody?: string }).rawBody ?? JSON.stringify(req.body || {});
+        const sigHeader = String(req.headers['x-hub-signature-256'] || '');
+        if (!verifyMetaWebhookSignature(rawBody, sigHeader, appSecret)) {
+          safeOtpLog('warn', 'whatsapp_webhook_rejected', { reason: 'invalid_signature' });
+          res.status(401).json({ code: 'INVALID_SIGNATURE', message: 'Invalid WhatsApp webhook signature.' });
+          return;
+        }
+      }
+
       try {
         const entries = Array.isArray(req.body?.entry) ? req.body.entry : [];
-        let touched = false;
+        let touchedDb = false;
+        let touchedOtp = false;
         const ts = new Date().toISOString();
         for (const entry of entries) {
           const changes = Array.isArray(entry?.changes) ? entry.changes : [];
@@ -4088,6 +4749,7 @@ export async function createApiApp(): Promise<express.Express> {
               const msgId = String(st?.id || '');
               const state = String(st?.status || '');
               if (!msgId || !['sent', 'delivered', 'read', 'failed'].includes(state)) continue;
+
               const log = (serverDb.whatsappLogs || []).find((l) => l.providerMessageId === msgId);
               if (log) {
                 log.status = state as 'sent' | 'delivered' | 'read' | 'failed';
@@ -4098,16 +4760,29 @@ export async function createApiApp(): Promise<express.Express> {
                 }
                 log.updatedAt = ts;
                 log.version = (log.version || 1) + 1;
-                touched = true;
+                touchedDb = true;
+              }
+
+              const otpChallenge = serverOtpState.challenges.find((c) => c.providerRequestId === msgId);
+              if (otpChallenge) {
+                const mapped = mapWhatsAppDeliveryToOtpStatus(state);
+                if (mapped) {
+                  otpChallenge.deliveryStatus = mapped;
+                  otpChallenge.deliveryUpdatedAt = ts;
+                  touchedOtp = true;
+                }
               }
             }
           }
         }
-        if (touched) {
+        if (touchedDb) {
           persistServerState('whatsapp-webhook', null, false);
         }
+        if (touchedOtp) {
+          persistOtpState();
+        }
       } catch {
-        // Always acknowledge webhook with 200 to prevent Meta retry storm
+        // Always acknowledge verified webhook with 200 to prevent Meta retry storm
       }
       res.sendStatus(200);
     });
@@ -4298,12 +4973,24 @@ export async function createApiApp(): Promise<express.Express> {
               .map((a) => a.slotTime)
           );
           const slots = defaultSlots.map((time) => ({ time, available: !bookedSlots.has(time) }));
+          const rawDept = opdSch?.departmentName || teleSch?.departmentName || doc.departmentName || 'General Medicine';
+          const normalizedDept = normalizeDepartmentLabel(rawDept);
+          const hasOnlineSchedule = Boolean(teleSch && teleSch.isActive);
+          const supportsOnline = hasOnlineSchedule || Boolean(opdSch);
+          const ineligibilityReason = !supportsOnline
+            ? 'No active OPD or video consultation schedule configured.'
+            : !hasOnlineSchedule
+              ? 'Available for clinic visits; enable a Telemedicine schedule for dedicated online slots.'
+              : undefined;
           return {
             doctorId: doc.id,
             fullName: doc.fullName,
-            departmentName: opdSch?.departmentName || teleSch?.departmentName || doc.departmentName || 'General Medicine',
+            departmentName: normalizedDept,
+            canonicalServiceLabel: CANONICAL_TELEMEDICINE_LABEL,
             designation: doc.designation || 'Consultant Doctor',
-            supportsOnline: true,
+            supportsOnline,
+            hasVideoSchedule: hasOnlineSchedule,
+            ineligibilityReason,
             consultationFeePaise: teleSch?.feePaise ?? 50000,
             slots,
           };

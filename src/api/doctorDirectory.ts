@@ -6,6 +6,40 @@ import type { HmsDatabase } from './store';
 import { generateId } from './store';
 import { nowISO } from '../utils/format';
 
+export const CANONICAL_TELEMEDICINE_LABEL = 'Telemedicine / Video Consultation';
+
+const TELEMEDICINE_DEPT_ALIASES = new Set([
+  'teleconsult',
+  'teleconsultation',
+  'tele-consult',
+  'tele-opd',
+  'teleopd',
+  'telemedicine',
+  'tele medicine',
+  'video consult',
+  'video consultation',
+  'online consultation',
+  'telemedicine / video consultation',
+]);
+
+export function isTelemedicineDepartment(raw: string | undefined | null): boolean {
+  if (!raw) return false;
+  const cleaned = raw.trim().toLowerCase().replace(/[-_]+/g, ' ').replace(/\s+/g, ' ');
+  const compact = cleaned.replace(/\s+/g, '');
+  return (
+    TELEMEDICINE_DEPT_ALIASES.has(cleaned) ||
+    TELEMEDICINE_DEPT_ALIASES.has(compact) ||
+    compact.includes('teleconsult') ||
+    compact.includes('telemedicine')
+  );
+}
+
+export function normalizeDepartmentLabel(raw: string | undefined | null): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return 'General Medicine';
+  return isTelemedicineDepartment(trimmed) ? CANONICAL_TELEMEDICINE_LABEL : trimmed;
+}
+
 export interface RegisteredDoctorOption {
   doctorId: string;
   fullName: string;

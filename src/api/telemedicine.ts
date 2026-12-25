@@ -17,7 +17,7 @@ import type {
 } from '../types/telemedicine';
 import { allocateNumber, generateId, getDb, persistDb, type HmsDatabase } from './store';
 import { assertTenantScope, filterTenantRecords, hasPermission, recordAudit, requirePermission } from './guard';
-import { isMembershipUsable } from './doctorDirectory';
+import { CANONICAL_TELEMEDICINE_LABEL, isMembershipUsable, isTelemedicineDepartment, normalizeDepartmentLabel } from './doctorDirectory';
 import { emrApi } from './emr';
 import { TELECONSULT_TRANSITIONS, assertTransition } from '../utils/stateMachine';
 import { nowISO } from '../utils/format';
@@ -37,24 +37,45 @@ function formatMinutes(total: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
+function last10Digits(raw: string | undefined | null): string {
+  if (!raw) return '';
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length === 12 && digits.startsWith('91')) return digits.slice(2);
+  if (digits.length === 11 && digits.startsWith('0')) return digits.slice(1);
+  return digits.slice(-10);
+}
+
 function resolvePortalPatients(db: HmsDatabase, session: SessionContext): Patient[] {
-  const user = db.users.find((u) => u.id === session.userId && u.deletedAt === null);
+  const directById = db.patients.find(
+    (p) =>
+      p.tenantId === session.tenantId &&
+      p.deletedAt === null &&
+      !p.mergedIntoPatientId &&
+      p.id === session.userId
+  );
+  const user = !directById
+    ? db.users.find((u) => u.id === session.userId && u.tenantId === session.tenantId && u.deletedAt === null)
+    : undefined;
+  const userMobile10 = last10Digits(user?.mobile);
   const primary =
-    db.patients.find(
-      (p) =>
-        p.tenantId === session.tenantId &&
-        p.deletedAt === null &&
-        !p.mergedIntoPatientId &&
-        (user ? p.mobile === user.mobile || p.id === 'pat-arogya-1' : p.id === session.userId)
-    ) ??
-    db.patients.find((p) => p.tenantId === session.tenantId && p.deletedAt === null && !p.mergedIntoPatientId);
+    directById ??
+    (userMobile10
+      ? db.patients.find(
+          (p) =>
+            p.tenantId === session.tenantId &&
+            p.deletedAt === null &&
+            !p.mergedIntoPatientId &&
+            last10Digits(p.mobile) === userMobile10
+        )
+      : undefined);
   if (!primary) return [];
+  const primaryMobile10 = last10Digits(primary.mobile);
   return db.patients.filter(
     (p) =>
       p.tenantId === session.tenantId &&
       p.deletedAt === null &&
       !p.mergedIntoPatientId &&
-      (p.id === primary.id || p.mobile === primary.mobile)
+      (p.id === primary.id || (Boolean(primaryMobile10) && last10Digits(p.mobile) === primaryMobile10))
   );
 }
 
@@ -264,6 +285,8 @@ export interface EligibleTeleconsultDoctor {
   scheduleId?: string;
   scheduleActive?: boolean;
   scheduledBranchIds: string[];
+  canonicalServiceLabel: string;
+  ineligibilityReasons?: string[];
 }
 
 export interface TeleconsultScheduleLocation {
@@ -327,14 +350,22 @@ export const telemedicineApi = {
 
       const roleLabel = roleCodes.includes('doctor') ? 'Doctor' : 'Resident Doctor';
 
+      const rawDept =
+        membership.departmentName || hrEmp?.department || user.departmentName || 'General Medicine';
+      const ineligibilityReasons: string[] = [];
+      if (!matchedSchedule) {
+        ineligibilityReasons.push('No video consultation schedule configured yet.');
+      } else if (!matchedSchedule.isActive) {
+        ineligibilityReasons.push('Video consultation schedule is currently paused.');
+      }
+
       results.push({
         doctorId: user.id,
         fullName: user.fullName,
         email: user.email,
         mobile: user.mobile,
         designation: user.designation,
-        departmentName:
-          membership.departmentName || hrEmp?.department || user.departmentName || 'General Medicine',
+        departmentName: normalizeDepartmentLabel(rawDept),
         hospitalId: primaryHospitalId,
         hospitalName: primaryHospital?.name ?? primaryHospitalId,
         branchId: primaryBranchId,
@@ -357,6 +388,10 @@ export const telemedicineApi = {
         scheduleId: matchedSchedule?.id,
         scheduleActive: matchedSchedule?.isActive,
         scheduledBranchIds: doctorSchedules.map((s) => s.branchId),
+        canonicalServiceLabel: isTelemedicineDepartment(rawDept)
+          ? CANONICAL_TELEMEDICINE_LABEL
+          : CANONICAL_TELEMEDICINE_LABEL,
+        ineligibilityReasons: ineligibilityReasons.length > 0 ? ineligibilityReasons : undefined,
       });
     }
 
