@@ -1966,6 +1966,13 @@ export async function createApiApp(): Promise<express.Express> {
       const normEmail = u.email.trim().toLowerCase();
       if (normEmail === getFounderEmail() || normEmail === 'superadmin@taqvion.ai') return false;
       if (u.tenantId === 'platform') return false;
+      const usableMems = (serverDb.memberships || []).filter(
+        (m) => m.userId === u.id && m.deletedAt === null && m.isActive && m.status !== 'revoked'
+      );
+      const roleIds = new Set(usableMems.flatMap((m) => m.roleIds || []));
+      const roles = (serverDb.roles || []).filter((r) => roleIds.has(r.id) && r.deletedAt === null);
+      if (roles.length === 0) return false;
+      if (roles.every((r) => r.code === 'patient_portal')) return false;
       return true;
     };
 
@@ -2285,6 +2292,281 @@ export async function createApiApp(): Promise<express.Express> {
           !p.mergedIntoPatientId &&
           normalizeIndianMobile(p.mobile).mobile10 === mobile10
       );
+
+    // =========================================================================
+    // REGISTERED-PATIENT-ONLY LIMITED PORTAL ENTRY (NO OTP, NO FULL AUTH)
+    // =========================================================================
+    const portalLookupRateBuckets = new Map<string, number[]>();
+    const PORTAL_LOOKUP_WINDOW_MS = 60_000;
+    const PORTAL_LOOKUP_IP_MAX = Number(process.env.PATIENT_PORTAL_LOOKUP_IP_MAX) || 30;
+    const PORTAL_LOOKUP_MOBILE_MAX = Number(process.env.PATIENT_PORTAL_LOOKUP_MOBILE_MAX) || 15;
+
+    const checkPortalLookupRateLimit = (key: string, maxRequests: number, nowMs: number): boolean => {
+      const cutoff = nowMs - PORTAL_LOOKUP_WINDOW_MS;
+      const prev = portalLookupRateBuckets.get(key) || [];
+      const recent = prev.filter((ts) => ts > cutoff);
+      if (recent.length >= maxRequests) {
+        portalLookupRateBuckets.set(key, recent);
+        return false;
+      }
+      recent.push(nowMs);
+      portalLookupRateBuckets.set(key, recent);
+      if (portalLookupRateBuckets.size > 5000) {
+        for (const [k, vals] of portalLookupRateBuckets.entries()) {
+          const filtered = vals.filter((ts) => ts > cutoff);
+          if (filtered.length === 0) portalLookupRateBuckets.delete(k);
+          else portalLookupRateBuckets.set(k, filtered);
+        }
+      }
+      return true;
+    };
+
+    const normalizePortalCountryCode = (raw: unknown): string => {
+      const digits = String(raw ?? '+91').replace(/\D+/g, '');
+      if (!digits) return '91';
+      return digits.slice(0, 4);
+    };
+
+    const normalizePortalMobileExact = (
+      countryCodeRaw: unknown,
+      mobileRaw: unknown
+    ): { valid: boolean; countryCode: string; nationalDigits: string; e164: string; message?: string } => {
+      const countryCode = normalizePortalCountryCode(countryCodeRaw);
+      const rawStr = String(mobileRaw ?? '').trim();
+      const digits = rawStr.replace(/\D+/g, '');
+
+      if (!rawStr || !digits || /[a-zA-Z]/.test(rawStr)) {
+        return { valid: false, countryCode, nationalDigits: '', e164: '', message: 'Please enter a valid mobile number.' };
+      }
+
+      if (countryCode === '91') {
+        let mobile10 = digits;
+        if (digits.length === 12 && digits.startsWith('91')) {
+          mobile10 = digits.slice(2);
+        } else if (digits.length === 11 && digits.startsWith('0')) {
+          mobile10 = digits.slice(1);
+        }
+        if (!/^[6-9]\d{9}$/.test(mobile10)) {
+          return {
+            valid: false,
+            countryCode,
+            nationalDigits: '',
+            e164: '',
+            message: 'Please enter a valid 10-digit Indian mobile number.',
+          };
+        }
+        return { valid: true, countryCode, nationalDigits: mobile10, e164: `91${mobile10}` };
+      }
+
+      let national = digits;
+      if (digits.startsWith(countryCode) && digits.length - countryCode.length >= 6) {
+        national = digits.slice(countryCode.length);
+      }
+      const e164 = `${countryCode}${national}`;
+      if (national.length < 6 || national.length > 14 || e164.length < 7 || e164.length > 15) {
+        return {
+          valid: false,
+          countryCode,
+          nationalDigits: '',
+          e164: '',
+          message: 'Please enter a valid mobile number.',
+        };
+      }
+      return { valid: true, countryCode, nationalDigits: national, e164 };
+    };
+
+    const isPatientRecordActiveAndRegistered = (p: HmsDatabase['patients'][number]): boolean => {
+      if (p.deletedAt !== null) return false;
+      if (p.mergedIntoPatientId) return false;
+      // Guest / anonymous public bookings do not grant Patient Portal access
+      if (String(p.id || '').startsWith('pat-gst-')) return false;
+      const createdBy = String(p.createdBy || '').trim().toLowerCase();
+      if (createdBy === 'public-guest' || createdBy === 'anonymous' || createdBy === 'guest') return false;
+      const dyn = p as unknown as Record<string, unknown>;
+      if (dyn.isActive === false) return false;
+      if (dyn.isBlocked === true) return false;
+      const status = typeof dyn.status === 'string' ? dyn.status.trim().toLowerCase() : '';
+      if (
+        status &&
+        ['inactive', 'blocked', 'suspended', 'deleted', 'archived', 'merged', 'disabled'].includes(status)
+      ) {
+        return false;
+      }
+      return true;
+    };
+
+    const lookupEligibleRegisteredPatientsByMobile = (params: {
+      hospitalId: string;
+      countryCode: string;
+      nationalDigits: string;
+      e164: string;
+    }) => {
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === params.hospitalId && h.deletedAt === null);
+      if (!hosp) return { hospital: null, matches: [] as HmsDatabase['patients'] };
+
+      const matches = (serverDb.patients || []).filter((p) => {
+        if (p.tenantId !== hosp.tenantId || p.hospitalId !== hosp.id) return false;
+        if (!isPatientRecordActiveAndRegistered(p)) return false;
+
+        const rawMobile = String(p.mobile || '');
+        const pDigits = rawMobile.replace(/\D+/g, '');
+        if (!pDigits) return false;
+
+        if (params.countryCode === '91') {
+          const pNorm = normalizeIndianMobile(rawMobile);
+          return pNorm.valid && pNorm.mobile10 === params.nationalDigits;
+        }
+        return pDigits === params.e164;
+      });
+
+      return { hospital: hosp, matches };
+    };
+
+    app.post('/api/v1/auth/patient/portal-access', (req, res) => {
+      const nowMs = Date.now();
+      const ipKey = `portal-ip:${getClientIpKey(req)}`;
+      if (!checkPortalLookupRateLimit(ipKey, PORTAL_LOOKUP_IP_MAX, nowMs)) {
+        res.status(429).json({
+          eligible: false,
+          code: 'TOO_MANY_ATTEMPTS',
+          message: 'Too many attempts. Please wait a minute and try again.',
+        });
+        return;
+      }
+
+      const hospitalId = String(req.body?.hospitalId || '').trim();
+      if (!hospitalId) {
+        res.status(400).json({
+          eligible: false,
+          code: 'HOSPITAL_REQUIRED',
+          message: 'Please select a hospital to continue.',
+        });
+        return;
+      }
+
+      const normalized = normalizePortalMobileExact(req.body?.countryCode ?? '+91', req.body?.mobile);
+      if (!normalized.valid) {
+        res.status(400).json({
+          eligible: false,
+          code: 'INVALID_MOBILE',
+          message: normalized.message || 'Please enter a valid mobile number.',
+        });
+        return;
+      }
+
+      const mobileKey = `portal-mob:${hashIdentifier(`${hospitalId}:${normalized.e164}`, getOtpHashSecret())}`;
+      if (!checkPortalLookupRateLimit(mobileKey, PORTAL_LOOKUP_MOBILE_MAX, nowMs)) {
+        res.status(429).json({
+          eligible: false,
+          code: 'TOO_MANY_ATTEMPTS',
+          message: 'Too many attempts for this number. Please wait a minute and try again.',
+        });
+        return;
+      }
+
+      // Note: Any frontend-supplied patientId / uhid / role is intentionally ignored.
+      const { hospital, matches } = lookupEligibleRegisteredPatientsByMobile({
+        hospitalId,
+        countryCode: normalized.countryCode,
+        nationalDigits: normalized.nationalDigits,
+        e164: normalized.e164,
+      });
+
+      const maskedMobile = `+${normalized.countryCode} ****${normalized.nationalDigits.slice(-4)}`;
+
+      if (!hospital || matches.length === 0) {
+        if (hospital) {
+          appendServerAudit(
+            {
+              userId: 'patient-portal-lookup',
+              userName: 'Patient Portal Check',
+              actorRole: 'Public',
+              tenantId: hospital.tenantId,
+              hospitalId: hospital.id,
+            },
+            'access_denied',
+            'patient_portal_access',
+            'denied',
+            `Denied Patient Portal entry for unregistered/ineligible number ${maskedMobile}`
+          );
+        }
+        res.status(403).json({
+          eligible: false,
+          code: 'PATIENT_NOT_REGISTERED',
+          message: 'Patient Not Registered. Please contact your hospital reception.',
+        });
+        return;
+      }
+
+      // Registration check is NOT identity verification:
+      // NEVER issue an auth token or full session, NEVER mark mobile verified,
+      // and NEVER return patientId, UHID, fullName, duplicate match details, or clinical records.
+      appendServerAudit(
+        {
+          userId: 'patient-portal-lookup',
+          userName: 'Patient Portal Check',
+          actorRole: 'Public',
+          tenantId: hospital.tenantId,
+          hospitalId: hospital.id,
+        },
+        'login',
+        'patient_portal_access',
+        'limited_granted',
+        `Granted limited non-sensitive Patient Portal view for registered mobile ${maskedMobile}`
+      );
+
+      res.json({
+        eligible: true,
+        accessLevel: 'limited',
+        verifiedIdentity: false,
+        mobileVerified: false,
+        message: 'Registered patient record found. Limited Patient Portal access granted.',
+        hospital: {
+          id: hospital.id,
+          name: hospital.name,
+          phone: hospital.phone || '',
+          email: hospital.email || '',
+          website: hospital.website || '',
+          addressLine1: hospital.address?.line1 || '',
+          city: hospital.address?.city || '',
+          state: hospital.address?.state || '',
+          pinCode: hospital.address?.pinCode || '',
+          logoDataUrl:
+            hospital.letterhead?.logoDataUrl &&
+            (hospital.letterhead.logoDataUrl.startsWith('data:image/') ||
+              hospital.letterhead.logoDataUrl.startsWith('https://'))
+              ? hospital.letterhead.logoDataUrl
+              : '',
+        },
+        guidance: {
+          appointmentAssistance:
+            'Please contact hospital reception to book, reschedule, or confirm your appointment.',
+          teleconsultationAccess:
+            'To join an online video consultation, open the private appointment link sent by the hospital on WhatsApp.',
+          medicalRecordsNotice:
+            'Private medical records, prescriptions, UHID, and lab reports are protected and are not shown from a mobile number check alone.',
+        },
+        services: [
+          'OPD Consultation',
+          'Online Video Consultation (Google Meet)',
+          'Diagnostic Laboratory & Radiology',
+          'Pharmacy Services',
+          'Reception & Appointment Assistance',
+        ],
+        announcements: [
+          {
+            id: 'ann-portal-limited',
+            title: 'Welcome to the Patient Portal',
+            body: 'For your privacy, medical records, prescriptions, lab reports, and UHID are protected and require hospital-verified access or your private appointment consultation link.',
+          },
+          {
+            id: 'ann-portal-video',
+            title: 'Online Video Consultations',
+            body: 'Use the secure consultation link shared by hospital reception on WhatsApp to enter your doctor waiting room.',
+          },
+        ],
+      });
+    });
 
     const buildPatientPortalSessionPayload = (patient: HmsDatabase['patients'][number]) => {
       const portalRole = (serverDb.roles || []).find(
@@ -3850,7 +4132,7 @@ export async function createApiApp(): Promise<express.Express> {
       }
     };
 
-    // Public hospital picker for Patient Portal self-registration (non-secret fields only)
+    // Public hospital picker for Registered-Patient-Only Patient Portal (non-secret fields only)
     app.get('/api/v1/auth/public-hospitals', (_req, res) => {
       const hospitals = (serverDb.hospitals || [])
         .filter((h) => h.deletedAt === null)
@@ -3859,6 +4141,9 @@ export async function createApiApp(): Promise<express.Express> {
           tenantId: h.tenantId,
           name: h.name,
           city: h.address?.city || '',
+          state: h.address?.state || '',
+          phone: h.phone || '',
+          email: h.email || '',
           logoDataUrl:
             h.letterhead?.logoDataUrl &&
             (h.letterhead.logoDataUrl.startsWith('data:image/') || h.letterhead.logoDataUrl.startsWith('https://'))
@@ -3868,144 +4153,11 @@ export async function createApiApp(): Promise<express.Express> {
       res.json({ hospitals });
     });
 
-    // Real Patient Self-Registration (strictly isolated to selected hospital)
-    app.post('/api/v1/auth/patient-register', (req, res) => {
-      const hospitalId = String(req.body?.hospitalId || '').trim();
-      const fullName = String(req.body?.fullName || '').trim();
-      const mobile = String(req.body?.mobile || '').replace(/\D+/g, '');
-      const email = String(req.body?.email || '').trim().toLowerCase();
-      const password = String(req.body?.password || '');
-      const gender = req.body?.gender === 'female' ? 'female' : req.body?.gender === 'other' ? 'other' : 'male';
-      const ageYears = Math.max(0, Math.min(125, Number(req.body?.ageYears) || 25));
-
-      if (!hospitalId || fullName.length < 2 || !/^\d{10}$/.test(mobile) || !email.includes('@') || password.length < 8) {
-        res.status(400).json({
-          code: 'VALIDATION_ERROR',
-          message: 'Please provide hospital, full name, 10-digit mobile, valid email, and password (min 8 chars).',
-        });
-        return;
-      }
-
-      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.deletedAt === null);
-      if (!hosp) {
-        res.status(404).json({ code: 'NOT_FOUND', message: 'Selected hospital not found.' });
-        return;
-      }
-      const branch = (serverDb.branches || []).find(
-        (b) => b.tenantId === hosp.tenantId && b.hospitalId === hosp.id && b.deletedAt === null && b.isActive
-      ) || (serverDb.branches || []).find((b) => b.tenantId === hosp.tenantId && b.deletedAt === null);
-      if (!branch) {
-        res.status(400).json({ code: 'NO_BRANCH', message: 'Hospital has no active branch configured.' });
-        return;
-      }
-
-      const dupUser = (serverDb.users || []).find(
-        (u) => u.deletedAt === null && u.email.trim().toLowerCase() === email
-      );
-      if (dupUser) {
-        res.status(409).json({ code: 'DUPLICATE_EMAIL', message: 'An account with this email already exists. Please sign in.' });
-        return;
-      }
-
-      const patientRole = (serverDb.roles || []).find(
-        (r) => r.tenantId === hosp.tenantId && r.code === 'patient_portal' && r.deletedAt === null
-      );
-      if (!patientRole) {
-        res.status(400).json({ code: 'ROLE_MISSING', message: 'Patient Portal role is not enabled for this hospital.' });
-        return;
-      }
-
-      const ts = new Date().toISOString();
-      const userId = `usr-pat-${crypto.randomUUID().slice(0, 8)}`;
-      const memId = `mem-pat-${crypto.randomUUID().slice(0, 8)}`;
-      const patId = `pat-reg-${crypto.randomUUID().slice(0, 8)}`;
-      const uhidSeq = (serverDb.patients || []).filter((p) => p.tenantId === hosp.tenantId).length + 1;
-      const uhid = `${branch.code}/PT/${String(uhidSeq).padStart(5, '0')}`;
-
-      const newUser = {
-        id: userId,
-        tenantId: hosp.tenantId,
-        fullName,
-        email,
-        username: email.split('@')[0] + '.' + mobile.slice(-4),
-        mobile,
-        passwordDemo: '__SERVER_MANAGED__',
-        designation: 'Patient Portal Member',
-        isSuperAdmin: false,
-        isActive: true,
-        isDemoAccount: false,
-        passwordResetRequired: false,
-        createdAt: ts,
-        createdBy: userId,
-        updatedAt: ts,
-        updatedBy: userId,
-        version: 1,
-        deletedAt: null,
-      };
-      const newMembership = {
-        id: memId,
-        tenantId: hosp.tenantId,
-        hospitalId: hosp.id,
-        branchId: branch.id,
-        userId,
-        roleIds: [patientRole.id],
-        allowedBranchIds: [branch.id],
-        isActive: true,
-        status: 'active' as const,
-        createdAt: ts,
-        createdBy: userId,
-        updatedAt: ts,
-        updatedBy: userId,
-        version: 1,
-        deletedAt: null,
-      };
-      const newPatient = {
-        id: patId,
-        tenantId: hosp.tenantId,
-        hospitalId: hosp.id,
-        branchId: branch.id,
-        uhid,
-        fullName,
-        mobile,
-        email,
-        gender,
-        ageYears,
-        payerClass: 'cash' as const,
-        bloodGroup: 'unknown' as const,
-        address: { line1: 'Self-registered via Portal', city: hosp.address?.city || '', state: hosp.address?.state || '', pinCode: hosp.address?.pinCode || '000000' },
-        emergencyContact: { name: fullName, relation: 'Self', mobile },
-        idProofs: [],
-        createdAt: ts,
-        createdBy: userId,
-        updatedAt: ts,
-        updatedBy: userId,
-        version: 1,
-        deletedAt: null,
-      };
-
-      const { salt, hash } = hashPasswordScrypt(password);
-      serverCreds[userId] = { userId, email, salt, hash, source: 'setup', updatedAt: ts };
-      serverDb.users.unshift(newUser as HmsDatabase['users'][number]);
-      serverDb.memberships.unshift(newMembership as HmsDatabase['memberships'][number]);
-      serverDb.patients.unshift(newPatient as unknown as HmsDatabase['patients'][number]);
-
-      writeFileAtomic(CREDS_FILE, JSON.stringify(serverCreds, null, 2));
-      persistServerState('patient-register', new Set([hosp.tenantId]), false);
-
-      const { token } = signToken({
-        sub: userId,
-        email,
-        tenantId: hosp.tenantId,
-        hospitalId: hosp.id,
-        isSuperAdmin: false,
-      });
-
-      res.status(201).json({
-        token,
-        user: newUser,
-        membership: newMembership,
-        role: patientRole,
-        patient: newPatient,
+    // Patient self-registration is disabled: only authorized hospital staff may register patients.
+    app.post('/api/v1/auth/patient-register', (_req, res) => {
+      res.status(403).json({
+        code: 'SELF_REGISTRATION_DISABLED',
+        message: 'Patient self-registration is disabled. Please contact your hospital reception.',
       });
     });
 

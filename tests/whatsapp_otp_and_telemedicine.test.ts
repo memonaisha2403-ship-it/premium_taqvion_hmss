@@ -491,8 +491,8 @@ test('Integration: Full Patient WhatsApp OTP flow, Meta webhook HMAC, video meet
     const afterLogout = await jsonGet('/api/v1/auth/patient/session', { Authorization: `Bearer ${patientToken}` });
     assert.equal(afterLogout.status, 401);
 
-    // 11. Lockout test on freshly registered patient
-    const regPat = await jsonPost('/api/v1/auth/patient-register', {
+    // 11. Lockout test: first verify public self-registration is blocked, then register test patient via authorized Hospital Admin
+    const regBlocked = await jsonPost('/api/v1/auth/patient-register', {
       hospitalId: 'hosp-arogya-1',
       fullName: 'WA Lockout Test',
       mobile: '9825022334',
@@ -501,7 +501,50 @@ test('Integration: Full Patient WhatsApp OTP flow, Meta webhook HMAC, video meet
       ageYears: 29,
       gender: 'female',
     });
-    assert.ok(regPat.status === 200 || regPat.status === 201);
+    assert.equal(regBlocked.status, 403);
+    assert.equal(regBlocked.data.code, 'SELF_REGISTRATION_DISABLED');
+
+    const adminLoginRes = await jsonPost('/api/v1/auth/demo-login', { email: 'admin@arogyacare.in' });
+    assert.equal(adminLoginRes.status, 200);
+    const adminToken = String(adminLoginRes.data.accessToken || adminLoginRes.data.token || '');
+    const adminSnap = await jsonGet('/api/v1/state/snapshot', { Authorization: `Bearer ${adminToken}` });
+    assert.equal(adminSnap.status, 200);
+    const adminDb = adminSnap.data.db as { patients: Array<Record<string, unknown>> };
+    const tsLock = new Date().toISOString();
+    adminDb.patients.unshift({
+      id: 'pat-wa-lockout-test',
+      tenantId: 'ten-arogya',
+      hospitalId: 'hosp-arogya-1',
+      branchId: 'br-ahm',
+      uhid: 'AHM/2026-27/99901',
+      fullName: 'WA Lockout Test',
+      sex: 'F',
+      dob: '1997-01-01',
+      ageYears: 29,
+      mobile: '9825022334',
+      city: 'Ahmedabad',
+      pinCode: '380009',
+      allergies: [],
+      alerts: [],
+      payerClass: 'cash',
+      mergedIntoPatientId: null,
+      createdAt: tsLock,
+      createdBy: 'usr-arogya-admin',
+      updatedAt: tsLock,
+      updatedBy: 'usr-arogya-admin',
+      version: 1,
+      deletedAt: null,
+    });
+    const syncLockRes = await jsonPost(
+      '/api/v1/state/sync',
+      {
+        clientMutationId: 'mut-wa-lockout-pat',
+        baseRevision: Number(adminSnap.data.revision || 0),
+        db: adminDb,
+      },
+      { Authorization: `Bearer ${adminToken}` }
+    );
+    assert.equal(syncLockRes.status, 200);
     const lockSend = await jsonPost('/api/v1/auth/patient/send-otp', { mobile: '9825022334' });
     assert.equal(lockSend.status, 200);
     const lockOtp = sentOtps[sentOtps.length - 1].otpCode;

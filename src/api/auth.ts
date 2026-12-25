@@ -63,9 +63,11 @@ export const authApi = {
             m.status !== 'revoked'
         );
         if (!mem) return null;
-        const roleNames = mem.roleIds
-          .map((rid) => db.roles.find((r) => r.id === rid)?.name ?? rid)
-          .join(' / ');
+        const roleObjs = mem.roleIds
+          .map((rid) => db.roles.find((r) => r.id === rid))
+          .filter((r): r is NonNullable<typeof r> => Boolean(r));
+        if (roleObjs.length === 0 || roleObjs.every((r) => r.code === 'patient_portal')) return null;
+        const roleNames = roleObjs.map((r) => r.name).join(' / ');
         const tenant = db.tenants.find((t) => t.id === mem.tenantId);
         return {
           userId: u.id,

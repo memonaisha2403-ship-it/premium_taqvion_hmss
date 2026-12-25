@@ -35,6 +35,9 @@ export interface PublicHospitalSummary {
   tenantId: string;
   name: string;
   city?: string;
+  state?: string;
+  phone?: string;
+  email?: string;
   logoDataUrl?: string;
 }
 
@@ -45,7 +48,7 @@ export const integrationsClient = {
     return data.hospitals ?? [];
   },
 
-  async registerPatientAccount(input: {
+  async registerPatientAccount(_input: {
     hospitalId: string;
     fullName: string;
     mobile: string;
@@ -53,19 +56,8 @@ export const integrationsClient = {
     password: string;
     gender: 'male' | 'female' | 'other';
     ageYears: number;
-  }): Promise<{
-    token: string;
-    user: Record<string, unknown>;
-    membership: Record<string, unknown>;
-    role: Record<string, unknown>;
-    patient: Record<string, unknown>;
-  }> {
-    const res = await fetch('/api/v1/auth/patient-register', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(input),
-    });
-    return readJsonOrThrow(res);
+  }): Promise<never> {
+    throw new Error('Patient self-registration is disabled. Please contact your hospital reception.');
   },
 
   async getConfig(hospitalId: string): Promise<HospitalIntegrationPublicConfig> {

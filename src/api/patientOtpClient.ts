@@ -97,7 +97,108 @@ async function postOtpEndpoint<T extends { message?: string; code?: string }>(
   return { status: res.status, ok: res.ok, data: parsed.data };
 }
 
+export interface LimitedPatientPortalAccessResponse {
+  eligible: true;
+  accessLevel: 'limited';
+  verifiedIdentity: false;
+  mobileVerified: false;
+  message: string;
+  hospital: {
+    id: string;
+    name: string;
+    phone: string;
+    email: string;
+    website: string;
+    addressLine1: string;
+    city: string;
+    state: string;
+    pinCode: string;
+    logoDataUrl: string;
+  };
+  guidance: {
+    appointmentAssistance: string;
+    teleconsultationAccess: string;
+    medicalRecordsNotice: string;
+  };
+  services: string[];
+  announcements: Array<{ id: string; title: string; body: string }>;
+}
+
+export interface PortalAccessCheckError {
+  code: string;
+  message: string;
+}
+
+export async function checkRegisteredPatientPortalAccess(params: {
+  hospitalId: string;
+  countryCode: string;
+  mobile: string;
+}): Promise<
+  | { ok: true; data: LimitedPatientPortalAccessResponse }
+  | { ok: false; status: number; error: PortalAccessCheckError }
+> {
+  const cleanCode = params.countryCode.replace(/\D+/g, '') || '91';
+  const cleanMobile = params.mobile.trim();
+
+  let res: Response;
+  try {
+    res = await fetch('/api/v1/auth/patient/portal-access', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        hospitalId: params.hospitalId.trim(),
+        countryCode: `+${cleanCode}`,
+        mobile: cleanMobile,
+      }),
+    });
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      error: {
+        code: 'NETWORK_ERROR',
+        message: 'Unable to reach the hospital server right now. Please try again or contact hospital reception.',
+      },
+    };
+  }
+
+  const parsed = await safeParseJson<{
+    eligible?: boolean;
+    code?: string;
+    message?: string;
+  } & Partial<LimitedPatientPortalAccessResponse>>(res);
+
+  if (!parsed.ok || !parsed.data) {
+    return {
+      ok: false,
+      status: res.status,
+      error: {
+        code: 'SERVER_ERROR',
+        message: 'Unable to check registration status right now. Please contact hospital reception.',
+      },
+    };
+  }
+
+  if (!res.ok || parsed.data.eligible !== true || parsed.data.accessLevel !== 'limited') {
+    return {
+      ok: false,
+      status: res.status,
+      error: {
+        code: parsed.data.code || 'PATIENT_NOT_REGISTERED',
+        message: parsed.data.message || 'Patient Not Registered. Please contact your hospital reception.',
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    data: parsed.data as LimitedPatientPortalAccessResponse,
+  };
+}
+
 export const patientOtpClient = {
+  checkPortalAccess: checkRegisteredPatientPortalAccess,
+
   async sendOtp(mobileRaw: string): Promise<PatientOtpSendResponse> {
     const mobile = normalizeIndianMobileClient(mobileRaw);
     if (!/^[6-9]\d{9}$/.test(mobile)) {
