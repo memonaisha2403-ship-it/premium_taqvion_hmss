@@ -138,7 +138,17 @@ export interface TeleconsultSession extends BaseEntity {
   prescriptionId?: string;
   outcomeNotes?: string;
   cancellationReason?: string;
-  videoProvider?: 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready' | 'browser_room';
+  videoProvider?: 'google_meet_manual' | 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready' | 'browser_room';
+  doctorMeetingConfigId?: string;
+  meetingRoomStatus?:
+    | 'ready'
+    | 'waiting_for_doctor'
+    | 'waiting_previous_consultation'
+    | 'room_pending'
+    | 'not_configured'
+    | 'disabled'
+    | 'cancelled'
+    | 'completed';
   meetingUrl?: string;
   meetingUrlEncrypted?: string;
   meetingId?: string;
@@ -169,4 +179,64 @@ export interface TeleconsultReportSummary {
   noShowRatePercent: number;
   avgDurationMinutes: number;
   collectedRevenuePaise: MoneyPaise;
+}
+
+export type DoctorMeetingConfigStatus = 'configured' | 'disabled' | 'not_configured';
+
+export interface DoctorVideoMeetingConfigPublic {
+  id: string | null;
+  tenantId: string;
+  hospitalId: string;
+  branchId: string;
+  branchName: string;
+  doctorId: string;
+  doctorName: string;
+  departmentName: string;
+  provider: 'google_meet_manual';
+  maskedUrl: string;
+  isActive: boolean;
+  configStatus: DoctorMeetingConfigStatus;
+  createdAt?: string;
+  updatedAt?: string;
+  createdBy?: string;
+  createdByName?: string;
+  updatedBy?: string;
+  updatedByName?: string;
+  canEdit: boolean;
+  canReveal: boolean;
+  canRemove: boolean;
+}
+
+export interface DoctorMeetingBookingStatus {
+  doctorId: string;
+  doctorName: string;
+  departmentName: string;
+  branchId: string;
+  provider: 'google_meet_manual';
+  providerLabel: string;
+  configured: boolean;
+  isActive: boolean;
+  configStatus: DoctorMeetingConfigStatus;
+  roomStatus: 'ready' | 'room_pending' | 'not_configured' | 'disabled';
+  message: string;
+  canConfigure: boolean;
+}
+
+export interface ResolvedDoctorMeetingResult {
+  ok: boolean;
+  provider: 'google_meet_manual' | 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
+  configId?: string;
+  state:
+    | 'ready'
+    | 'waiting_for_doctor'
+    | 'waiting_previous_consultation'
+    | 'not_configured'
+    | 'disabled'
+    | 'closed'
+    | 'outside_window'
+    | 'forbidden';
+  meetingUrl?: string;
+  maskedUrl?: string;
+  message: string;
+  recordingDisabledByDefault: boolean;
 }

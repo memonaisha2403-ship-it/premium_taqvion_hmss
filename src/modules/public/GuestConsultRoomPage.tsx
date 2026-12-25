@@ -27,7 +27,7 @@ type DirectConsultInfo = Awaited<ReturnType<typeof integrationsClient.getConsult
 function providerDisplayName(provider?: string): string {
   if (provider === 'jitsi') return 'Jitsi Meet';
   if (provider === 'manual') return 'Verified Video Link';
-  if (provider === 'google_meet') return 'Google Meet';
+  if (provider === 'google_meet' || provider === 'google_meet_manual') return 'Google Meet';
   return 'Video Consultation';
 }
 
@@ -52,6 +52,7 @@ export function GuestConsultRoomPage() {
   const [viewerName, setViewerName] = useState('');
   const [unlocking, setUnlocking] = useState(false);
   const [unlockedUrl, setUnlockedUrl] = useState<string | null>(null);
+  const [waitingGate, setWaitingGate] = useState<{ reason?: string; message?: string } | null>(null);
   const [callState, setCallState] = useState<'waiting' | 'connected' | 'ended'>('waiting');
 
   // Pre-call Camera & Mic Preview state
@@ -201,6 +202,28 @@ export function GuestConsultRoomPage() {
         }
         if (info.consultationEnded) {
           setCallState('ended');
+          setUnlockedUrl(null);
+          setWaitingGate(null);
+        } else if (info.meetingReadyToJoin && info.consentAccepted && !unlockedUrl && info.provider === 'google_meet_manual') {
+          // Automatically unlock once the doctor starts this specific consultation
+          void integrationsClient
+            .acceptConsultJoinConsent({
+              token: inviteToken,
+              consentAccepted: true,
+              viewerName: viewerName.trim() || info.patientName || undefined,
+            })
+            .then((res) => {
+              if (cancelledRef?.cancelled) return;
+              if (res.meetingUrl && res.meetingReleased !== false) {
+                setUnlockedUrl(res.meetingUrl);
+                setWaitingGate(null);
+                setCallState('connected');
+              } else {
+                setWaitingGate({ reason: res.waitingReason, message: res.message });
+                setCallState('waiting');
+              }
+            })
+            .catch(() => {});
         } else if (info.doctorJoined || !info.waitingForDoctor) {
           setCallState((prev) => (prev === 'ended' ? 'ended' : 'connected'));
         }
@@ -227,7 +250,7 @@ export function GuestConsultRoomPage() {
     setMode('loading');
     setDirectError(null);
     refreshDirectInfo(cancelledRef);
-    const poll = window.setInterval(() => refreshDirectInfo(cancelledRef), 15000);
+    const poll = window.setInterval(() => refreshDirectInfo(cancelledRef), 10000);
     return () => {
       cancelledRef.cancelled = true;
       window.clearInterval(poll);
@@ -267,12 +290,24 @@ export function GuestConsultRoomPage() {
         consentAccepted: true,
         viewerName: viewerName.trim() || directInfo?.patientName || undefined,
       });
-      setUnlockedUrl(res.meetingUrl);
-      if (directInfo?.consultationEnded) {
-        setCallState('ended');
-      } else if (directInfo?.doctorJoined) {
-        setCallState('connected');
+      if (res.meetingUrl && res.meetingReleased !== false) {
+        setUnlockedUrl(res.meetingUrl);
+        setWaitingGate(null);
+        if (directInfo?.consultationEnded) {
+          setCallState('ended');
+        } else if (directInfo?.doctorJoined || directInfo?.provider === 'google_meet_manual') {
+          setCallState('connected');
+        } else {
+          setCallState('waiting');
+        }
       } else {
+        setUnlockedUrl(null);
+        setWaitingGate({
+          reason: res.waitingReason || directInfo?.waitingReason || 'waiting_for_doctor',
+          message:
+            res.message ||
+            'Please remain in the HMS Virtual Waiting Room. The consultation link will appear automatically when your doctor starts your consultation.',
+        });
         setCallState('waiting');
       }
     } catch (err) {
@@ -515,7 +550,7 @@ export function GuestConsultRoomPage() {
               <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">{directError}</div>
             )}
 
-            {!directInfo.consultationEnded && (!unlockedUrl ? (
+            {!directInfo.consultationEnded && (!unlockedUrl && !waitingGate ? (
               <form onSubmit={handleAcceptDirectConsent} className="space-y-4">
                 <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2 text-xs text-slate-700">
                   <div className="font-bold text-[#020B2D] flex items-center gap-1.5">
@@ -525,6 +560,11 @@ export function GuestConsultRoomPage() {
                   <p>
                     I understand this is a remote video consultation via <strong>{providerDisplayName(directInfo.provider)}</strong>. Recording is disabled by default and requires explicit hospital and patient consent. For medical emergencies, please visit the nearest emergency department immediately.
                   </p>
+                  {directInfo.provider === 'google_meet_manual' && (
+                    <p className="text-[11px] text-slate-600">
+                      After consenting, you will wait inside the HMS Virtual Waiting Room until your assigned doctor admits you. Final room admission inside Google Meet is controlled by Google Meet&apos;s own host settings.
+                    </p>
+                  )}
                 </div>
 
                 <div>
@@ -550,6 +590,34 @@ export function GuestConsultRoomPage() {
                   Accept Consent &amp; Join Waiting Room
                 </Button>
               </form>
+            ) : !unlockedUrl && waitingGate ? (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 space-y-3 text-xs text-amber-950">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-bold flex items-center gap-1.5 text-sm">
+                    <Clock className="h-4 w-4 text-amber-700" />
+                    {waitingGate.reason === 'previous_consultation_active'
+                      ? 'Doctor is Finishing Previous Consultation'
+                      : waitingGate.reason === 'doctor_link_unavailable'
+                        ? 'Video Room Pending Setup'
+                        : 'Waiting for Your Doctor to Admit You'}
+                  </div>
+                  <StatusChip tone="amber" label="HMS Waiting Room" />
+                </div>
+                <p>{waitingGate.message}</p>
+                <p className="text-[11px] text-amber-900/80">
+                  This screen checks automatically every 10 seconds and will reveal your Join Video Consultation button as soon as your assigned doctor starts your visit. No meeting link is exposed before admission.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
+                    onClick={() => refreshDirectInfo()}
+                  >
+                    Check Admission Status
+                  </Button>
+                </div>
+              </div>
             ) : (
               <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 space-y-3 text-xs text-emerald-950">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -563,11 +631,14 @@ export function GuestConsultRoomPage() {
                   />
                 </div>
                 <p>
-                  Stop preview or click below to enter the private <strong>{providerDisplayName(directInfo.provider)}</strong> room. Both you and your doctor join this exact appointment-specific room.
+                  Stop preview or click below to enter the private <strong>{providerDisplayName(directInfo.provider)}</strong> room.
+                  {directInfo.provider === 'google_meet_manual'
+                    ? ' If Google Meet displays "Ask to join", wait briefly for your doctor to admit you inside Google Meet.'
+                    : ' Both you and your doctor join this exact appointment-specific room.'}
                 </p>
                 <div className="flex flex-wrap gap-2">
                   <a
-                    href={unlockedUrl}
+                    href={unlockedUrl || '#'}
                     target="_blank"
                     rel="noopener noreferrer"
                     onClick={() => {

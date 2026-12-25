@@ -141,7 +141,7 @@ export interface HospitalIntegrationPublicConfig {
     jitsiRecordingDisabled?: boolean;
     jitsiLiveStreamingDisabled?: boolean;
     allowedMeetingDomains?: string[];
-    videoProviderMode: 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
+    videoProviderMode: 'google_meet_manual' | 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
     videoProviderStatus?: 'ready' | 'not_configured' | 'future';
     source: 'hospital' | 'env' | 'none';
     lastConnectedAt?: string;

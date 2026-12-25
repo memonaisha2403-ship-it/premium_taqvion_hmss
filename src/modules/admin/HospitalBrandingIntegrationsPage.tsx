@@ -32,8 +32,9 @@ import {
   type SupportedMessageLang,
 } from '../../utils/whatsappLink';
 import { Button, EmptyState, Input, Select, StatusChip } from '../../components/ui';
+import { DoctorMeetingLinksManager } from '../../components/telemedicine/DoctorMeetingLinksManager';
 
-type SettingsTab = 'branding' | 'whatsapp' | 'google';
+type SettingsTab = 'branding' | 'whatsapp' | 'google' | 'doctor_links';
 
 const WA_TEMPLATE_LABELS: { key: WhatsAppTemplateKey; label: string; desc: string }[] = [
   { key: 'patient_otp', label: 'Patient Login OTP (WhatsApp)', desc: 'Approved Meta authentication template for Patient Portal login' },
@@ -157,7 +158,7 @@ export function HospitalBrandingIntegrationsPage() {
   const [gClientId, setGClientId] = useState('');
   const [gClientSecret, setGClientSecret] = useState('');
   const [gRefreshToken, setGRefreshToken] = useState('');
-  const [gMode, setGMode] = useState<'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready'>('jitsi');
+  const [gMode, setGMode] = useState<'google_meet_manual' | 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready'>('jitsi');
   const [jitsiEnabled, setJitsiEnabled] = useState(true);
   const [jitsiBaseUrl, setJitsiBaseUrl] = useState('https://meet.jit.si');
   const [jitsiRecordingDisabled, setJitsiRecordingDisabled] = useState(true);
@@ -475,17 +476,19 @@ export function HospitalBrandingIntegrationsPage() {
         variant: 'success',
         title: 'Video provider settings saved',
         message:
-          gMode === 'jitsi'
-            ? cfg.google.jitsiEnabled !== false
-              ? 'Jitsi Meet is enabled and ready to generate secure appointment rooms.'
-              : 'Saved. Enable Jitsi Meet to start creating rooms.'
-            : gMode === 'manual'
-              ? 'Manual Verified Meeting Link mode is active.'
-              : gMode === 'google_meet'
-                ? cfg.google.connected
-                  ? 'Ready to generate real Google Meet links for teleconsultations.'
-                  : 'Saved. Add a valid OAuth Client ID, Client Secret, and Refresh Token to enable Google Meet.'
-                : 'Saved as WebRTC (Future Integration).',
+          gMode === 'google_meet_manual'
+            ? 'Doctor-Wise Manual Google Meet mode is active. No Google OAuth or Calendar API is required.'
+            : gMode === 'jitsi'
+              ? cfg.google.jitsiEnabled !== false
+                ? 'Jitsi Meet is enabled and ready to generate secure appointment rooms.'
+                : 'Saved. Enable Jitsi Meet to start creating rooms.'
+              : gMode === 'manual'
+                ? 'Manual Verified Meeting Link mode is active.'
+                : gMode === 'google_meet'
+                  ? cfg.google.connected
+                    ? 'Ready to generate real Google Meet links for teleconsultations.'
+                    : 'Saved. Add a valid OAuth Client ID, Client Secret, and Refresh Token to enable Google Meet.'
+                  : 'Saved as WebRTC (Future Integration).',
       });
     } catch (err) {
       pushToast({ variant: 'error', title: 'Save failed', message: err instanceof Error ? err.message : '' });
@@ -550,7 +553,8 @@ export function HospitalBrandingIntegrationsPage() {
         {[
           { id: 'branding' as SettingsTab, label: 'Logo & Branding', icon: Building2 },
           { id: 'whatsapp' as SettingsTab, label: 'WhatsApp Sharing & Telemedicine', icon: MessageSquare },
-          { id: 'google' as SettingsTab, label: 'Video Providers (Jitsi / Meet)', icon: Video },
+          { id: 'google' as SettingsTab, label: 'Telemedicine & Video Settings', icon: Video },
+          { id: 'doctor_links' as SettingsTab, label: 'Doctor Meeting Links', icon: ShieldCheck },
         ].map((t) => {
           const Icon = t.icon;
           return (
@@ -1214,17 +1218,19 @@ export function HospitalBrandingIntegrationsPage() {
                       : 'amber'
                 }
                 label={
-                  integrationCfg?.google.videoProviderMode === 'jitsi'
-                    ? integrationCfg.google.jitsiEnabled !== false
-                      ? 'Jitsi Meet Ready'
-                      : 'Jitsi Disabled'
-                    : integrationCfg?.google.videoProviderMode === 'manual'
-                      ? 'Manual Link Ready'
-                      : integrationCfg?.google.videoProviderMode === 'webrtc_ready'
-                        ? 'Future Integration'
-                        : integrationCfg?.google.connected
-                          ? 'Google Meet Connected'
-                          : 'Google Meet Not Connected'
+                  integrationCfg?.google.videoProviderMode === 'google_meet_manual'
+                    ? 'Doctor-Wise Google Meet Ready'
+                    : integrationCfg?.google.videoProviderMode === 'jitsi'
+                      ? integrationCfg.google.jitsiEnabled !== false
+                        ? 'Jitsi Meet Ready'
+                        : 'Jitsi Disabled'
+                      : integrationCfg?.google.videoProviderMode === 'manual'
+                        ? 'Manual Link Ready'
+                        : integrationCfg?.google.videoProviderMode === 'webrtc_ready'
+                          ? 'Future Integration'
+                          : integrationCfg?.google.connected
+                            ? 'Google Meet Connected'
+                            : 'Google Meet Not Connected'
                 }
               />
               <Button variant="outline" size="sm" isLoading={testingVideo} onClick={handleTestVideoConfig}>
@@ -1253,12 +1259,13 @@ export function HospitalBrandingIntegrationsPage() {
               label="Video Provider Architecture"
               value={gMode}
               onChange={(e) => {
-                setGMode(e.target.value as 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready');
+                setGMode(e.target.value as 'google_meet_manual' | 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready');
                 setVideoTestResult(null);
               }}
               options={[
+                { value: 'google_meet_manual', label: 'Google Meet — Doctor-Wise Manual Links (No API)' },
                 { value: 'jitsi', label: 'Jitsi Meet (Opaque Secure Room)' },
-                { value: 'google_meet', label: 'Google Meet (Official Calendar API)' },
+                { value: 'google_meet', label: 'Google Meet (Official Calendar API — Optional)' },
                 { value: 'manual', label: 'Manual Verified Meeting Link' },
                 { value: 'webrtc_ready', label: 'WebRTC (Future Integration)' },
               ]}
@@ -1270,6 +1277,20 @@ export function HospitalBrandingIntegrationsPage() {
               </div>
             </div>
           </div>
+
+          {gMode === 'google_meet_manual' && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-1 text-xs text-emerald-950">
+                <div className="font-bold">Zero-API Doctor-Wise Google Meet Mode Active</div>
+                <p>
+                  No Google OAuth Client ID, Client Secret, or Calendar API is required. Configure each doctor&apos;s individual Google Meet URL below so multiple doctors can run parallel online consultations safely.
+                </p>
+              </div>
+              <Button variant="primary" size="sm" onClick={() => setTab('doctor_links')}>
+                Manage Doctor Meeting Links
+              </Button>
+            </div>
+          )}
 
           {/* JITSI MEET SETTINGS */}
           <div className="rounded-xl border border-cyan-200 bg-cyan-50/40 p-4 space-y-3">
@@ -1378,6 +1399,16 @@ export function HospitalBrandingIntegrationsPage() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* DOCTOR-WISE GOOGLE MEET LINKS TAB */}
+      {tab === 'doctor_links' && (
+        <DoctorMeetingLinksManager
+          hospitalId={hospital.id}
+          hospitalName={hospital.name}
+          contextLabel="Hospital Admin → Telemedicine Settings → Doctor Meeting Links"
+          onUpdated={loadIntegrations}
+        />
       )}
     </div>
   );

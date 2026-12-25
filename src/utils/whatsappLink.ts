@@ -181,6 +181,12 @@ export function formatDateForMessage(isoDate: string): string {
   return `${m[3]}-${m[2]}-${m[1]}`;
 }
 
+export function formatDoctorDisplayName(rawName: string | undefined | null): string {
+  const clean = String(rawName || '').trim().replace(/^(?:dr\.?\s+)+/i, '').trim();
+  if (!clean) return 'Consultant Doctor';
+  return `Dr. ${clean}`;
+}
+
 export function buildVideoConsultWhatsAppMessage(input: {
   hospitalName?: string;
   hospitalPhone?: string;
@@ -199,7 +205,7 @@ export function buildVideoConsultWhatsAppMessage(input: {
   const hospitalName = (input.hospitalName || 'TAQVION Care Hospital').trim();
   const patientName = (input.patientName || 'Patient').trim();
   const patientUhid = (input.patientUhid || '').trim() || 'Registered';
-  const doctorName = (input.doctorName || 'Consultant Doctor').trim();
+  const doctorName = formatDoctorDisplayName(input.doctorName);
   const departmentName = (input.departmentName || 'Telemedicine / Video Consultation').trim();
   const appointmentDate = formatDateForMessage(input.appointmentDate);
   const appointmentTime = (input.slotTime || '').trim();

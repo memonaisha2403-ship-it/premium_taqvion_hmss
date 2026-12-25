@@ -35,8 +35,11 @@ import {
   decryptMeetingUrl,
   encryptMeetingUrl,
   generateOpaqueConsultToken,
+  hashMeetingUrlForUniqueness,
   isAllowedManualMeetingUrl,
+  maskMeetingUrl,
   normalizeJitsiBaseUrl,
+  validateGoogleMeetUrl,
   type VideoProviderType,
 } from './server/videoProviders';
 import { CANONICAL_TELEMEDICINE_LABEL, normalizeDepartmentLabel } from './src/api/doctorDirectory';
@@ -275,12 +278,35 @@ interface ConsultJoinTokenRecord {
   slotTime: string;
   provider: VideoProviderType;
   encryptedMeetingUrl: string;
+  doctorMeetingConfigId?: string;
   recordingDisabledByDefault: boolean;
   consentAcceptedAt?: string;
   expiresAt: string;
   revokedAt?: string;
   createdAt: string;
   auditEvents: ConsultJoinAuditEvent[];
+}
+
+interface DoctorVideoMeetingConfigSecretRecord {
+  id: string;
+  tenantId: string;
+  hospitalId: string;
+  branchId: string;
+  doctorId: string;
+  doctorName: string;
+  departmentName: string;
+  provider: 'google_meet_manual';
+  meetingUrlEncrypted: string;
+  urlHash: string;
+  maskedUrl: string;
+  isActive: boolean;
+  createdAt: string;
+  createdBy: string;
+  createdByName: string;
+  updatedAt: string;
+  updatedBy: string;
+  updatedByName: string;
+  deletedAt: string | null;
 }
 
 interface HospitalIntegrationSecretRecord {
@@ -326,12 +352,13 @@ interface HospitalIntegrationSecretRecord {
     jitsiBaseUrl?: string;
     jitsiRecordingDisabled?: boolean;
     jitsiLiveStreamingDisabled?: boolean;
-    videoProviderMode: 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
+    videoProviderMode: 'google_meet_manual' | 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
     lastConnectedAt?: string;
     updatedAt?: string;
   };
   guestInvites?: GuestInviteSecretRecord[];
   consultJoinTokens?: ConsultJoinTokenRecord[];
+  doctorMeetingConfigs?: DoctorVideoMeetingConfigSecretRecord[];
 }
 
 let serverDb: HmsDatabase;
@@ -3399,7 +3426,7 @@ export async function createApiApp(): Promise<express.Express> {
       const gConnected = Boolean(gClientId && gSecret && gRefresh);
 
       const envModeRaw = (process.env.VIDEO_PROVIDER || '').trim().toLowerCase();
-      const allowedModes = ['google_meet', 'jitsi', 'manual', 'webrtc_ready'] as const;
+      const allowedModes = ['google_meet_manual', 'google_meet', 'jitsi', 'manual', 'webrtc_ready'] as const;
       const envDefaultMode = (allowedModes as readonly string[]).includes(envModeRaw)
         ? (envModeRaw as (typeof allowedModes)[number])
         : 'jitsi';
@@ -3420,17 +3447,19 @@ export async function createApiApp(): Promise<express.Express> {
         ])
       );
       const videoProviderStatus: 'ready' | 'not_configured' | 'future' =
-        activeMode === 'jitsi'
-          ? jitsiEnabled
-            ? 'ready'
-            : 'not_configured'
-          : activeMode === 'manual'
-            ? 'ready'
-            : activeMode === 'google_meet'
-              ? gConnected
-                ? 'ready'
-                : 'not_configured'
-              : 'future';
+        activeMode === 'google_meet_manual'
+          ? 'ready'
+          : activeMode === 'jitsi'
+            ? jitsiEnabled
+              ? 'ready'
+              : 'not_configured'
+            : activeMode === 'manual'
+              ? 'ready'
+              : activeMode === 'google_meet'
+                ? gConnected
+                  ? 'ready'
+                  : 'not_configured'
+                : 'future';
 
       return {
         hospitalId,
@@ -4069,7 +4098,7 @@ export async function createApiApp(): Promise<express.Express> {
         const clientId = incomingClientId || prev?.clientId;
         const clientSecret = String(req.body?.clientSecret ?? '').trim() || prev?.clientSecret;
         const refreshToken = String(req.body?.refreshToken ?? '').trim() || prev?.refreshToken;
-        const allowedModes = ['google_meet', 'jitsi', 'manual', 'webrtc_ready'] as const;
+        const allowedModes = ['google_meet_manual', 'google_meet', 'jitsi', 'manual', 'webrtc_ready'] as const;
         const rawMode = String(req.body?.videoProviderMode || prev?.videoProviderMode || 'jitsi').trim();
         const videoProviderMode = (allowedModes as readonly string[]).includes(rawMode)
           ? (rawMode as (typeof allowedModes)[number])
@@ -4118,10 +4147,25 @@ export async function createApiApp(): Promise<express.Express> {
       }
       const cfg = buildPublicIntegrationConfig(hospitalId, access.tenantId).google;
       const targetProvider = String(req.body?.provider || cfg.videoProviderMode || 'jitsi').trim() as
+        | 'google_meet_manual'
         | 'google_meet'
         | 'jitsi'
         | 'manual'
         | 'webrtc_ready';
+
+      if (targetProvider === 'google_meet_manual') {
+        const activeCount = (serverIntegrations[hospitalId]?.doctorMeetingConfigs || []).filter(
+          (c) => c.deletedAt === null && c.isActive
+        ).length;
+        res.json({
+          ok: true,
+          provider: 'google_meet_manual',
+          status: 'ready',
+          allowedDomains: ['meet.google.com'],
+          message: `Doctor-Wise Manual Google Meet mode is ready (no Google OAuth or Calendar API required). Active doctor links configured: ${activeCount}.`,
+        });
+        return;
+      }
 
       if (targetProvider === 'jitsi') {
         const candidate = String(req.body?.jitsiBaseUrl || cfg.jitsiBaseUrl || 'https://meet.jit.si').trim();
@@ -4170,7 +4214,7 @@ export async function createApiApp(): Promise<express.Express> {
             ok: false,
             provider: 'google_meet',
             status: 'not_configured',
-            message: 'Google Calendar & Meet is NOT CONNECTED. Add a valid OAuth Client ID (not an email address), Client Secret, and Refresh Token — or switch to Jitsi Meet.',
+            message: 'Google Calendar & Meet API is NOT CONNECTED. For zero-API setup, switch to "Google Meet (Doctor-Wise Manual Links)" or Jitsi Meet.',
           });
           return;
         }
@@ -4187,7 +4231,1044 @@ export async function createApiApp(): Promise<express.Express> {
         ok: true,
         provider: 'webrtc_ready',
         status: 'future',
-        message: 'WebRTC SFU adapter is reserved for a future dedicated media server integration. Use Jitsi Meet, Google Meet, or Manual Verified Link today.',
+        message: 'WebRTC SFU adapter is reserved for a future dedicated media server integration. Use Doctor-Wise Google Meet, Jitsi Meet, or Manual Verified Link today.',
+      });
+    });
+
+    // =========================================================================
+    // DOCTOR-WISE INDIVIDUAL GOOGLE MEET LINK MANAGEMENT (NO-API MODE)
+    // =========================================================================
+    const getActorName = (claims: AuthClaims): string => {
+      const u = (serverDb.users || []).find((x) => x.id === claims.sub);
+      return u?.fullName || claims.email || 'Staff';
+    };
+
+    const getDoctorLinkAccessContext = (claims: AuthClaims, hospitalId: string) => {
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        return { ok: false as const, message: 'Access denied to this hospital.' };
+      }
+      const tenantId = access.tenantId;
+      const hospitalBranches = (serverDb.branches || []).filter(
+        (b) => b.hospitalId === hospitalId && b.tenantId === tenantId && b.deletedAt === null
+      );
+      const hospitalBranchIds = new Set(hospitalBranches.map((b) => b.id));
+      if (claims.isSuperAdmin) {
+        // Platform Founder oversight only: can view masked list, no cross-tenant raw link edits by default
+        return {
+          ok: true as const,
+          tenantId,
+          isOwnerOrAdmin: false,
+          isFounder: true,
+          isDoctor: false,
+          canManageLinks: false,
+          canViewAllDoctors: true,
+          canBookStatus: true,
+          allowedBranchIds: new Set(hospitalBranches.map((b) => b.id)),
+          roleCode: 'super_admin',
+        };
+      }
+      const mems = (serverDb.memberships || []).filter(
+        (m) =>
+          m.userId === claims.sub &&
+          m.tenantId === tenantId &&
+          m.deletedAt === null &&
+          m.isActive &&
+          m.status !== 'revoked'
+      );
+      if (mems.length === 0) {
+        return { ok: false as const, message: 'No active hospital membership found for this account.' };
+      }
+      const roleIds = new Set(mems.flatMap((m) => m.roleIds));
+      const roles = (serverDb.roles || []).filter((r) => roleIds.has(r.id) && r.deletedAt === null && r.code !== 'patient_portal');
+      if (roles.length === 0) {
+        return { ok: false as const, message: 'Patient accounts cannot manage doctor meeting links.' };
+      }
+      const roleCodes = roles.map((r) => r.code);
+      const perms = new Set(roles.flatMap((r) => r.permissions || []));
+      const isOwnerOrAdmin = roleCodes.some((c) => ['hospital_owner', 'hospital_admin', 'tenant_admin'].includes(c));
+      const isDoctor = roleCodes.some((c) => ['doctor', 'resident'].includes(c));
+      const assignedToHospital =
+        isOwnerOrAdmin ||
+        mems.some(
+          (m) =>
+            m.hospitalId === hospitalId ||
+            (Array.isArray(m.allowedBranchIds) && m.allowedBranchIds.some((bid) => hospitalBranchIds.has(bid)))
+        );
+      if (!assignedToHospital) {
+        return { ok: false as const, message: 'You are not assigned to this hospital.' };
+      }
+      const allowedBranchIds = isOwnerOrAdmin
+        ? new Set(hospitalBranches.map((b) => b.id))
+        : new Set(
+            mems
+              .flatMap((m) => [...(m.allowedBranchIds || []), m.branchId].filter(Boolean))
+              .filter((bid) => hospitalBranchIds.has(bid))
+          );
+      // Explicit permission gate: Owner/Admin OR staff (e.g., Reception) explicitly granted telemedicine.approve
+      const canManageLinks = isOwnerOrAdmin || perms.has('telemedicine.approve' as never);
+      const canBookStatus =
+        canManageLinks ||
+        perms.has('telemedicine.view' as never) ||
+        perms.has('telemedicine.create' as never) ||
+        perms.has('appointments.create' as never) ||
+        isDoctor;
+      const canViewAllDoctors = canManageLinks || perms.has('appointments.create' as never) || perms.has('telemedicine.create' as never);
+      return {
+        ok: true as const,
+        tenantId,
+        isOwnerOrAdmin,
+        isFounder: false,
+        isDoctor,
+        canManageLinks,
+        canViewAllDoctors,
+        canBookStatus,
+        allowedBranchIds,
+        roleCode: roleCodes[0] || 'staff',
+      };
+    };
+
+    const getHospitalDoctors = (tenantId: string, hospitalId: string, branchFilterIds?: Set<string>) => {
+      const branches = (serverDb.branches || []).filter(
+        (b) => b.tenantId === tenantId && b.hospitalId === hospitalId && b.deletedAt === null && b.isActive
+      );
+      const branchMap = new Map(branches.map((b) => [b.id, b]));
+      const out: {
+        doctorId: string;
+        doctorName: string;
+        departmentName: string;
+        branchId: string;
+        branchName: string;
+        allowedBranchIds: string[];
+      }[] = [];
+      const seenDoctorBranch = new Set<string>();
+      for (const mem of serverDb.memberships || []) {
+        if (mem.tenantId !== tenantId || mem.deletedAt !== null || !mem.isActive || mem.status === 'revoked' || mem.status === 'inactive') {
+          continue;
+        }
+        const roleIds = new Set(mem.roleIds || []);
+        const isDoc = (serverDb.roles || []).some(
+          (r) => roleIds.has(r.id) && r.deletedAt === null && (r.code === 'doctor' || r.code === 'resident')
+        );
+        if (!isDoc) continue;
+        const user = (serverDb.users || []).find((u) => u.id === mem.userId && u.deletedAt === null && u.isActive);
+        if (!user) continue;
+        const hrEmp = (serverDb.hrEmployees || []).find(
+          (e) => e.tenantId === tenantId && e.linkedUserId === user.id && e.deletedAt === null
+        );
+        if (hrEmp && hrEmp.status !== 'active') continue;
+        const rawDept = mem.departmentName || hrEmp?.department || user.departmentName || 'General Medicine';
+        const deptName = normalizeDepartmentLabel(rawDept);
+        const docBranches = [...new Set([...(mem.allowedBranchIds || []), mem.branchId].filter(Boolean))].filter((bid) =>
+          branchMap.has(bid)
+        );
+        for (const bid of docBranches) {
+          if (branchFilterIds && !branchFilterIds.has(bid)) continue;
+          const key = `${user.id}::${bid}`;
+          if (seenDoctorBranch.has(key)) continue;
+          seenDoctorBranch.add(key);
+          const br = branchMap.get(bid)!;
+          out.push({
+            doctorId: user.id,
+            doctorName: user.fullName,
+            departmentName: deptName,
+            branchId: bid,
+            branchName: br.name,
+            allowedBranchIds: docBranches,
+          });
+        }
+      }
+      return out.sort((a, b) => a.doctorName.localeCompare(b.doctorName) || a.branchName.localeCompare(b.branchName));
+    };
+
+    const findDoctorMeetingConfig = (
+      hospitalId: string,
+      tenantId: string,
+      doctorId: string,
+      branchId?: string
+    ): DoctorVideoMeetingConfigSecretRecord | undefined => {
+      const configs = (serverIntegrations[hospitalId]?.doctorMeetingConfigs || []).filter(
+        (c) => c.deletedAt === null && c.tenantId === tenantId && c.hospitalId === hospitalId && c.doctorId === doctorId
+      );
+      if (configs.length === 0) return undefined;
+      if (branchId) {
+        const exact = configs.find((c) => c.branchId === branchId);
+        if (exact) return exact;
+        // Strict branch scoping: do NOT silently borrow another branch's config unless doctor has only one config & explicitly shares branch
+        return undefined;
+      }
+      return configs.find((c) => c.isActive) || configs[0];
+    };
+
+    const toPublicDoctorConfig = (
+      doc: { doctorId: string; doctorName: string; departmentName: string; branchId: string; branchName: string },
+      tenantId: string,
+      hospitalId: string,
+      cfg: DoctorVideoMeetingConfigSecretRecord | undefined,
+      opts: { canEdit: boolean; canReveal: boolean; canRemove: boolean }
+    ) => ({
+      id: cfg?.id ?? null,
+      tenantId,
+      hospitalId,
+      branchId: doc.branchId,
+      branchName: doc.branchName,
+      doctorId: doc.doctorId,
+      doctorName: doc.doctorName,
+      departmentName: doc.departmentName,
+      provider: 'google_meet_manual' as const,
+      maskedUrl: cfg ? cfg.maskedUrl : '',
+      isActive: cfg ? cfg.isActive : false,
+      configStatus: !cfg ? ('not_configured' as const) : cfg.isActive ? ('configured' as const) : ('disabled' as const),
+      createdAt: cfg?.createdAt,
+      updatedAt: cfg?.updatedAt,
+      createdBy: cfg?.createdBy,
+      createdByName: cfg?.createdByName,
+      updatedBy: cfg?.updatedBy,
+      updatedByName: cfg?.updatedByName,
+      canEdit: opts.canEdit,
+      canReveal: opts.canReveal && Boolean(cfg),
+      canRemove: opts.canRemove && Boolean(cfg),
+    });
+
+    const hasOtherActiveConsultationForDoctor = (
+      tenantId: string,
+      hospitalId: string,
+      doctorId: string,
+      excludeTeleconsultId?: string
+    ): boolean => {
+      return (serverDb.teleconsultSessions || []).some(
+        (s) =>
+          s.deletedAt === null &&
+          s.tenantId === tenantId &&
+          s.hospitalId === hospitalId &&
+          s.doctorId === doctorId &&
+          s.id !== excludeTeleconsultId &&
+          s.status === 'in_consultation'
+      );
+    };
+
+    /**
+     * Centralized backend meeting resolution service (Phase 8).
+     * Never uses an implicit hospital-wide fallback for manual doctor-wise Google Meet mode.
+     * Never logs raw meeting URLs or opaque consultation tokens.
+     */
+    const resolveDoctorMeeting = (params: {
+      hospitalId: string;
+      tenantId: string;
+      branchId?: string;
+      doctorId: string;
+      teleconsultId?: string;
+      appointmentId?: string;
+      actorRole: 'doctor' | 'patient' | 'admin' | 'reception' | 'staff';
+      actorUserId: string;
+      actorName: string;
+      patientId?: string;
+      allowBeforeStart?: boolean;
+    }): {
+      ok: boolean;
+      status: number;
+      provider: VideoProviderType;
+      configId?: string;
+      state:
+        | 'ready'
+        | 'waiting_for_doctor'
+        | 'waiting_previous_consultation'
+        | 'not_configured'
+        | 'disabled'
+        | 'closed'
+        | 'outside_window'
+        | 'forbidden';
+      meetingUrl?: string;
+      maskedUrl?: string;
+      message: string;
+      recordingDisabledByDefault: boolean;
+    } => {
+      const tc = params.teleconsultId
+        ? (serverDb.teleconsultSessions || []).find(
+            (s) => s.id === params.teleconsultId && s.deletedAt === null
+          )
+        : undefined;
+      const appt = params.appointmentId
+        ? (serverDb.appointments || []).find((a) => a.id === params.appointmentId && a.deletedAt === null)
+        : tc?.appointmentId
+          ? (serverDb.appointments || []).find((a) => a.id === tc.appointmentId && a.deletedAt === null)
+          : undefined;
+
+      if (tc && (tc.tenantId !== params.tenantId || tc.hospitalId !== params.hospitalId)) {
+        appendServerAudit(
+          { userId: params.actorUserId, userName: params.actorName, actorRole: params.actorRole, tenantId: params.tenantId, hospitalId: params.hospitalId },
+          'access_denied',
+          'telemedicine',
+          params.teleconsultId || params.appointmentId || 'meeting',
+          'Blocked cross-hospital meeting resolution attempt'
+        );
+        return {
+          ok: false,
+          status: 403,
+          provider: 'google_meet_manual',
+          state: 'forbidden',
+          message: 'Cross-hospital access denied.',
+          recordingDisabledByDefault: true,
+        };
+      }
+      if (appt && (appt.tenantId !== params.tenantId || (appt.hospitalId && appt.hospitalId !== params.hospitalId))) {
+        return {
+          ok: false,
+          status: 403,
+          provider: 'google_meet_manual',
+          state: 'forbidden',
+          message: 'Cross-hospital appointment access denied.',
+          recordingDisabledByDefault: true,
+        };
+      }
+
+      const effectiveDoctorId = tc?.doctorId || appt?.doctorId || params.doctorId;
+      const effectiveBranchId = params.branchId || tc?.branchId || appt?.branchId;
+
+      // Participant authorization
+      if (params.actorRole === 'patient') {
+        if (!tc && !appt) {
+          return {
+            ok: false,
+            status: 403,
+            provider: 'google_meet_manual',
+            state: 'forbidden',
+            message: 'Appointment record required for patient access.',
+            recordingDisabledByDefault: true,
+          };
+        }
+        const linkedPatientId = tc?.patientId || appt?.patientId;
+        if (!params.patientId || linkedPatientId !== params.patientId) {
+          return {
+            ok: false,
+            status: 403,
+            provider: 'google_meet_manual',
+            state: 'forbidden',
+            message: 'You are not authorized to access another patient consultation.',
+            recordingDisabledByDefault: true,
+          };
+        }
+      } else if (params.actorRole === 'doctor') {
+        if (effectiveDoctorId !== params.actorUserId) {
+          return {
+            ok: false,
+            status: 403,
+            provider: 'google_meet_manual',
+            state: 'forbidden',
+            message: 'Only the assigned doctor may access this consultation meeting.',
+            recordingDisabledByDefault: true,
+          };
+        }
+      }
+
+      // Appointment lifecycle gate
+      const effectiveStatus = tc?.status || appt?.status;
+      if (effectiveStatus === 'cancelled' || effectiveStatus === 'completed' || effectiveStatus === 'no_show') {
+        return {
+          ok: false,
+          status: 410,
+          provider: tc?.videoProvider && tc.videoProvider !== 'browser_room' ? tc.videoProvider : 'google_meet_manual',
+          state: 'closed',
+          message: `This consultation is ${effectiveStatus.replace('_', ' ')} and cannot be joined.`,
+          recordingDisabledByDefault: true,
+        };
+      }
+
+      // Priority 1: Check explicit appointment-specific non-manual provider if already attached
+      if (tc && (tc.videoProvider === 'jitsi' || tc.videoProvider === 'manual' || tc.videoProvider === 'google_meet')) {
+        if (tc.meetingUrlEncrypted) {
+          const decrypted = decryptMeetingUrl(tc.meetingUrlEncrypted, getOtpHashSecret());
+          if (decrypted) {
+            return {
+              ok: true,
+              status: 200,
+              provider: tc.videoProvider,
+              state: 'ready',
+              meetingUrl: decrypted,
+              maskedUrl: maskMeetingUrl(decrypted),
+              message: 'Appointment video room is ready.',
+              recordingDisabledByDefault: true,
+            };
+          }
+        }
+      }
+
+      // Priority 2: Active assigned-doctor meeting configuration (NO implicit hospital-wide fallback!)
+      const cfg = findDoctorMeetingConfig(params.hospitalId, params.tenantId, effectiveDoctorId, effectiveBranchId);
+      if (!cfg) {
+        return {
+          ok: false,
+          status: 422,
+          provider: 'google_meet_manual',
+          state: 'not_configured',
+          message: 'Google Meet link is not configured for this doctor.',
+          recordingDisabledByDefault: true,
+        };
+      }
+      if (!cfg.isActive) {
+        return {
+          ok: false,
+          status: 422,
+          provider: 'google_meet_manual',
+          state: 'disabled',
+          configId: cfg.id,
+          maskedUrl: cfg.maskedUrl,
+          message: 'This doctor Google Meet link is currently disabled by hospital administration.',
+          recordingDisabledByDefault: true,
+        };
+      }
+
+      // Admission control for patients on reusable doctor-wise Google Meet links:
+      // 1) Block release if another patient is currently in consultation with this doctor.
+      if (
+        params.actorRole === 'patient' &&
+        hasOtherActiveConsultationForDoctor(params.tenantId, params.hospitalId, effectiveDoctorId, tc?.id)
+      ) {
+        return {
+          ok: true,
+          status: 200,
+          provider: 'google_meet_manual',
+          configId: cfg.id,
+          state: 'waiting_previous_consultation',
+          message: 'The doctor is currently completing another patient consultation. Please stay in the HMS virtual waiting room — your Google Meet link will unlock when the doctor admits you.',
+          recordingDisabledByDefault: true,
+        };
+      }
+
+      // 2) Do not release the raw Google Meet link to patients until doctor explicitly starts this consultation.
+      if (params.actorRole === 'patient' && !params.allowBeforeStart && tc && tc.status !== 'in_consultation') {
+        return {
+          ok: true,
+          status: 200,
+          provider: 'google_meet_manual',
+          configId: cfg.id,
+          state: 'waiting_for_doctor',
+          message: 'You are in the HMS virtual waiting room. Please wait for your doctor to start the consultation and admit you.',
+          recordingDisabledByDefault: true,
+        };
+      }
+
+      const decrypted = decryptMeetingUrl(cfg.meetingUrlEncrypted, getOtpHashSecret());
+      if (!decrypted) {
+        return {
+          ok: false,
+          status: 500,
+          provider: 'google_meet_manual',
+          state: 'not_configured',
+          configId: cfg.id,
+          message: 'Unable to decrypt doctor Google Meet link. Please ask Hospital Admin to save the link again.',
+          recordingDisabledByDefault: true,
+        };
+      }
+      const recheck = validateGoogleMeetUrl(decrypted);
+      if (!recheck.valid || !recheck.normalizedUrl) {
+        return {
+          ok: false,
+          status: 422,
+          provider: 'google_meet_manual',
+          state: 'not_configured',
+          configId: cfg.id,
+          message: 'Configured Google Meet URL failed validation. Please ask Hospital Admin to update it.',
+          recordingDisabledByDefault: true,
+        };
+      }
+
+      appendServerAudit(
+        {
+          userId: params.actorUserId,
+          userName: params.actorName,
+          actorRole: params.actorRole,
+          tenantId: params.tenantId,
+          hospitalId: params.hospitalId,
+          branchId: effectiveBranchId,
+        },
+        'update',
+        'telemedicine',
+        tc?.id || cfg.id,
+        `Resolved doctor-wise Google Meet configuration (${cfg.maskedUrl}) for ${params.actorRole}`
+      );
+
+      return {
+        ok: true,
+        status: 200,
+        provider: 'google_meet_manual',
+        configId: cfg.id,
+        state: 'ready',
+        meetingUrl: recheck.normalizedUrl,
+        maskedUrl: cfg.maskedUrl,
+        message: 'Doctor Google Meet link is ready. Google Meet host admission controls apply inside Meet.',
+        recordingDisabledByDefault: true,
+      };
+    };
+
+    // GET list of active doctors + masked Google Meet config status
+    app.get('/api/v1/telemedicine/doctor-meeting-links', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.query.hospitalId || claims.hospitalId || '').trim();
+      const ctx = getDoctorLinkAccessContext(claims, hospitalId);
+      if (!ctx.ok) {
+        res.status(403).json({ code: 'FORBIDDEN', message: ctx.message });
+        return;
+      }
+      if (!ctx.canViewAllDoctors && !ctx.isDoctor) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'You do not have permission to view doctor meeting configurations.' });
+        return;
+      }
+
+      const branchIdParam = String(req.query.branchId || '').trim();
+      if (branchIdParam && !ctx.allowedBranchIds.has(branchIdParam)) {
+        res.status(403).json({ code: 'BRANCH_ACCESS_DENIED', message: 'You do not have access to this branch.' });
+        return;
+      }
+      const branchFilter = branchIdParam ? new Set([branchIdParam]) : ctx.allowedBranchIds;
+
+      const allHospitalDocs = getHospitalDoctors(ctx.tenantId, hospitalId, branchFilter);
+      const visibleDocs = ctx.canViewAllDoctors
+        ? allHospitalDocs
+        : allHospitalDocs.filter((d) => d.doctorId === claims.sub);
+
+      const departments = Array.from(new Set(visibleDocs.map((d) => d.departmentName))).sort();
+      const branches = (serverDb.branches || [])
+        .filter((b) => b.tenantId === ctx.tenantId && b.hospitalId === hospitalId && b.deletedAt === null && ctx.allowedBranchIds.has(b.id))
+        .map((b) => ({ id: b.id, name: b.name }));
+
+      let rows = visibleDocs.map((doc) => {
+        const cfg = findDoctorMeetingConfig(hospitalId, ctx.tenantId, doc.doctorId, doc.branchId);
+        const isSelfDoctor = ctx.isDoctor && doc.doctorId === claims.sub;
+        return toPublicDoctorConfig(doc, ctx.tenantId, hospitalId, cfg, {
+          canEdit: ctx.canManageLinks,
+          canReveal: ctx.canManageLinks || isSelfDoctor,
+          canRemove: ctx.canManageLinks,
+        });
+      });
+
+      const summary = {
+        totalDoctors: rows.length,
+        configuredCount: rows.filter((r) => r.configStatus === 'configured').length,
+        disabledCount: rows.filter((r) => r.configStatus === 'disabled').length,
+        notConfiguredCount: rows.filter((r) => r.configStatus === 'not_configured').length,
+      };
+
+      const search = String(req.query.search || '').trim().toLowerCase();
+      const deptFilter = String(req.query.department || '').trim().toLowerCase();
+      const statusFilter = String(req.query.status || '').trim().toLowerCase();
+
+      if (search) {
+        rows = rows.filter(
+          (r) =>
+            r.doctorName.toLowerCase().includes(search) ||
+            r.doctorId.toLowerCase().includes(search) ||
+            r.departmentName.toLowerCase().includes(search)
+        );
+      }
+      if (deptFilter && deptFilter !== 'all') {
+        rows = rows.filter((r) => r.departmentName.toLowerCase() === deptFilter);
+      }
+      if (statusFilter && statusFilter !== 'all') {
+        rows = rows.filter((r) => r.configStatus === statusFilter);
+      }
+
+      res.json({
+        ok: true,
+        hospitalId,
+        branchId: branchIdParam || undefined,
+        canManageLinks: ctx.canManageLinks,
+        doctors: rows,
+        departments,
+        branches,
+        summary,
+      });
+    });
+
+    // GET lightweight booking status for Reception (NEVER exposes meeting URL before booking!)
+    app.get('/api/v1/telemedicine/doctor-meeting-links/status', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.query.hospitalId || claims.hospitalId || '').trim();
+      const branchId = String(req.query.branchId || '').trim() || undefined;
+      const doctorId = String(req.query.doctorId || '').trim();
+      if (!doctorId) {
+        res.status(400).json({ code: 'DOCTOR_ID_REQUIRED', message: 'doctorId is required.' });
+        return;
+      }
+      const ctx = getDoctorLinkAccessContext(claims, hospitalId);
+      if (!ctx.ok || !ctx.canBookStatus) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Access denied to check doctor meeting status.' });
+        return;
+      }
+      if (branchId && !ctx.allowedBranchIds.has(branchId)) {
+        res.status(403).json({ code: 'BRANCH_ACCESS_DENIED', message: 'You do not have access to this branch.' });
+        return;
+      }
+      const docInfo = getHospitalDoctors(ctx.tenantId, hospitalId, branchId ? new Set([branchId]) : ctx.allowedBranchIds).find(
+        (d) => d.doctorId === doctorId
+      );
+      if (!docInfo) {
+        res.status(404).json({ code: 'DOCTOR_NOT_FOUND', message: 'Doctor not found in this hospital/branch.' });
+        return;
+      }
+      const cfg = findDoctorMeetingConfig(hospitalId, ctx.tenantId, doctorId, docInfo.branchId);
+      const configured = Boolean(cfg);
+      const isActive = Boolean(cfg?.isActive);
+      const configStatus = !cfg ? 'not_configured' : cfg.isActive ? 'configured' : 'disabled';
+      const roomStatus = !cfg ? 'not_configured' : cfg.isActive ? 'ready' : 'disabled';
+      const message = !cfg
+        ? 'Google Meet link is not configured for this doctor.'
+        : !cfg.isActive
+          ? 'Google Meet link for this doctor is currently disabled.'
+          : 'Google Meet link is configured and ready for HMS waiting-room admission.';
+      res.json({
+        doctorId: docInfo.doctorId,
+        doctorName: docInfo.doctorName,
+        departmentName: docInfo.departmentName,
+        branchId: docInfo.branchId,
+        provider: 'google_meet_manual',
+        providerLabel: 'Google Meet',
+        configured,
+        isActive,
+        configStatus,
+        roomStatus,
+        message,
+        canConfigure: ctx.canManageLinks,
+      });
+    });
+
+    // GET reveal decrypted URL for authorized Test Link / Edit prefill (or doctor's own config)
+    app.get('/api/v1/telemedicine/doctor-meeting-links/:doctorId/reveal', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.query.hospitalId || claims.hospitalId || '').trim();
+      const branchId = String(req.query.branchId || '').trim() || undefined;
+      const doctorId = String(req.params.doctorId || '').trim();
+      const ctx = getDoctorLinkAccessContext(claims, hospitalId);
+      if (!ctx.ok) {
+        res.status(403).json({ code: 'FORBIDDEN', message: ctx.message });
+        return;
+      }
+      const isSelfDoctor = ctx.isDoctor && doctorId === claims.sub;
+      if (!ctx.canManageLinks && !isSelfDoctor) {
+        appendServerAudit(
+          { userId: claims.sub, userName: getActorName(claims), actorRole: ctx.roleCode, tenantId: ctx.tenantId, hospitalId },
+          'access_denied',
+          'telemedicine',
+          doctorId,
+          'Blocked unauthorized attempt to reveal doctor Google Meet URL'
+        );
+        res.status(403).json({ code: 'FORBIDDEN', message: 'You do not have permission to view this doctor Google Meet link.' });
+        return;
+      }
+      if (branchId && !ctx.allowedBranchIds.has(branchId)) {
+        res.status(403).json({ code: 'BRANCH_ACCESS_DENIED', message: 'You do not have access to this branch.' });
+        return;
+      }
+      const cfg = findDoctorMeetingConfig(hospitalId, ctx.tenantId, doctorId, branchId);
+      if (!cfg) {
+        res.status(404).json({ code: 'NOT_FOUND', message: 'Google Meet link is not configured for this doctor.' });
+        return;
+      }
+      const decrypted = decryptMeetingUrl(cfg.meetingUrlEncrypted, getOtpHashSecret());
+      if (!decrypted) {
+        res.status(500).json({ code: 'DECRYPT_FAILED', message: 'Unable to read stored meeting URL. Please re-save it.' });
+        return;
+      }
+      res.json({
+        ok: true,
+        meetingUrl: decrypted,
+        maskedUrl: cfg.maskedUrl,
+        isActive: cfg.isActive,
+      });
+    });
+
+    // POST create/update doctor-wise manual Google Meet link
+    app.post('/api/v1/telemedicine/doctor-meeting-links', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const ctx = getDoctorLinkAccessContext(claims, hospitalId);
+      if (!ctx.ok || !ctx.canManageLinks) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Only Hospital Owner, Hospital Admin, or Reception with explicit link-management permission can configure doctor Google Meet links.',
+        });
+        return;
+      }
+      const doctorId = String(req.body?.doctorId || '').trim();
+      const rawUrl = String(req.body?.meetingUrl || '').trim();
+      const requestedBranchId = String(req.body?.branchId || '').trim();
+      const isActive = req.body?.isActive !== undefined ? Boolean(req.body.isActive) : true;
+
+      if (!doctorId) {
+        res.status(400).json({ code: 'DOCTOR_ID_REQUIRED', message: 'Select a doctor.' });
+        return;
+      }
+
+      const validation = validateGoogleMeetUrl(rawUrl);
+      if (!validation.valid || !validation.normalizedUrl || !validation.maskedUrl) {
+        res.status(400).json({
+          code: 'INVALID_GOOGLE_MEET_URL',
+          message: validation.reason || 'Enter a valid HTTPS Google Meet link (e.g., https://meet.google.com/abc-defg-hij).',
+        });
+        return;
+      }
+
+      const branchFilter = requestedBranchId ? new Set([requestedBranchId]) : ctx.allowedBranchIds;
+      if (requestedBranchId && !ctx.allowedBranchIds.has(requestedBranchId)) {
+        res.status(403).json({ code: 'BRANCH_ACCESS_DENIED', message: 'You do not have access to this branch.' });
+        return;
+      }
+      const docInfo = getHospitalDoctors(ctx.tenantId, hospitalId, branchFilter).find((d) => d.doctorId === doctorId);
+      if (!docInfo) {
+        res.status(404).json({ code: 'DOCTOR_NOT_FOUND', message: 'Selected active doctor was not found in this hospital/branch.' });
+        return;
+      }
+
+      const hospRec = serverIntegrations[hospitalId] || { hospitalId, tenantId: ctx.tenantId };
+      const list = hospRec.doctorMeetingConfigs || [];
+      const urlHash = hashMeetingUrlForUniqueness(validation.normalizedUrl, getOtpHashSecret());
+
+      // Prevent accidental reuse of the same active meeting URL across different doctors in the same hospital
+      const duplicate = list.find(
+        (c) =>
+          c.deletedAt === null &&
+          c.isActive &&
+          c.hospitalId === hospitalId &&
+          c.urlHash === urlHash &&
+          c.doctorId !== doctorId
+      );
+      if (duplicate && isActive) {
+        res.status(409).json({
+          code: 'DUPLICATE_MEETING_URL',
+          message: `This Google Meet link is already assigned to ${duplicate.doctorName}. Each doctor must have a unique Google Meet link to prevent consultation overlap.`,
+        });
+        return;
+      }
+
+      const ts = new Date().toISOString();
+      const actorName = getActorName(claims);
+      const encrypted = encryptMeetingUrl(validation.normalizedUrl, getOtpHashSecret());
+      const existing = list.find(
+        (c) =>
+          c.deletedAt === null &&
+          c.tenantId === ctx.tenantId &&
+          c.hospitalId === hospitalId &&
+          c.branchId === docInfo.branchId &&
+          c.doctorId === docInfo.doctorId
+      );
+
+      let saved: DoctorVideoMeetingConfigSecretRecord;
+      if (existing) {
+        existing.doctorName = docInfo.doctorName;
+        existing.departmentName = docInfo.departmentName;
+        existing.meetingUrlEncrypted = encrypted;
+        existing.urlHash = urlHash;
+        existing.maskedUrl = validation.maskedUrl;
+        existing.isActive = isActive;
+        existing.updatedAt = ts;
+        existing.updatedBy = claims.sub;
+        existing.updatedByName = actorName;
+        saved = existing;
+        appendServerAudit(
+          { userId: claims.sub, userName: actorName, actorRole: ctx.roleCode, tenantId: ctx.tenantId, hospitalId, branchId: docInfo.branchId },
+          'update',
+          'telemedicine',
+          saved.id,
+          `Updated doctor Google Meet config for ${docInfo.doctorName} (${saved.maskedUrl}, Active=${isActive})`
+        );
+      } else {
+        saved = {
+          id: `dmc-${crypto.randomUUID().slice(0, 12)}`,
+          tenantId: ctx.tenantId,
+          hospitalId,
+          branchId: docInfo.branchId,
+          doctorId: docInfo.doctorId,
+          doctorName: docInfo.doctorName,
+          departmentName: docInfo.departmentName,
+          provider: 'google_meet_manual',
+          meetingUrlEncrypted: encrypted,
+          urlHash,
+          maskedUrl: validation.maskedUrl,
+          isActive,
+          createdAt: ts,
+          createdBy: claims.sub,
+          createdByName: actorName,
+          updatedAt: ts,
+          updatedBy: claims.sub,
+          updatedByName: actorName,
+          deletedAt: null,
+        };
+        list.push(saved);
+        appendServerAudit(
+          { userId: claims.sub, userName: actorName, actorRole: ctx.roleCode, tenantId: ctx.tenantId, hospitalId, branchId: docInfo.branchId },
+          'create',
+          'telemedicine',
+          saved.id,
+          `Created doctor Google Meet config for ${docInfo.doctorName} (${saved.maskedUrl}, Active=${isActive})`
+        );
+      }
+
+      hospRec.doctorMeetingConfigs = list;
+      serverIntegrations[hospitalId] = hospRec;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      persistServerState('doctor-meeting-link', new Set([ctx.tenantId]), false);
+
+      res.json({
+        ok: true,
+        config: toPublicDoctorConfig(docInfo, ctx.tenantId, hospitalId, saved, {
+          canEdit: true,
+          canReveal: true,
+          canRemove: true,
+        }),
+      });
+    });
+
+    // PATCH enable/disable doctor meeting link
+    app.patch('/api/v1/telemedicine/doctor-meeting-links/:configId/toggle', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const ctx = getDoctorLinkAccessContext(claims, hospitalId);
+      if (!ctx.ok || !ctx.canManageLinks) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'You do not have permission to update doctor Google Meet links.' });
+        return;
+      }
+      const configId = String(req.params.configId || '').trim();
+      const hospRec = serverIntegrations[hospitalId];
+      const cfg = (hospRec?.doctorMeetingConfigs || []).find(
+        (c) => c.id === configId && c.deletedAt === null && c.tenantId === ctx.tenantId && c.hospitalId === hospitalId
+      );
+      if (!cfg) {
+        res.status(404).json({ code: 'NOT_FOUND', message: 'Doctor meeting configuration not found.' });
+        return;
+      }
+      if (!ctx.allowedBranchIds.has(cfg.branchId)) {
+        res.status(403).json({ code: 'BRANCH_ACCESS_DENIED', message: 'You do not have access to this branch.' });
+        return;
+      }
+      const nextActive = Boolean(req.body?.isActive);
+      if (nextActive) {
+        const dup = (hospRec.doctorMeetingConfigs || []).find(
+          (c) => c.id !== cfg.id && c.deletedAt === null && c.isActive && c.urlHash === cfg.urlHash && c.doctorId !== cfg.doctorId
+        );
+        if (dup) {
+          res.status(409).json({
+            code: 'DUPLICATE_MEETING_URL',
+            message: `Cannot re-enable: this Google Meet link is now assigned to ${dup.doctorName}.`,
+          });
+          return;
+        }
+      }
+      const ts = new Date().toISOString();
+      const actorName = getActorName(claims);
+      cfg.isActive = nextActive;
+      cfg.updatedAt = ts;
+      cfg.updatedBy = claims.sub;
+      cfg.updatedByName = actorName;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      appendServerAudit(
+        { userId: claims.sub, userName: actorName, actorRole: ctx.roleCode, tenantId: ctx.tenantId, hospitalId, branchId: cfg.branchId },
+        'update',
+        'telemedicine',
+        cfg.id,
+        `${nextActive ? 'Enabled' : 'Disabled'} doctor Google Meet config for ${cfg.doctorName} (${cfg.maskedUrl})`
+      );
+      persistServerState('doctor-meeting-link-toggle', new Set([ctx.tenantId]), false);
+      const branch = (serverDb.branches || []).find((b) => b.id === cfg.branchId);
+      res.json({
+        ok: true,
+        config: toPublicDoctorConfig(
+          {
+            doctorId: cfg.doctorId,
+            doctorName: cfg.doctorName,
+            departmentName: cfg.departmentName,
+            branchId: cfg.branchId,
+            branchName: branch?.name || cfg.branchId,
+          },
+          ctx.tenantId,
+          hospitalId,
+          cfg,
+          { canEdit: true, canReveal: true, canRemove: true }
+        ),
+      });
+    });
+
+    // DELETE soft-remove doctor meeting link
+    app.delete('/api/v1/telemedicine/doctor-meeting-links/:configId', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.query.hospitalId || req.body?.hospitalId || claims.hospitalId || '').trim();
+      const ctx = getDoctorLinkAccessContext(claims, hospitalId);
+      if (!ctx.ok || !ctx.canManageLinks) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'You do not have permission to remove doctor Google Meet links.' });
+        return;
+      }
+      const configId = String(req.params.configId || '').trim();
+      const hospRec = serverIntegrations[hospitalId];
+      const cfg = (hospRec?.doctorMeetingConfigs || []).find(
+        (c) => c.id === configId && c.deletedAt === null && c.tenantId === ctx.tenantId && c.hospitalId === hospitalId
+      );
+      if (!cfg) {
+        res.status(404).json({ code: 'NOT_FOUND', message: 'Doctor meeting configuration not found.' });
+        return;
+      }
+      if (!ctx.allowedBranchIds.has(cfg.branchId)) {
+        res.status(403).json({ code: 'BRANCH_ACCESS_DENIED', message: 'You do not have access to this branch.' });
+        return;
+      }
+      const ts = new Date().toISOString();
+      const actorName = getActorName(claims);
+      cfg.isActive = false;
+      cfg.deletedAt = ts;
+      cfg.updatedAt = ts;
+      cfg.updatedBy = claims.sub;
+      cfg.updatedByName = actorName;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      appendServerAudit(
+        { userId: claims.sub, userName: actorName, actorRole: ctx.roleCode, tenantId: ctx.tenantId, hospitalId, branchId: cfg.branchId },
+        'update',
+        'telemedicine',
+        cfg.id,
+        `Removed doctor Google Meet config for ${cfg.doctorName} (${cfg.maskedUrl})`
+      );
+      persistServerState('doctor-meeting-link-delete', new Set([ctx.tenantId]), false);
+      res.json({ ok: true, removed: true });
+    });
+
+    // POST centralized meeting resolution endpoint (authenticated Doctor / Patient / Admin)
+    app.post('/api/v1/telemedicine/meetings/resolve', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const teleconsultId = String(req.body?.teleconsultId || '').trim();
+      const appointmentId = String(req.body?.appointmentId || '').trim() || undefined;
+      if (!teleconsultId && !appointmentId) {
+        res.status(400).json({ code: 'ID_REQUIRED', message: 'teleconsultId or appointmentId is required.' });
+        return;
+      }
+      const tc = teleconsultId
+        ? (serverDb.teleconsultSessions || []).find((s) => s.id === teleconsultId && s.deletedAt === null)
+        : (serverDb.teleconsultSessions || []).find((s) => s.appointmentId === appointmentId && s.deletedAt === null);
+      if (!tc) {
+        res.status(404).json({ code: 'NOT_FOUND', message: 'Teleconsultation session not found.' });
+        return;
+      }
+      if (tc.hospitalId !== hospitalId) {
+        res.status(403).json({ code: 'CROSS_HOSPITAL_DENIED', message: 'Teleconsultation does not belong to this hospital.' });
+        return;
+      }
+      if (claims.isPatientPortal) {
+        const result = resolveDoctorMeeting({
+          hospitalId,
+          tenantId: claims.tenantId,
+          branchId: tc.branchId,
+          doctorId: tc.doctorId,
+          teleconsultId: tc.id,
+          appointmentId: tc.appointmentId,
+          actorRole: 'patient',
+          actorUserId: claims.sub,
+          actorName: claims.email,
+          patientId: claims.patientId,
+        });
+        res.status(result.status).json(result);
+        return;
+      }
+      const ctx = getDoctorLinkAccessContext(claims, hospitalId);
+      if (!ctx.ok) {
+        res.status(403).json({ code: 'FORBIDDEN', message: ctx.message });
+        return;
+      }
+      const actorRole = ctx.isOwnerOrAdmin ? 'admin' : ctx.isDoctor ? 'doctor' : 'reception';
+      if (actorRole === 'reception' && !ctx.canManageLinks) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Reception cannot reveal the raw doctor Google Meet link without permission. Share the secure patient join link instead.' });
+        return;
+      }
+      const result = resolveDoctorMeeting({
+        hospitalId,
+        tenantId: ctx.tenantId,
+        branchId: tc.branchId,
+        doctorId: tc.doctorId,
+        teleconsultId: tc.id,
+        appointmentId: tc.appointmentId,
+        actorRole,
+        actorUserId: claims.sub,
+        actorName: getActorName(claims),
+      });
+      res.status(result.status).json(result);
+    });
+
+    // POST doctor starts consultation & admits waiting patient (enforces no simultaneous patient overlap)
+    app.post('/api/v1/telemedicine/consultations/start', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const teleconsultId = String(req.body?.teleconsultId || '').trim();
+      const ctx = getDoctorLinkAccessContext(claims, hospitalId);
+      if (!ctx.ok) {
+        res.status(403).json({ code: 'FORBIDDEN', message: ctx.message });
+        return;
+      }
+      const tc = (serverDb.teleconsultSessions || []).find(
+        (s) => s.id === teleconsultId && s.deletedAt === null && s.tenantId === ctx.tenantId
+      );
+      if (!tc) {
+        res.status(404).json({ code: 'NOT_FOUND', message: 'Teleconsultation session not found.' });
+        return;
+      }
+      if (tc.hospitalId !== hospitalId) {
+        res.status(403).json({ code: 'CROSS_HOSPITAL_DENIED', message: 'Teleconsultation does not belong to this hospital.' });
+        return;
+      }
+      if (!ctx.isDoctor || tc.doctorId !== claims.sub) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Only the assigned doctor can start and admit the patient into this consultation.' });
+        return;
+      }
+      if (tc.status === 'cancelled' || tc.status === 'completed' || tc.status === 'no_show') {
+        res.status(410).json({ code: 'SESSION_CLOSED', message: `Cannot start a ${tc.status.replace('_', ' ')} consultation.` });
+        return;
+      }
+      if (hasOtherActiveConsultationForDoctor(ctx.tenantId, hospitalId, tc.doctorId, tc.id)) {
+        res.status(409).json({
+          code: 'PREVIOUS_CONSULTATION_ACTIVE',
+          message: 'Please complete your currently active consultation before admitting the next patient to your Google Meet room.',
+        });
+        return;
+      }
+      const ts = new Date().toISOString();
+      tc.status = 'in_consultation';
+      tc.doctorJoinedAt = tc.doctorJoinedAt || ts;
+      tc.startedAt = tc.startedAt || ts;
+      tc.meetingRoomStatus = 'ready';
+      tc.updatedAt = ts;
+      tc.version = (tc.version || 1) + 1;
+      const appt = (serverDb.appointments || []).find((a) => a.id === tc.appointmentId && a.tenantId === ctx.tenantId);
+      if (appt) {
+        appt.status = 'in_consultation';
+        appt.consultStartedAt = appt.consultStartedAt || ts;
+      }
+      appendServerAudit(
+        { userId: claims.sub, userName: getActorName(claims), actorRole: 'doctor', tenantId: ctx.tenantId, hospitalId, branchId: tc.branchId },
+        'update',
+        'telemedicine',
+        tc.id,
+        `Doctor started consultation and admitted patient for ${tc.roomCode}`
+      );
+      persistServerState('consultation-start', new Set([ctx.tenantId]), false);
+      const meeting = resolveDoctorMeeting({
+        hospitalId,
+        tenantId: ctx.tenantId,
+        branchId: tc.branchId,
+        doctorId: tc.doctorId,
+        teleconsultId: tc.id,
+        appointmentId: tc.appointmentId,
+        actorRole: 'doctor',
+        actorUserId: claims.sub,
+        actorName: getActorName(claims),
+      });
+      res.json({
+        ok: true,
+        teleconsultId: tc.id,
+        status: tc.status,
+        meeting,
       });
     });
 
@@ -4364,27 +5445,49 @@ export async function createApiApp(): Promise<express.Express> {
       const appointmentId = String(req.body?.appointmentId || teleconsultId || '').trim();
       const forceRegenerate = Boolean(req.body?.forceRegenerate);
       const rec = serverIntegrations[hospitalId]?.google;
+      const tc = teleconsultId
+        ? (serverDb.teleconsultSessions || []).find(
+            (t) => t.id === teleconsultId && t.tenantId === access.tenantId
+          )
+        : undefined;
+      if (tc && tc.hospitalId !== hospitalId) {
+        res.status(403).json({
+          code: 'CROSS_HOSPITAL_DENIED',
+          message: 'Teleconsultation session does not belong to this hospital.',
+        });
+        return;
+      }
+      const linkedAppt = (serverDb.appointments || []).find(
+        (a) => (a.id === appointmentId || (tc?.appointmentId && a.id === tc.appointmentId)) && a.tenantId === access.tenantId
+      );
+      if (linkedAppt && linkedAppt.hospitalId !== hospitalId) {
+        res.status(403).json({
+          code: 'CROSS_HOSPITAL_DENIED',
+          message: 'Appointment does not belong to this hospital.',
+        });
+        return;
+      }
+      const linkCtx = getDoctorLinkAccessContext(claims, hospitalId);
+      const targetBranchId = tc?.branchId || linkedAppt?.branchId || '';
+      if (linkCtx.ok && !linkCtx.isOwnerOrAdmin && targetBranchId && linkCtx.allowedBranchIds.size > 0 && !linkCtx.allowedBranchIds.has(targetBranchId)) {
+        res.status(403).json({
+          code: 'CROSS_BRANCH_DENIED',
+          message: 'You do not have access to generate a meeting for this branch.',
+        });
+        return;
+      }
+      const assignedDoctorId = tc?.doctorId || linkedAppt?.doctorId || String(req.body?.doctorId || '').trim();
+      const assignedBranchId = targetBranchId;
+      const doctorManualCfg = assignedDoctorId
+        ? findDoctorMeetingConfig(hospitalId, access.tenantId, assignedDoctorId, assignedBranchId)
+        : undefined;
       const envVideoDefault = (process.env.VIDEO_PROVIDER || '').trim().toLowerCase();
       const requestedProvider = String(
         req.body?.provider ||
           rec?.videoProviderMode ||
-          (['google_meet', 'jitsi', 'manual', 'webrtc_ready'].includes(envVideoDefault) ? envVideoDefault : 'jitsi')
+          (doctorManualCfg?.isActive ? 'google_meet_manual' : '') ||
+          (['google_meet_manual', 'google_meet', 'jitsi', 'manual', 'webrtc_ready'].includes(envVideoDefault) ? envVideoDefault : 'jitsi')
       ).trim() as VideoProviderType;
-
-      const tc = (serverDb.teleconsultSessions || []).find(
-        (t) => t.id === teleconsultId && t.tenantId === access.tenantId
-      );
-      if (tc && tc.hospitalId !== hospitalId) {
-        res.status(403).json({ code: 'CROSS_HOSPITAL_DENIED', message: 'Teleconsultation does not belong to this hospital.' });
-        return;
-      }
-      const linkedAppt = (serverDb.appointments || []).find(
-        (a) => (a.id === appointmentId || a.id === tc?.appointmentId) && a.tenantId === access.tenantId
-      );
-      if (linkedAppt && linkedAppt.hospitalId && linkedAppt.hospitalId !== hospitalId) {
-        res.status(403).json({ code: 'CROSS_HOSPITAL_DENIED', message: 'Appointment does not belong to this hospital.' });
-        return;
-      }
 
       // Duplicate room prevention: reuse an existing valid room for the same teleconsult & provider unless forceRegenerate is requested
       if (!forceRegenerate && requestedProvider !== 'manual' && teleconsultId) {
@@ -4398,22 +5501,43 @@ export async function createApiApp(): Promise<express.Express> {
               Date.parse(tok.expiresAt) > nowMs &&
               tok.provider === requestedProvider
           );
-        if (existingActiveTok && tc?.consultJoinUrl && tc?.meetingUrl && tc?.meetingProviderStatus === 'created') {
-          const decrypted = decryptMeetingUrl(existingActiveTok.encryptedMeetingUrl, getOtpHashSecret());
-          if (decrypted) {
+        if (existingActiveTok && tc?.consultJoinUrl && tc?.meetingProviderStatus === 'created') {
+          if (requestedProvider === 'google_meet_manual') {
             res.json({
               ok: true,
-              provider: existingActiveTok.provider,
+              provider: 'google_meet_manual',
               meetingId: tc.meetingId,
-              meetingUrl: decrypted,
-              calendarEventId: tc.calendarEventId || '',
+              meetingUrl: '',
+              maskedUrl: doctorManualCfg?.maskedUrl || '',
+              doctorMeetingConfigId: existingActiveTok.doctorMeetingConfigId,
+              calendarEventId: '',
               consultJoinUrl: tc.consultJoinUrl,
+              patientJoinUrl: `${getOriginForLinks(req) || ''}/teleconsult/patient/${tc.consultJoinUrl.split('/').pop()}`,
+              doctorJoinPath: `/teleconsult/doctor/${encodeURIComponent(teleconsultId || appointmentId)}`,
               status: 'READY',
               expiresAt: existingActiveTok.expiresAt,
               recordingDisabledByDefault: true,
               reused: true,
             });
             return;
+          }
+          if (tc?.meetingUrl) {
+            const decrypted = decryptMeetingUrl(existingActiveTok.encryptedMeetingUrl, getOtpHashSecret());
+            if (decrypted) {
+              res.json({
+                ok: true,
+                provider: existingActiveTok.provider,
+                meetingId: tc.meetingId,
+                meetingUrl: decrypted,
+                calendarEventId: tc.calendarEventId || '',
+                consultJoinUrl: tc.consultJoinUrl,
+                status: 'READY',
+                expiresAt: existingActiveTok.expiresAt,
+                recordingDisabledByDefault: true,
+                reused: true,
+              });
+              return;
+            }
           }
         }
       }
@@ -4432,12 +5556,53 @@ export async function createApiApp(): Promise<express.Express> {
         meetingId?: string;
         meetingUrl?: string;
         calendarEventId?: string;
+        doctorMeetingConfigId?: string;
         status: 'created' | 'failed' | 'not_configured';
         errorCode?: string;
         errorMessage?: string;
       };
 
-      if (requestedProvider === 'manual') {
+      if (requestedProvider === 'google_meet_manual') {
+        // Zero-API doctor-wise manual Google Meet mode: NEVER runs OAuth and NEVER falls back to hospital-wide link
+        if (!assignedDoctorId || !doctorManualCfg) {
+          result = {
+            ok: false,
+            provider: 'google_meet_manual',
+            status: 'not_configured',
+            errorCode: 'DOCTOR_MEETING_NOT_CONFIGURED',
+            errorMessage: 'Google Meet link is not configured for this doctor.',
+          };
+        } else if (!doctorManualCfg.isActive) {
+          result = {
+            ok: false,
+            provider: 'google_meet_manual',
+            status: 'not_configured',
+            errorCode: 'DOCTOR_MEETING_DISABLED',
+            errorMessage: 'Google Meet link is currently disabled for this doctor.',
+          };
+        } else {
+          const dec = decryptMeetingUrl(doctorManualCfg.meetingUrlEncrypted, getOtpHashSecret());
+          const check = dec ? validateGoogleMeetUrl(dec) : { valid: false as const, reason: 'Unable to read stored Google Meet URL.' };
+          if (!check.valid || !check.normalizedUrl) {
+            result = {
+              ok: false,
+              provider: 'google_meet_manual',
+              status: 'failed',
+              errorCode: 'INVALID_DOCTOR_MEET_URL',
+              errorMessage: check.reason || 'Configured Google Meet URL is invalid.',
+            };
+          } else {
+            result = {
+              ok: true,
+              provider: 'google_meet_manual',
+              meetingId: doctorManualCfg.id,
+              meetingUrl: check.normalizedUrl,
+              doctorMeetingConfigId: doctorManualCfg.id,
+              status: 'created',
+            };
+          }
+        }
+      } else if (requestedProvider === 'manual') {
         const check = isAllowedManualMeetingUrl(String(req.body?.manualUrl || ''), rec?.jitsiBaseUrl);
         if (!check.valid || !check.normalizedUrl) {
           res.status(400).json({ code: 'INVALID_MEETING_URL', message: check.reason || 'Invalid meeting link.' });
@@ -4477,7 +5642,7 @@ export async function createApiApp(): Promise<express.Express> {
             provider: 'google_meet',
             status: 'failed',
             errorCode: 'INVALID_OAUTH_CLIENT_ID',
-            errorMessage: 'Google OAuth Client ID is invalid (it looks like an email address). Switch Video Provider to Jitsi Meet in Admin settings to create rooms without Google OAuth.',
+            errorMessage: 'Google OAuth Client ID is invalid (it looks like an email address). Switch Video Provider to "Google Meet (Doctor-Wise Manual Links)" or Jitsi Meet in Admin settings to run without Google OAuth.',
           };
         } else {
           const liveAccessToken = String(req.headers['x-google-access-token'] || '').trim();
@@ -4497,6 +5662,7 @@ export async function createApiApp(): Promise<express.Express> {
       if (!result.ok || !result.meetingUrl) {
         if (tc) {
           tc.meetingProviderStatus = result.status === 'not_configured' ? 'not_configured' : 'failed';
+          tc.meetingRoomStatus = result.errorCode === 'DOCTOR_MEETING_DISABLED' ? 'disabled' : result.status === 'not_configured' ? 'room_pending' : 'not_configured';
           tc.meetingProviderError = result.errorMessage;
           tc.roomLastError = result.errorMessage;
           tc.roomRetryCount = (tc.roomRetryCount || 0) + 1;
@@ -4552,6 +5718,7 @@ export async function createApiApp(): Promise<express.Express> {
         slotTime,
         provider: result.provider,
         encryptedMeetingUrl: encryptedUrl,
+        doctorMeetingConfigId: result.doctorMeetingConfigId,
         recordingDisabledByDefault: true,
         expiresAt,
         createdAt: ts,
@@ -4562,10 +5729,14 @@ export async function createApiApp(): Promise<express.Express> {
       serverIntegrations[hospitalId] = hospRec;
       writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
 
+      const isManualDoctorMeet = result.provider === 'google_meet_manual';
       if (tc) {
         tc.videoProvider = result.provider;
-        tc.meetingUrl = result.meetingUrl;
+        // For reusable doctor-wise Google Meet links, NEVER persist plaintext permanent URL onto client-synced session records
+        tc.meetingUrl = isManualDoctorMeet ? undefined : result.meetingUrl;
         tc.meetingUrlEncrypted = encryptedUrl;
+        tc.doctorMeetingConfigId = result.doctorMeetingConfigId;
+        tc.meetingRoomStatus = isManualDoctorMeet ? 'waiting_for_doctor' : 'ready';
         tc.meetingId = result.meetingId;
         tc.calendarEventId = result.calendarEventId;
         tc.consultJoinUrl = consultJoinUrl;
@@ -4584,12 +5755,16 @@ export async function createApiApp(): Promise<express.Express> {
         ok: true,
         provider: result.provider,
         meetingId: result.meetingId,
-        meetingUrl: result.meetingUrl,
+        // Never leak raw permanent doctor Google Meet URL in booking/generation response
+        meetingUrl: isManualDoctorMeet ? '' : result.meetingUrl,
+        maskedUrl: isManualDoctorMeet ? maskMeetingUrl(result.meetingUrl) : undefined,
+        doctorMeetingConfigId: result.doctorMeetingConfigId,
         calendarEventId: result.calendarEventId || '',
         consultJoinUrl,
         patientJoinUrl,
         doctorJoinPath,
         status: 'READY',
+        roomStatus: isManualDoctorMeet ? 'waiting_for_doctor' : 'ready',
         expiresAt,
         recordingDisabledByDefault: true,
       });
@@ -4737,6 +5912,23 @@ export async function createApiApp(): Promise<express.Express> {
       writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
       const sessionStatus = access.tc?.status || 'booked';
       const apptStatus = access.appt?.status || (sessionStatus === 'completed' ? 'completed' : sessionStatus === 'cancelled' ? 'cancelled' : 'confirmed');
+      const isManualDoctorMeet = tok.provider === 'google_meet_manual';
+      const otherActive = isManualDoctorMeet && tok.doctorId
+        ? hasOtherActiveConsultationForDoctor(tok.tenantId, hospitalId, tok.doctorId, tok.teleconsultId)
+        : false;
+      const doctorCfg = isManualDoctorMeet && tok.doctorId
+        ? findDoctorMeetingConfig(hospitalId, tok.tenantId, tok.doctorId, tok.branchId)
+        : undefined;
+      const waitingReason = otherActive
+        ? 'previous_consultation_active'
+        : isManualDoctorMeet && (!doctorCfg || !doctorCfg.isActive)
+          ? 'doctor_link_unavailable'
+          : sessionStatus !== 'in_consultation'
+            ? 'waiting_for_doctor'
+            : undefined;
+      const meetingReadyToJoin = isManualDoctorMeet
+        ? sessionStatus === 'in_consultation' && !otherActive && Boolean(doctorCfg?.isActive)
+        : true;
       res.json({
         ok: true,
         hospital: {
@@ -4756,7 +5948,9 @@ export async function createApiApp(): Promise<express.Express> {
         sessionStatus,
         doctorJoined: Boolean(access.tc?.doctorJoinedAt || sessionStatus === 'in_consultation'),
         consultationEnded: sessionStatus === 'completed' || sessionStatus === 'cancelled',
-        waitingForDoctor: sessionStatus !== 'in_consultation',
+        waitingForDoctor: !meetingReadyToJoin,
+        waitingReason,
+        meetingReadyToJoin,
         requiresConsent: true,
         consentAccepted: Boolean(tok.consentAcceptedAt),
         recordingDisabledByDefault: tok.recordingDisabledByDefault,
@@ -4764,14 +5958,14 @@ export async function createApiApp(): Promise<express.Express> {
       });
     });
 
-    // Public Secure Join Gateway: record explicit informed consent & unlock decrypted provider URL
+    // Public Secure Join Gateway: record explicit informed consent & unlock decrypted provider URL ONLY when admission rules allow
     app.post('/api/v1/public/consult/join/:token/consent', (req, res) => {
       const found = resolveConsultJoinToken(String(req.params.token || ''));
       if (!found) {
         res.status(404).json({ code: 'INVALID_JOIN_TOKEN', message: 'Consultation join link is invalid or not found.' });
         return;
       }
-      const { tok } = found;
+      const { hospitalId, tok } = found;
       const ts = new Date().toISOString();
       const access = evaluateConsultJoinAccess(tok);
       if (!access.ok) {
@@ -4784,19 +5978,9 @@ export async function createApiApp(): Promise<express.Express> {
         res.status(400).json({ code: 'CONSENT_REQUIRED', message: 'You must accept the informed consent before joining the video consultation.' });
         return;
       }
-      const meetingUrl = decryptMeetingUrl(tok.encryptedMeetingUrl, getOtpHashSecret());
-      if (!meetingUrl) {
-        res.status(500).json({ code: 'MEETING_UNAVAILABLE', message: 'Unable to unlock the consultation room. Please ask the doctor to regenerate the link.' });
-        return;
-      }
       const viewerName = String(req.body?.viewerName || '').trim().slice(0, 80) || undefined;
       tok.consentAcceptedAt = tok.consentAcceptedAt || ts;
-      tok.auditEvents = [
-        ...(tok.auditEvents || []).slice(-49),
-        { at: ts, action: 'consent_accepted', viewerName },
-        { at: ts, action: 'join_granted', viewerName },
-      ];
-      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+
       if (access.tc) {
         access.tc.patientJoinedAt = access.tc.patientJoinedAt || ts;
         if (access.tc.status === 'booked') {
@@ -4806,9 +5990,99 @@ export async function createApiApp(): Promise<express.Express> {
         access.tc.version = (access.tc.version || 1) + 1;
         persistServerState('patient-join', new Set([tok.tenantId]), false);
       }
+
+      // Strict admission gate for reusable doctor-wise Google Meet links:
+      // NEVER release the external Google Meet URL until the assigned doctor explicitly starts this consultation
+      // AND no other patient is currently in consultation with the same doctor.
+      if (tok.provider === 'google_meet_manual') {
+        const currentCfg = tok.doctorId
+          ? findDoctorMeetingConfig(hospitalId, tok.tenantId, tok.doctorId, tok.branchId)
+          : undefined;
+        if (!currentCfg || !currentCfg.isActive) {
+          tok.auditEvents = [...(tok.auditEvents || []).slice(-49), { at: ts, action: 'lookup_denied', reason: 'doctor_link_unavailable', viewerName }];
+          writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+          res.status(422).json({
+            code: 'DOCTOR_MEETING_UNAVAILABLE',
+            message: 'The doctor video consultation link is currently unavailable. Please contact hospital reception.',
+          });
+          return;
+        }
+        const otherActive = tok.doctorId
+          ? hasOtherActiveConsultationForDoctor(tok.tenantId, hospitalId, tok.doctorId, tok.teleconsultId)
+          : false;
+        if (otherActive) {
+          tok.auditEvents = [...(tok.auditEvents || []).slice(-49), { at: ts, action: 'consent_accepted', viewerName }];
+          writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+          res.json({
+            ok: true,
+            provider: 'google_meet_manual',
+            meetingReleased: false,
+            waitingForDoctor: true,
+            waitingReason: 'previous_consultation_active',
+            message: 'You are in the HMS virtual waiting room. The doctor is finishing another consultation — your link will unlock once admitted.',
+            recordingDisabledByDefault: true,
+          });
+          return;
+        }
+        if (access.tc && access.tc.status !== 'in_consultation') {
+          tok.auditEvents = [...(tok.auditEvents || []).slice(-49), { at: ts, action: 'consent_accepted', viewerName }];
+          writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+          res.json({
+            ok: true,
+            provider: 'google_meet_manual',
+            meetingReleased: false,
+            waitingForDoctor: true,
+            waitingReason: 'waiting_for_doctor',
+            message: 'Consent recorded. Please stay in the HMS virtual waiting room until your doctor starts the consultation and admits you.',
+            recordingDisabledByDefault: true,
+          });
+          return;
+        }
+        const decryptedLatest = decryptMeetingUrl(currentCfg.meetingUrlEncrypted, getOtpHashSecret());
+        if (!decryptedLatest) {
+          res.status(500).json({ code: 'MEETING_UNAVAILABLE', message: 'Unable to unlock the consultation room. Please contact reception.' });
+          return;
+        }
+        tok.auditEvents = [
+          ...(tok.auditEvents || []).slice(-49),
+          { at: ts, action: 'consent_accepted', viewerName },
+          { at: ts, action: 'join_granted', viewerName },
+        ];
+        writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+        appendServerAudit(
+          { userId: tok.patientId || 'guest', userName: viewerName || tok.patientName || 'Patient', actorRole: 'patient', tenantId: tok.tenantId, hospitalId, branchId: tok.branchId },
+          'update',
+          'telemedicine',
+          tok.teleconsultId,
+          `Patient access authorized to Google Meet room (${currentCfg.maskedUrl})`
+        );
+        res.json({
+          ok: true,
+          provider: 'google_meet_manual',
+          meetingReleased: true,
+          waitingForDoctor: false,
+          meetingUrl: decryptedLatest,
+          recordingDisabledByDefault: true,
+        });
+        return;
+      }
+
+      const meetingUrl = decryptMeetingUrl(tok.encryptedMeetingUrl, getOtpHashSecret());
+      if (!meetingUrl) {
+        res.status(500).json({ code: 'MEETING_UNAVAILABLE', message: 'Unable to unlock the consultation room. Please ask the doctor to regenerate the link.' });
+        return;
+      }
+      tok.auditEvents = [
+        ...(tok.auditEvents || []).slice(-49),
+        { at: ts, action: 'consent_accepted', viewerName },
+        { at: ts, action: 'join_granted', viewerName },
+      ];
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
       res.json({
         ok: true,
         provider: tok.provider,
+        meetingReleased: true,
+        waitingForDoctor: false,
         meetingUrl,
         recordingDisabledByDefault: true,
       });

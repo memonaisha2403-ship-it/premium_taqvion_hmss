@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../api';
 import { integrationsClient } from '../../api/integrationsClient';
+import { doctorMeetingLinksClient } from '../../api/doctorMeetingLinksClient';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import type { LanguageCode } from '../../types/auth';
@@ -55,6 +56,8 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
   const [tick, setTick] = useState(0);
   const [consentLang, setConsentLang] = useState<LanguageCode>('en');
   const [consentChecked, setConsentChecked] = useState(false);
+  const [doctorManualUrl, setDoctorManualUrl] = useState<string | null>(null);
+  const [manualResolveBusy, setManualResolveBusy] = useState(false);
 
   // Doctor identity confirmation inputs
   const [idName, setIdName] = useState('');
@@ -560,9 +563,153 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
           </div>
         </div>
 
-        {/* Multi-Provider Video Action Bar (Jitsi Meet / Google Meet / Manual Verified Link) */}
+        {/* Multi-Provider Video Action Bar (Doctor-Wise Google Meet / Jitsi Meet / Calendar Meet / Manual Link) */}
         <div className="rounded-lg border border-blue-200 bg-blue-50/70 px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
-          {tc.meetingUrl && tc.meetingProviderStatus === 'created' ? (
+          {tc.videoProvider === 'google_meet_manual' ? (
+            <div className="w-full space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex items-center gap-2 flex-wrap">
+                  <StatusChip
+                    tone={tc.status === 'in_consultation' ? 'green' : tc.meetingRoomStatus === 'room_pending' ? 'amber' : 'blue'}
+                    label={
+                      tc.status === 'in_consultation'
+                        ? 'Consultation Active'
+                        : tc.meetingRoomStatus === 'room_pending'
+                          ? 'Room Pending'
+                          : 'Waiting Room Gate Active'
+                    }
+                  />
+                  <span className="font-bold text-blue-950">Google Meet (Doctor-Wise Personal Room)</span>
+                  <span className="text-[11px] text-slate-600">No Google API required · Keep Host Controls ON</span>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {participantRole === 'doctor' ? (
+                  <>
+                    {(tc.status === 'booked' || tc.status === 'patient_waiting') && (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        isLoading={manualResolveBusy}
+                        onClick={async () => {
+                          setManualResolveBusy(true);
+                          try {
+                            const out = await doctorMeetingLinksClient.startConsultation({
+                              hospitalId: tc.hospitalId,
+                              teleconsultId: tc.id,
+                            });
+                            if (out.meeting?.meetingUrl) setDoctorManualUrl(out.meeting.meetingUrl);
+                            pushToast({ variant: 'success', title: 'Consultation started & patient admitted' });
+                            onRefresh();
+                          } catch (err) {
+                            pushToast({ variant: 'error', title: 'Cannot start consultation', message: err instanceof Error ? err.message : '' });
+                          } finally {
+                            setManualResolveBusy(false);
+                          }
+                        }}
+                      >
+                        Start Consultation &amp; Admit
+                      </Button>
+                    )}
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      isLoading={manualResolveBusy}
+                      leftIcon={<ExternalLink className="h-3.5 w-3.5" />}
+                      onClick={async () => {
+                        setManualResolveBusy(true);
+                        try {
+                          const res = await doctorMeetingLinksClient.resolveAppointmentMeeting({
+                            hospitalId: tc.hospitalId,
+                            teleconsultId: tc.id,
+                          });
+                          if (res.ok && res.meetingUrl) {
+                            setDoctorManualUrl(res.meetingUrl);
+                          } else {
+                            pushToast({ variant: 'warning', title: 'Google Meet unavailable', message: res.message });
+                          }
+                        } catch (err) {
+                          pushToast({ variant: 'error', title: 'Access denied', message: err instanceof Error ? err.message : '' });
+                        } finally {
+                          setManualResolveBusy(false);
+                        }
+                      }}
+                    >
+                      Open My Google Meet
+                    </Button>
+                    {doctorManualUrl && (
+                      <a
+                        href={doctorManualUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        Launch Room Now
+                      </a>
+                    )}
+                    {tc.consultJoinUrl && (
+                      <>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          leftIcon={<Copy className="h-3.5 w-3.5" />}
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(tc.consultJoinUrl!);
+                            pushToast({ variant: 'info', title: 'Secure patient join link copied' });
+                          }}
+                        >
+                          Copy Patient Join Link
+                        </Button>
+                        <a
+                          href={buildWhatsAppShareUrl(
+                            tc.patientMobile,
+                            buildVideoConsultWhatsAppMessage({
+                              patientName: tc.patientName,
+                              doctorName: tc.doctorName,
+                              appointmentDate: tc.scheduledDate,
+                              slotTime: tc.slotTime,
+                              joinUrl: tc.consultJoinUrl,
+                              roomCode: tc.roomCode,
+                            })
+                          )}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-600 bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
+                        >
+                          <MessageSquare className="h-3.5 w-3.5" />
+                          Send on WhatsApp
+                        </a>
+                      </>
+                    )}
+                    {tc.status !== 'completed' && tc.status !== 'cancelled' && (
+                      <Button variant="primary" size="sm" onClick={() => handleOutcome('completed')}>
+                        Complete Consultation
+                      </Button>
+                    )}
+                  </>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {tc.consultJoinUrl ? (
+                      <a
+                        href={tc.consultJoinUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#020B2D] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0F1D4A]"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        Open HMS Waiting Room
+                      </a>
+                    ) : (
+                      <span className="text-[11px] font-semibold text-amber-800">
+                        Waiting room link is being prepared by reception.
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : tc.meetingUrl && tc.meetingProviderStatus === 'created' ? (
             <div className="w-full space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0 flex items-center gap-2 flex-wrap">

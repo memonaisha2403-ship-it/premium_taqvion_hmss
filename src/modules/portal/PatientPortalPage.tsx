@@ -595,15 +595,19 @@ export function PatientPortalPage() {
             ) : (
               <div className="space-y-2.5">
                 {myTeleSessions.map((tc) => {
+                  const isManualDoctorMeet = tc.videoProvider === 'google_meet_manual';
                   const providerLabel =
-                    tc.videoProvider === 'jitsi'
-                      ? 'Jitsi Meet'
-                      : tc.videoProvider === 'manual'
-                        ? 'Verified Link'
-                        : tc.videoProvider === 'google_meet'
-                          ? 'Google Meet'
+                    tc.videoProvider === 'google_meet_manual' || tc.videoProvider === 'google_meet'
+                      ? 'Google Meet'
+                      : tc.videoProvider === 'jitsi'
+                        ? 'Jitsi Meet'
+                        : tc.videoProvider === 'manual'
+                          ? 'Verified Link'
                           : 'Pending Setup';
-                  const isReady = Boolean(tc.meetingUrl && tc.meetingProviderStatus === 'created');
+                  const isReady = isManualDoctorMeet
+                    ? Boolean(tc.consultJoinUrl && tc.status === 'in_consultation')
+                    : Boolean(tc.meetingUrl && tc.meetingProviderStatus === 'created');
+                  const hasWaitingLink = isManualDoctorMeet && Boolean(tc.consultJoinUrl);
                   return (
                     <div key={tc.id} className="rounded-lg border border-slate-200 p-3 flex flex-wrap items-center justify-between gap-3">
                       <div>
@@ -613,18 +617,38 @@ export function PatientPortalPage() {
                         <div className="text-xs text-slate-600">
                           {tc.departmentName} · {providerLabel} · Fee {formatINR(tc.feePaise)} ({tc.paymentStatus.toUpperCase()}) · {tc.chiefComplaint}
                         </div>
-                        {(tc.status === 'booked' || tc.status === 'patient_waiting') && (
+                        {(tc.status === 'booked' || tc.status === 'patient_waiting' || tc.status === 'in_consultation') && (
                           <div className="text-[11px] text-amber-800 mt-0.5">
                             {isReady
-                              ? 'Meeting link is READY — accept informed consent to join when waiting for the doctor.'
-                              : 'Waiting for doctor to prepare the video consultation room.'}
+                              ? 'Your doctor is ready — click Join Online Consultation to enter.'
+                              : hasWaitingLink
+                                ? 'In waiting queue — click Join Online Consultation to open the HMS Virtual Waiting Room.'
+                                : tc.meetingRoomStatus === 'room_pending'
+                                  ? 'Online room setup is pending. Please contact reception for assistance.'
+                                  : 'Waiting for doctor to prepare the video consultation room.'}
                           </div>
                         )}
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
                         <StatusChip
-                          tone={tc.status === 'completed' ? 'green' : tc.status === 'cancelled' ? 'red' : isReady ? 'green' : 'amber'}
-                          label={tc.status === 'completed' || tc.status === 'cancelled' ? tc.status : isReady ? 'READY' : 'Waiting'}
+                          tone={
+                            tc.status === 'completed'
+                              ? 'green'
+                              : tc.status === 'cancelled'
+                                ? 'red'
+                                : isReady
+                                  ? 'green'
+                                  : 'amber'
+                          }
+                          label={
+                            tc.status === 'completed' || tc.status === 'cancelled'
+                              ? tc.status
+                              : isReady
+                                ? 'Doctor Ready'
+                                : tc.meetingRoomStatus === 'room_pending'
+                                  ? 'Room Pending'
+                                  : 'Waiting Room'
+                          }
                         />
                         {tc.paymentStatus === 'pending' && tc.status !== 'cancelled' && (
                           <Button variant="outline" size="sm" onClick={() => handlePayTeleUpi(tc.id)}>
@@ -632,14 +656,26 @@ export function PatientPortalPage() {
                           </Button>
                         )}
                         {(tc.status === 'booked' || tc.status === 'patient_waiting' || tc.status === 'in_consultation') && (
-                          <Button
-                            variant="primary"
-                            size="sm"
-                            leftIcon={<Video className="h-3.5 w-3.5" />}
-                            onClick={() => setActiveTeleRoomId(tc.id)}
-                          >
-                            {tc.preConsultConsent ? 'Join Video Call' : 'Consent & Join'}
-                          </Button>
+                          isManualDoctorMeet && tc.consultJoinUrl ? (
+                            <a
+                              href={tc.consultJoinUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-[#020B2D] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0b1b54]"
+                            >
+                              <Video className="h-3.5 w-3.5" />
+                              Join Online Consultation
+                            </a>
+                          ) : (
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              leftIcon={<Video className="h-3.5 w-3.5" />}
+                              onClick={() => setActiveTeleRoomId(tc.id)}
+                            >
+                              {tc.preConsultConsent ? 'Join Video Call' : 'Consent & Join'}
+                            </Button>
+                          )
                         )}
                       </div>
                     </div>

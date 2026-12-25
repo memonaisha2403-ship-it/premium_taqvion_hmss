@@ -1,6 +1,13 @@
 import crypto from 'node:crypto';
+import {
+  maskMeetingUrl,
+  validateGoogleMeetUrl,
+  type GoogleMeetValidationResult,
+} from '../src/utils/googleMeetValidation';
 
-export type VideoProviderType = 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
+export { maskMeetingUrl, validateGoogleMeetUrl, type GoogleMeetValidationResult };
+
+export type VideoProviderType = 'google_meet_manual' | 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
 
 export interface VideoMeetingResult {
   ok: boolean;
@@ -68,6 +75,14 @@ export function decryptMeetingUrl(cipherText: string, serverSecret: string): str
 /** Cryptographically secure opaque token for /consult/join/:token URLs (never sequential IDs). */
 export function generateOpaqueConsultToken(): string {
   return crypto.randomBytes(24).toString('base64url');
+}
+
+/** Deterministic keyed HMAC hash of normalized meeting URL for duplicate detection without decrypting or exposing URLs. */
+export function hashMeetingUrlForUniqueness(normalizedUrl: string, serverSecret: string): string {
+  return crypto
+    .createHmac('sha256', `taqvion-url-uniq:${serverSecret}`)
+    .update(normalizedUrl.trim().toLowerCase(), 'utf8')
+    .digest('hex');
 }
 
 export function normalizeJitsiBaseUrl(raw?: string): string {

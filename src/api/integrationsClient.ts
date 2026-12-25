@@ -87,7 +87,7 @@ export const integrationsClient = {
     jitsiBaseUrl?: string;
     jitsiRecordingDisabled?: boolean;
     jitsiLiveStreamingDisabled?: boolean;
-    videoProviderMode?: 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
+    videoProviderMode?: 'google_meet_manual' | 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
     disconnect?: boolean;
   }): Promise<HospitalIntegrationPublicConfig> {
     const res = await fetch('/api/v1/integrations/google', {
@@ -100,11 +100,11 @@ export const integrationsClient = {
 
   async testVideoConfig(input: {
     hospitalId: string;
-    provider?: 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
+    provider?: 'google_meet_manual' | 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
     jitsiBaseUrl?: string;
   }): Promise<{
     ok: boolean;
-    provider: 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
+    provider: 'google_meet_manual' | 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
     status: 'ready' | 'not_configured' | 'future';
     message: string;
     checkedUrl?: string;
@@ -128,11 +128,13 @@ export const integrationsClient = {
     slotTime: string;
     appointmentCode: string;
     appointmentStatus?: string;
-    provider: 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
+    provider: 'google_meet_manual' | 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
     sessionStatus: string;
     doctorJoined?: boolean;
     consultationEnded?: boolean;
     waitingForDoctor: boolean;
+    waitingReason?: string;
+    meetingReadyToJoin?: boolean;
     requiresConsent: boolean;
     consentAccepted: boolean;
     recordingDisabledByDefault: boolean;
@@ -150,8 +152,12 @@ export const integrationsClient = {
     viewerName?: string;
   }): Promise<{
     ok: boolean;
-    provider: 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
-    meetingUrl: string;
+    provider: 'google_meet_manual' | 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
+    meetingUrl?: string;
+    meetingReleased?: boolean;
+    waitingForDoctor?: boolean;
+    waitingReason?: string;
+    message?: string;
     recordingDisabledByDefault: boolean;
   }> {
     const res = await fetch(`/api/v1/public/consult/join/${encodeURIComponent(input.token)}/consent`, {
@@ -169,7 +175,7 @@ export const integrationsClient = {
     hospitalId: string;
     teleconsultId: string;
     appointmentId?: string;
-    provider?: 'google_meet' | 'jitsi' | 'manual';
+    provider?: 'google_meet_manual' | 'google_meet' | 'jitsi' | 'manual';
     manualUrl?: string;
     forceRegenerate?: boolean;
     summary: string;
@@ -179,9 +185,12 @@ export const integrationsClient = {
     attendeeEmails?: string[];
   }): Promise<{
     ok: boolean;
-    provider: 'google_meet' | 'jitsi' | 'manual';
+    provider: 'google_meet_manual' | 'google_meet' | 'jitsi' | 'manual';
     meetingId?: string;
     meetingUrl: string;
+    maskedUrl?: string;
+    doctorMeetingConfigId?: string;
+    roomStatus?: string;
     calendarEventId?: string;
     consultJoinUrl?: string;
     patientJoinUrl?: string;
@@ -198,9 +207,12 @@ export const integrationsClient = {
     });
     const out = await readJsonOrThrow<{
       ok: boolean;
-      provider: 'google_meet' | 'jitsi' | 'manual';
+      provider: 'google_meet_manual' | 'google_meet' | 'jitsi' | 'manual';
       meetingId?: string;
       meetingUrl: string;
+      maskedUrl?: string;
+      doctorMeetingConfigId?: string;
+      roomStatus?: string;
       calendarEventId?: string;
       consultJoinUrl?: string;
       patientJoinUrl?: string;
@@ -215,7 +227,9 @@ export const integrationsClient = {
       const tc = db.teleconsultSessions.find((s) => s.id === input.teleconsultId);
       if (tc) {
         tc.videoProvider = out.provider;
-        tc.meetingUrl = out.meetingUrl;
+        tc.meetingUrl = out.provider === 'google_meet_manual' ? undefined : (out.meetingUrl || undefined);
+        if (out.doctorMeetingConfigId) tc.doctorMeetingConfigId = out.doctorMeetingConfigId;
+        if (out.roomStatus) tc.meetingRoomStatus = out.roomStatus as typeof tc.meetingRoomStatus;
         tc.meetingId = out.meetingId;
         tc.calendarEventId = out.calendarEventId;
         tc.consultJoinUrl = out.consultJoinUrl;
