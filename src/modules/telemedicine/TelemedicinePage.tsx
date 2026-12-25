@@ -7,6 +7,7 @@ import {
   Clock,
   CreditCard,
   ExternalLink,
+  MessageSquare,
   PauseCircle,
   PlayCircle,
   Plus,
@@ -27,6 +28,7 @@ import type { DayOfWeek, ScheduleSession } from '../../types/opd';
 import type { DrugScheduleClass } from '../../types/pharmacy';
 import type { TeleconsultSchedule } from '../../types/telemedicine';
 import { formatINR, formatISTDateTime } from '../../utils/format';
+import { buildVideoConsultWhatsAppMessage, buildWhatsAppShareUrl } from '../../utils/whatsappLink';
 import { HospitalBrandMark } from '../../components/common/HospitalBrandMark';
 import { Button, ErrorState, Input, Modal, Select, StatusChip } from '../../components/ui';
 import { TelemedicineRoomModal } from './TelemedicineRoomModal';
@@ -554,15 +556,36 @@ export function TelemedicinePage() {
                             </span>
                             {tc.durationMinutes ? <span>Duration: {tc.durationMinutes}m</span> : null}
                             {tc.meetingUrl && tc.meetingProviderStatus === 'created' && (
-                              <a
-                                href={tc.meetingUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:underline"
-                              >
-                                <ExternalLink className="h-3 w-3" />
-                                Join Video Call
-                              </a>
+                              <>
+                                <a
+                                  href={tc.meetingUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:underline"
+                                >
+                                  <ExternalLink className="h-3 w-3" />
+                                  Join Video Call
+                                </a>
+                                <a
+                                  href={buildWhatsAppShareUrl(
+                                    tc.patientMobile,
+                                    buildVideoConsultWhatsAppMessage({
+                                      patientName: tc.patientName,
+                                      doctorName: tc.doctorName,
+                                      appointmentDate: tc.scheduledDate,
+                                      slotTime: tc.slotTime,
+                                      joinUrl: tc.consultJoinUrl || tc.meetingUrl,
+                                      roomCode: tc.roomCode,
+                                    })
+                                  )}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 font-semibold text-emerald-700 hover:underline"
+                                >
+                                  <MessageSquare className="h-3 w-3" />
+                                  Send on WhatsApp
+                                </a>
+                              </>
                             )}
                           </div>
                         </div>

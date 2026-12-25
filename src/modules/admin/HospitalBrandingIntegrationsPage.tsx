@@ -24,6 +24,7 @@ import type {
 } from '../../types/integrations';
 import type { LetterheadConfig } from '../../types/tenant';
 import { isSafeImageUrl } from '../../components/common/HospitalBrandMark';
+import { buildAppointmentWhatsAppMessage, buildWhatsAppShareUrl } from '../../utils/whatsappLink';
 import { Button, EmptyState, Input, Select, StatusChip } from '../../components/ui';
 
 type SettingsTab = 'branding' | 'whatsapp' | 'google';
@@ -119,6 +120,12 @@ export function HospitalBrandingIntegrationsPage() {
   const [anyTemplate, setAnyTemplate] = useState<WhatsAppTemplateKey>('appointment_confirmation');
   const [anyConsent, setAnyConsent] = useState(false);
   const [sendingAny, setSendingAny] = useState(false);
+
+  // Simple Manual WhatsApp Share (no API required)
+  const [manualWaPhone, setManualWaPhone] = useState('');
+  const [manualWaName, setManualWaName] = useState('');
+  const [manualWaText, setManualWaText] = useState('Your appointment is confirmed. Please contact reception for any help.');
+  const [showAdvancedWaApi, setShowAdvancedWaApi] = useState(false);
 
   // Video Provider & Google Meet state
   const [gEmail, setGEmail] = useState('');
@@ -613,10 +620,97 @@ export function HospitalBrandingIntegrationsPage() {
       {/* WHATSAPP TAB */}
       {tab === 'whatsapp' && (
         <div className="space-y-6">
+          {/* SIMPLE MANUAL WHATSAPP SHARE (NO API REQUIRED) */}
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-bold text-[#020B2D]">Simple Manual WhatsApp Share (No API Required)</h2>
+                <p className="text-xs text-slate-700">
+                  Opens WhatsApp / WhatsApp Web directly with your pre-filled message. No Meta Business API, tokens, or template approvals needed.
+                </p>
+              </div>
+              <StatusChip tone="green" label="Ready to Use" />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Input
+                label="WhatsApp Mobile Number (optional)"
+                value={manualWaPhone}
+                onChange={(e) => setManualWaPhone(e.target.value)}
+                placeholder="e.g., 9876543210 (leave blank to pick contact)"
+              />
+              <Input
+                label="Recipient Name (optional)"
+                value={manualWaName}
+                onChange={(e) => setManualWaName(e.target.value)}
+                placeholder="Patient, Doctor, or Guest name"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="block text-xs font-semibold text-slate-700">Message Text (do not include diagnosis or prescription details)</label>
+              <textarea
+                rows={3}
+                value={manualWaText}
+                onChange={(e) => setManualWaText(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#020B2D] focus:outline-none"
+                placeholder="Type your appointment or video consultation message..."
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <a
+                href={buildWhatsAppShareUrl(
+                  manualWaPhone,
+                  buildAppointmentWhatsAppMessage({
+                    hospitalName: hospital.name,
+                    hospitalPhone: hospital.phone,
+                    recipientName: manualWaName,
+                    customText: manualWaText,
+                  })
+                )}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-4 py-2 text-xs font-semibold text-white transition-colors"
+              >
+                <MessageSquare className="h-4 w-4" />
+                Open in WhatsApp
+              </a>
+              <Button
+                variant="outline"
+                size="sm"
+                leftIcon={<Copy className="h-3.5 w-3.5" />}
+                onClick={() => {
+                  const msg = buildAppointmentWhatsAppMessage({
+                    hospitalName: hospital.name,
+                    hospitalPhone: hospital.phone,
+                    recipientName: manualWaName,
+                    customText: manualWaText,
+                  });
+                  void navigator.clipboard?.writeText(msg);
+                  pushToast({ variant: 'info', title: 'Message copied' });
+                }}
+              >
+                Copy Message
+              </Button>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-5 py-3">
+            <div className="text-xs text-slate-700">
+              <strong className="text-[#020B2D]">Optional: Automatic WhatsApp Business Cloud API</strong> — only needed if you want automatic server-side messages without clicking Send.
+            </div>
+            <Button variant="outline" size="sm" onClick={() => setShowAdvancedWaApi((v) => !v)}>
+              {showAdvancedWaApi ? 'Hide API Settings' : 'Show API Settings'}
+            </Button>
+          </div>
+
+          {showAdvancedWaApi && (
+          <>
           <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 className="text-sm font-bold text-[#020B2D]">Official WhatsApp Business Cloud API</h2>
+                <h2 className="text-sm font-bold text-[#020B2D]">Official WhatsApp Business Cloud API (Optional)</h2>
                 <p className="text-xs text-slate-600">
                   API tokens are stored strictly on the backend server and never exposed to browsers.
                 </p>
@@ -823,6 +917,8 @@ export function HospitalBrandingIntegrationsPage() {
               </div>
             )}
           </div>
+          </>
+          )}
         </div>
       )}
 

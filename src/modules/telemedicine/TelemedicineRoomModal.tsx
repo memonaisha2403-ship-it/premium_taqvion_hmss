@@ -32,6 +32,7 @@ import {
   type TelemedicineVideoProvider,
 } from '../../telemedicine';
 import { formatINR, formatISTDateTime } from '../../utils/format';
+import { buildVideoConsultWhatsAppMessage, buildWhatsAppShareUrl } from '../../utils/whatsappLink';
 import { Button, Input, Modal, Select, StatusChip } from '../../components/ui';
 import { HospitalBrandMark } from '../../components/common/HospitalBrandMark';
 import { PatientBanner } from '../../components/clinical/PatientBanner';
@@ -426,39 +427,8 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
             : provider === 'manual'
               ? 'Manual meeting link attached (READY)'
               : 'Google Meet link generated (READY)',
-        message: 'Saved to HMS with opaque patient join link. Recording disabled by default.',
+        message: 'Click "Send on WhatsApp" or "Copy Patient Join Link" to share with the patient.',
       });
-      try {
-        const waRes = await integrationsClient.notifyAppointmentEvent(session, {
-          templateKey: 'join_teleconsultation',
-          hospitalId: tc.hospitalId,
-          branchId: tc.branchId,
-          appointmentId: tc.appointmentId,
-          teleconsultId: tc.id,
-          patientName: tc.patientName,
-          patientPhone: tc.patientMobile,
-          doctorName: tc.doctorName,
-          appointmentDate: tc.scheduledDate,
-          slotTime: tc.slotTime,
-          appointmentType: 'teleconsultation',
-          meetingUrl: res.consultJoinUrl || res.meetingUrl,
-          notifyDoctor: true,
-        });
-        const anyFailed = (waRes?.logs || []).some((l) => l.status === 'failed' || l.status === 'queued');
-        if (anyFailed || (waRes?.logs || []).length === 0) {
-          pushToast({
-            variant: 'warning',
-            title: 'WhatsApp configuration required',
-            message: 'Use "Copy Patient Join Link" to share the secure link manually.',
-          });
-        }
-      } catch {
-        pushToast({
-          variant: 'warning',
-          title: 'WhatsApp not configured',
-          message: 'Room is READY. Use "Copy Patient Join Link" to share it with the patient.',
-        });
-      }
       localRefresh();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to create video meeting.';
@@ -639,46 +609,25 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
                 </Button>
                 {participantRole === 'doctor' && (
                   <>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      leftIcon={<MessageSquare className="h-3.5 w-3.5" />}
-                      onClick={async () => {
-                        try {
-                          const waRes = await integrationsClient.notifyAppointmentEvent(session, {
-                            templateKey: 'join_teleconsultation',
-                            hospitalId: tc.hospitalId,
-                            branchId: tc.branchId,
-                            appointmentId: tc.appointmentId,
-                            teleconsultId: tc.id,
-                            patientName: tc.patientName,
-                            patientPhone: tc.patientMobile,
-                            doctorName: tc.doctorName,
-                            appointmentDate: tc.scheduledDate,
-                            slotTime: tc.slotTime,
-                            appointmentType: 'teleconsultation',
-                            meetingUrl: tc.consultJoinUrl || tc.meetingUrl,
-                            notifyDoctor: true,
-                          });
-                          const anySent = (waRes?.logs || []).some((l) => l.status === 'sent' || l.status === 'delivered' || l.status === 'read');
-                          pushToast({
-                            variant: anySent ? 'success' : 'warning',
-                            title: anySent ? 'Patient join link sent on WhatsApp' : 'WhatsApp configuration required',
-                            message: anySent
-                              ? 'WhatsApp accepted the consultation notification.'
-                              : 'Configure WhatsApp Cloud API in Branding & Integrations, or use Copy Patient Join Link.',
-                          });
-                        } catch {
-                          pushToast({
-                            variant: 'warning',
-                            title: 'WhatsApp configuration required',
-                            message: 'Use Copy Patient Join Link to share the link with the patient.',
-                          });
-                        }
-                      }}
+                    <a
+                      href={buildWhatsAppShareUrl(
+                        tc.patientMobile,
+                        buildVideoConsultWhatsAppMessage({
+                          patientName: tc.patientName,
+                          doctorName: tc.doctorName,
+                          appointmentDate: tc.scheduledDate,
+                          slotTime: tc.slotTime,
+                          joinUrl: tc.consultJoinUrl || tc.meetingUrl!,
+                          roomCode: tc.roomCode,
+                        })
+                      )}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-600 bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
                     >
-                      Send Patient Join Link on WhatsApp
-                    </Button>
+                      <MessageSquare className="h-3.5 w-3.5" />
+                      Send on WhatsApp
+                    </a>
                     <Button
                       variant="outline"
                       size="sm"
