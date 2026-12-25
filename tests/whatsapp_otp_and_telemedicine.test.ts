@@ -906,7 +906,7 @@ test('Integration: Full Patient WhatsApp OTP flow, Meta webhook HMAC, video meet
       const sentParams = capturedWaPayload?.template?.components?.[0]?.parameters ?? [];
       assert.equal(sentParams.length, 8, 'All 8 template parameters including join URL and hospital name must be sent');
       assert.equal(sentParams[6]?.text, longJoinUrl, 'Join URL must not be truncated at 120 chars');
-      assert.equal(sentParams[7]?.text, 'ArogyaCare Hospital');
+      assert.equal(sentParams[7]?.text, 'Arogya Multispecialty Hospital');
 
       // Idempotency: repeat send deduplicates without extra Meta API call
       const sendDup = await jsonPost(
@@ -979,6 +979,232 @@ test('Integration: Full Patient WhatsApp OTP flow, Meta webhook HMAC, video meet
       { Authorization: `Bearer ${receptionToken}` }
     );
     assert.equal(statusCross.status, 403);
+
+    // 13c. Reception Least-Privilege RBAC, Operational Config Projection, Duplicate Room Prevention & Failed Room Retry
+    const recRole = receptionLogin.data.role as { permissions?: string[] } | undefined;
+    assert.equal(
+      Boolean(recRole?.permissions?.includes('hospitals.view')),
+      false,
+      'Reception must NOT be granted hospitals.view'
+    );
+
+    // Reception gets operational config without admin secrets/identifiers
+    const recCfgRes = await jsonGet('/api/v1/integrations/config?hospitalId=hosp-arogya-1', {
+      Authorization: `Bearer ${receptionToken}`,
+    });
+    assert.equal(recCfgRes.status, 200);
+    const recWa = recCfgRes.data.whatsapp as Record<string, unknown>;
+    const recGoogle = recCfgRes.data.google as Record<string, unknown>;
+    assert.equal(recWa.configured, true);
+    assert.equal(recWa.phoneNumberId, '');
+    assert.equal(recWa.businessAccountId, '');
+    assert.equal(recWa.tokenLast4, '');
+    assert.equal(recWa.hasAccessToken, false);
+    assert.equal(recWa.webhookVerifyTokenSet, false);
+    assert.equal(recWa.hasAppSecret, false);
+    assert.equal(recGoogle.accountEmail, '');
+    assert.equal(recGoogle.videoProviderMode, 'jitsi');
+
+    // Reception CANNOT call admin-only /api/v1/migration/import (root cause of pending cloud sync)
+    const recMigration = await jsonPost(
+      '/api/v1/migration/import',
+      { db: docSnap.data.db },
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(recMigration.status, 403);
+
+    // Reception syncs a newly booked teleconsult session via staff-scoped /api/v1/state/sync
+    const recSnap = await jsonGet('/api/v1/state/snapshot', { Authorization: `Bearer ${receptionToken}` });
+    assert.equal(recSnap.status, 200);
+    const recDbPayload = recSnap.data.db as {
+      teleconsultSessions: Array<Record<string, unknown>>;
+    };
+    const baseTc = recDbPayload.teleconsultSessions[0];
+    const newTcId = 'tc-rec-test-001';
+    if (baseTc) {
+      recDbPayload.teleconsultSessions.push({
+        ...baseTc,
+        id: newTcId,
+        roomCode: 'TC-REC01',
+        meetingUrl: undefined,
+        meetingUrlEncrypted: undefined,
+        consultJoinUrl: undefined,
+        meetingProviderStatus: undefined,
+        updatedAt: new Date().toISOString(),
+        version: 1,
+      });
+    }
+    const recSyncRes = await jsonPost(
+      '/api/v1/state/sync',
+      { clientMutationId: 'mut-rec-sync-001', baseRevision: Number(recSnap.data.revision) || 0, db: recDbPayload },
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(recSyncRes.status, 200);
+
+    // Reception generates room (READY)
+    const recRoom1 = await jsonPost(
+      '/api/v1/telemedicine/meeting/generate',
+      {
+        hospitalId: 'hosp-arogya-1',
+        teleconsultId: newTcId,
+        appointmentId: 'apt-rec-001',
+        summary: 'Reception Video Consult',
+        startIso: new Date().toISOString(),
+      },
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(recRoom1.status, 200);
+    assert.equal(recRoom1.data.status, 'READY');
+    assert.equal(recRoom1.data.provider, 'jitsi');
+    assert.match(String(recRoom1.data.consultJoinUrl), /\/consult\/join\/[A-Za-z0-9_-]{20,}$/);
+
+    // Duplicate room prevention: second call returns exact same active room & link
+    const recRoom2 = await jsonPost(
+      '/api/v1/telemedicine/meeting/generate',
+      {
+        hospitalId: 'hosp-arogya-1',
+        teleconsultId: newTcId,
+        appointmentId: 'apt-rec-001',
+      },
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(recRoom2.status, 200);
+    assert.equal(recRoom2.data.reused, true);
+    assert.equal(recRoom2.data.consultJoinUrl, recRoom1.data.consultJoinUrl);
+    assert.equal(recRoom2.data.meetingUrl, recRoom1.data.meetingUrl);
+
+    // Failed room creation & retry: Owner disables Jitsi -> 422 -> re-enables -> READY
+    const disableJitsi = await jsonPost(
+      '/api/v1/integrations/google',
+      { hospitalId: 'hosp-arogya-1', videoProviderMode: 'jitsi', jitsiEnabled: false },
+      { Authorization: `Bearer ${ownerToken}` }
+    );
+    assert.equal(disableJitsi.status, 200);
+    const failedRoom = await jsonPost(
+      '/api/v1/telemedicine/meeting/generate',
+      {
+        hospitalId: 'hosp-arogya-1',
+        teleconsultId: 'tc-rec-retry-002',
+        appointmentId: 'apt-rec-002',
+      },
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(failedRoom.status, 422);
+    assert.equal(failedRoom.data.code, 'JITSI_DISABLED');
+
+    const reenableJitsi = await jsonPost(
+      '/api/v1/integrations/google',
+      { hospitalId: 'hosp-arogya-1', videoProviderMode: 'jitsi', jitsiEnabled: true },
+      { Authorization: `Bearer ${ownerToken}` }
+    );
+    assert.equal(reenableJitsi.status, 200);
+    const retriedRoom = await jsonPost(
+      '/api/v1/telemedicine/meeting/generate',
+      {
+        hospitalId: 'hosp-arogya-1',
+        teleconsultId: 'tc-rec-retry-002',
+        appointmentId: 'apt-rec-002',
+      },
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(retriedRoom.status, 200);
+    assert.equal(retriedRoom.data.status, 'READY');
+
+    // Reception sends WhatsApp WITHOUT passing hospitalName -> backend resolves it from serverDb.hospitals
+    const realFetchFn2 = globalThis.fetch;
+    const recWaPayloads: Array<{ template?: { components?: Array<{ parameters?: Array<{ text?: string }> }> } }> = [];
+    try {
+      globalThis.fetch = async (url, init) => {
+        if (String(url).includes('graph.facebook.com')) {
+          recWaPayloads.push(JSON.parse(String(init?.body || '{}')));
+          return new Response(JSON.stringify({ messages: [{ id: 'wamid.REC_NO_HOSP_VIEW' }] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return realFetchFn2(url, init);
+      };
+      const recSendNoHosp = await jsonPost(
+        '/api/v1/integrations/whatsapp/send',
+        {
+          hospitalId: 'hosp-arogya-1',
+          templateKey: 'video_consultation_confirmation',
+          recipientRole: 'patient',
+          recipientName: 'Riya Shah',
+          recipientPhone: '+919825099001',
+          consentConfirmed: true,
+          appointmentId: 'apt-rec-001',
+          teleconsultId: newTcId,
+          variables: {
+            patientName: 'Riya Shah',
+            doctorName: 'Dr. Aarav Mehta',
+            date: '2026-12-26',
+            time: '11:00',
+            type: 'Online Video Consultation',
+            appointmentId: 'TC-REC01',
+          },
+        },
+        { Authorization: `Bearer ${receptionToken}` }
+      );
+      assert.equal(recSendNoHosp.status, 200);
+      assert.equal(recSendNoHosp.data.accepted, true);
+      assert.equal(recSendNoHosp.data.delivered, false);
+      const p8 = recWaPayloads[0]?.template?.components?.[0]?.parameters ?? [];
+      assert.ok(p8[6]?.text?.includes('/consult/join/'), 'Backend must attach active consultation link when omitted');
+      assert.ok(p8[7]?.text && p8[7].text !== 'Hospital', 'Backend must resolve real hospitalName without hospitals.view');
+    } finally {
+      globalThis.fetch = realFetchFn2;
+    }
+
+    // Reception cannot modify WhatsApp config or bypass resend disabled policy
+    const recModifyWa = await jsonPost(
+      '/api/v1/integrations/whatsapp',
+      { hospitalId: 'hosp-arogya-1', enabled: false },
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(recModifyWa.status, 403);
+
+    const disableResend = await jsonPost(
+      '/api/v1/integrations/whatsapp',
+      { hospitalId: 'hosp-arogya-1', enabled: true, allowManualResend: false },
+      { Authorization: `Bearer ${ownerToken}` }
+    );
+    assert.equal(disableResend.status, 200);
+    const blockedResend = await jsonPost(
+      '/api/v1/integrations/whatsapp/send',
+      {
+        hospitalId: 'hosp-arogya-1',
+        templateKey: 'video_consultation_confirmation',
+        recipientRole: 'patient',
+        recipientName: 'Riya Shah',
+        recipientPhone: '+919825099001',
+        consentConfirmed: true,
+        isResend: true,
+        appointmentId: 'apt-rec-001',
+        variables: { patientName: 'Riya Shah' },
+      },
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(blockedResend.status, 403);
+    assert.equal(blockedResend.data.code, 'RESEND_DISABLED');
+
+    // Cross-hospital room generation denied for Reception; unauthenticated rejected with 401
+    const recCrossRoom = await jsonPost(
+      '/api/v1/telemedicine/meeting/generate',
+      { hospitalId: 'hosp-other-999', teleconsultId: newTcId },
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(recCrossRoom.status, 403);
+    const unauthRoom = await jsonPost('/api/v1/telemedicine/meeting/generate', {
+      hospitalId: 'hosp-arogya-1',
+      teleconsultId: newTcId,
+    });
+    assert.equal(unauthRoom.status, 401);
+    const unauthWa = await jsonPost('/api/v1/integrations/whatsapp/send', {
+      hospitalId: 'hosp-arogya-1',
+      recipientPhone: '+919825099001',
+    });
+    assert.equal(unauthWa.status, 401);
 
     // 14. Staff regression & Founder demo-login lock
     for (const email of ['owner@arogyacare.in', 'reception@arogyacare.in', 'nurse@arogyacare.in']) {

@@ -95,6 +95,7 @@ export interface HospitalIntegrationPublicConfig {
   tenantId: string;
   whatsapp: {
     enabled: boolean;
+    configured?: boolean;
     phoneNumberId: string;
     businessAccountId: string;
     apiVersion: string;

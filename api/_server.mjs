@@ -11519,6 +11519,52 @@ async function createApiApp() {
         }
       };
     };
+    const buildOperationalIntegrationConfig = (hospitalId, tenantId) => {
+      const full = buildPublicIntegrationConfig(hospitalId, tenantId);
+      return {
+        hospitalId,
+        tenantId,
+        whatsapp: {
+          enabled: full.whatsapp.enabled,
+          configured: Boolean(full.whatsapp.enabled && full.whatsapp.hasAccessToken && full.whatsapp.phoneNumberId),
+          phoneNumberId: "",
+          businessAccountId: "",
+          apiVersion: full.whatsapp.apiVersion,
+          senderName: full.whatsapp.senderName,
+          receptionWhatsAppNumber: full.whatsapp.receptionWhatsAppNumber,
+          hasAccessToken: false,
+          tokenLast4: "",
+          webhookVerifyTokenSet: false,
+          hasAppSecret: false,
+          templateLanguage: full.whatsapp.templateLanguage,
+          consultLinkExpiryHours: full.whatsapp.consultLinkExpiryHours,
+          enableReminders: full.whatsapp.enableReminders,
+          enableCancellationAlerts: full.whatsapp.enableCancellationAlerts,
+          enableRescheduleAlerts: full.whatsapp.enableRescheduleAlerts,
+          allowManualResend: full.whatsapp.allowManualResend,
+          templates: full.whatsapp.templates,
+          source: full.whatsapp.source,
+          updatedAt: full.whatsapp.updatedAt
+        },
+        google: {
+          connected: full.google.connected,
+          accountEmail: "",
+          calendarId: "primary",
+          hasClientId: false,
+          hasClientSecret: false,
+          hasRefreshToken: false,
+          jitsiEnabled: full.google.jitsiEnabled,
+          jitsiBaseUrl: full.google.jitsiBaseUrl,
+          jitsiRecordingDisabled: full.google.jitsiRecordingDisabled,
+          jitsiLiveStreamingDisabled: full.google.jitsiLiveStreamingDisabled,
+          allowedMeetingDomains: full.google.allowedMeetingDomains,
+          videoProviderMode: full.google.videoProviderMode,
+          videoProviderStatus: full.google.videoProviderStatus,
+          source: full.google.source,
+          updatedAt: full.google.updatedAt
+        }
+      };
+    };
     const isHospitalStaffClaims = (claims, hospitalId) => {
       if (claims.isSuperAdmin) return true;
       const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.deletedAt === null);
@@ -11530,6 +11576,48 @@ async function createApiApp() {
       const roleIds = new Set(mems.flatMap((m) => m.roleIds));
       const roles = (serverDb.roles || []).filter((r) => roleIds.has(r.id) && r.deletedAt === null);
       return roles.some((r) => r.code !== "patient_portal");
+    };
+    const authorizeHospitalTelemedicineAction = (claims, hospitalId, requiredPermissions) => {
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        return { ok: false, isAdmin: false, message: "Access denied to this hospital." };
+      }
+      if (claims.isSuperAdmin) {
+        return { ok: true, tenantId: access.tenantId, isAdmin: true };
+      }
+      const hospitalBranchIds = new Set(
+        (serverDb.branches || []).filter((b) => b.hospitalId === hospitalId && b.tenantId === access.tenantId && b.deletedAt === null).map((b) => b.id)
+      );
+      const mems = (serverDb.memberships || []).filter(
+        (m) => m.userId === claims.sub && m.tenantId === access.tenantId && m.deletedAt === null && m.isActive && m.status !== "revoked"
+      );
+      if (mems.length === 0) {
+        return { ok: false, isAdmin: false, message: "No active hospital membership found for this account." };
+      }
+      const roleIds = new Set(mems.flatMap((m) => m.roleIds));
+      const roles = (serverDb.roles || []).filter((r) => roleIds.has(r.id) && r.deletedAt === null && r.code !== "patient_portal");
+      if (roles.length === 0) {
+        return { ok: false, isAdmin: false, message: "This account does not have staff access for this operation." };
+      }
+      const isAdmin = isAdminClaims(claims) || roles.some((r) => ["hospital_owner", "hospital_admin", "tenant_admin", "super_admin"].includes(r.code));
+      const assignedToHospital = isAdmin || mems.some(
+        (m) => m.hospitalId === hospitalId || Array.isArray(m.allowedBranchIds) && m.allowedBranchIds.some((bid) => hospitalBranchIds.has(bid))
+      );
+      if (!assignedToHospital) {
+        return { ok: false, isAdmin: false, message: "You are not assigned to this hospital." };
+      }
+      if (isAdmin) {
+        return { ok: true, tenantId: access.tenantId, isAdmin: true };
+      }
+      const perms = new Set(roles.flatMap((r) => r.permissions || []));
+      if (requiredPermissions.length === 0 || requiredPermissions.some((p) => perms.has(p))) {
+        return { ok: true, tenantId: access.tenantId, isAdmin: false };
+      }
+      return {
+        ok: false,
+        isAdmin: false,
+        message: "Your role does not have permission to perform this telemedicine action."
+      };
     };
     const normalizePhoneE164 = (raw, fallbackCountryCode = "91") => {
       const trimmed = String(raw || "").trim();
@@ -11640,7 +11728,13 @@ async function createApiApp() {
       if (!isValidWhatsAppE164(toDigits)) {
         return { ok: false, status: "failed", error: "Recipient WhatsApp number must be a valid international E.164 number with country code (7\u201315 digits)." };
       }
-      const paramsList = Object.values(log.variables || {}).filter((v) => String(v || "").trim().length > 0).slice(0, 8).map((text) => ({ type: "text", text: String(text).slice(0, 300) }));
+      const varsObj = log.variables || {};
+      const canonicalOrder = log.templateKey === "video_consultation_confirmation" || log.templateKey === "appointment_confirmation" || log.templateKey === "join_teleconsultation" ? ["patientName", "doctorName", "date", "time", "type", "appointmentId", "meetingUrl", "hospitalName"] : null;
+      const orderedValues = canonicalOrder ? [
+        ...canonicalOrder.map((k) => varsObj[k]),
+        ...Object.entries(varsObj).filter(([k]) => !canonicalOrder.includes(k)).map(([, v]) => v)
+      ] : Object.values(varsObj);
+      const paramsList = orderedValues.filter((v) => String(v || "").trim().length > 0).slice(0, 8).map((text) => ({ type: "text", text: String(text).slice(0, 300) }));
       const templateLanguage = (rec?.whatsapp?.templateLanguage || "en").trim() || "en";
       const bodyPayload = {
         messaging_product: "whatsapp",
@@ -11825,12 +11919,29 @@ async function createApiApp() {
       const claims = requireAuth(req, res);
       if (!claims) return;
       const hospitalId = String(req.query.hospitalId || claims.hospitalId || "").trim();
-      const access = canAccessHospital(claims, hospitalId);
-      if (!access.ok || !access.tenantId) {
-        res.status(403).json({ code: "FORBIDDEN", message: "Access denied to this hospital configuration." });
+      const auth = authorizeHospitalTelemedicineAction(claims, hospitalId, [
+        "telemedicine.view",
+        "telemedicine.create",
+        "telemedicine.update",
+        "appointments.view",
+        "appointments.create",
+        "appointments.update"
+      ]);
+      if (!auth.ok || !auth.tenantId) {
+        res.status(403).json({ code: "FORBIDDEN", message: auth.message || "Access denied to this hospital configuration." });
         return;
       }
-      res.json(buildPublicIntegrationConfig(hospitalId, access.tenantId));
+      res.json(
+        auth.isAdmin ? {
+          ...buildPublicIntegrationConfig(hospitalId, auth.tenantId),
+          whatsapp: {
+            ...buildPublicIntegrationConfig(hospitalId, auth.tenantId).whatsapp,
+            configured: Boolean(
+              buildPublicIntegrationConfig(hospitalId, auth.tenantId).whatsapp.enabled && buildPublicIntegrationConfig(hospitalId, auth.tenantId).whatsapp.hasAccessToken && buildPublicIntegrationConfig(hospitalId, auth.tenantId).whatsapp.phoneNumberId
+            )
+          }
+        } : buildOperationalIntegrationConfig(hospitalId, auth.tenantId)
+      );
     });
     app.post("/api/v1/integrations/google", (req, res) => {
       const claims = requireAuth(req, res);
@@ -12120,13 +12231,23 @@ async function createApiApp() {
       const claims = requireAuth(req, res);
       if (!claims) return;
       const hospitalId = String(req.body?.hospitalId || claims.hospitalId || "").trim();
-      const access = canAccessHospital(claims, hospitalId);
-      if (!access.ok || !access.tenantId || !isHospitalStaffClaims(claims, hospitalId)) {
-        res.status(403).json({ code: "FORBIDDEN", message: "Only authorized hospital staff can generate video meetings." });
+      const auth = authorizeHospitalTelemedicineAction(claims, hospitalId, [
+        "telemedicine.create",
+        "telemedicine.update",
+        "appointments.create",
+        "appointments.update"
+      ]);
+      if (!auth.ok || !auth.tenantId) {
+        res.status(403).json({
+          code: "FORBIDDEN",
+          message: auth.message || "Only authorized hospital staff can generate video meetings."
+        });
         return;
       }
+      const access = { ok: true, tenantId: auth.tenantId };
       const teleconsultId = String(req.body?.teleconsultId || "").trim();
       const appointmentId = String(req.body?.appointmentId || teleconsultId || "").trim();
+      const forceRegenerate = Boolean(req.body?.forceRegenerate);
       const rec = serverIntegrations[hospitalId]?.google;
       const envVideoDefault = (process.env.VIDEO_PROVIDER || "").trim().toLowerCase();
       const requestedProvider = String(
@@ -12142,6 +12263,34 @@ async function createApiApp() {
       const linkedAppt = (serverDb.appointments || []).find(
         (a) => (a.id === appointmentId || a.id === tc?.appointmentId) && a.tenantId === access.tenantId
       );
+      if (linkedAppt && linkedAppt.hospitalId && linkedAppt.hospitalId !== hospitalId) {
+        res.status(403).json({ code: "CROSS_HOSPITAL_DENIED", message: "Appointment does not belong to this hospital." });
+        return;
+      }
+      if (!forceRegenerate && requestedProvider !== "manual" && teleconsultId) {
+        const nowMs = Date.now();
+        const existingActiveTok = [...serverIntegrations[hospitalId]?.consultJoinTokens || []].reverse().find(
+          (tok) => tok.teleconsultId === teleconsultId && !tok.revokedAt && Date.parse(tok.expiresAt) > nowMs && tok.provider === requestedProvider
+        );
+        if (existingActiveTok && tc?.consultJoinUrl && tc?.meetingUrl && tc?.meetingProviderStatus === "created") {
+          const decrypted = decryptMeetingUrl(existingActiveTok.encryptedMeetingUrl, getOtpHashSecret());
+          if (decrypted) {
+            res.json({
+              ok: true,
+              provider: existingActiveTok.provider,
+              meetingId: tc.meetingId,
+              meetingUrl: decrypted,
+              calendarEventId: tc.calendarEventId || "",
+              consultJoinUrl: tc.consultJoinUrl,
+              status: "READY",
+              expiresAt: existingActiveTok.expiresAt,
+              recordingDisabledByDefault: true,
+              reused: true
+            });
+            return;
+          }
+        }
+      }
       const summary = String(req.body?.summary || `TAQVION Video Consultation${appointmentId ? ` [${appointmentId}]` : ""}`).trim();
       const description = String(req.body?.description || "Online medical consultation via TAQVION HMS").trim();
       const startIso = String(req.body?.startIso || (/* @__PURE__ */ new Date()).toISOString());
@@ -12276,11 +12425,18 @@ async function createApiApp() {
       const claims = requireAuth(req, res);
       if (!claims) return;
       const hospitalId = String(req.body?.hospitalId || claims.hospitalId || "").trim();
-      const access = canAccessHospital(claims, hospitalId);
-      if (!access.ok || !access.tenantId || !isHospitalStaffClaims(claims, hospitalId)) {
-        res.status(403).json({ code: "FORBIDDEN", message: "Only authorized hospital staff can cancel video meetings." });
+      const auth = authorizeHospitalTelemedicineAction(claims, hospitalId, [
+        "telemedicine.update",
+        "appointments.update"
+      ]);
+      if (!auth.ok || !auth.tenantId) {
+        res.status(403).json({
+          code: "FORBIDDEN",
+          message: auth.message || "Only authorized hospital staff can cancel video meetings."
+        });
         return;
       }
+      const access = { ok: true, tenantId: auth.tenantId };
       const teleconsultId = String(req.body?.teleconsultId || "").trim();
       const tc = (serverDb.teleconsultSessions || []).find(
         (t) => t.id === teleconsultId && t.tenantId === access.tenantId
@@ -12539,11 +12695,19 @@ async function createApiApp() {
       const hospitalId = String(req.query.hospitalId || claims.hospitalId || "").trim();
       const appointmentId = String(req.query.appointmentId || "").trim();
       const teleconsultId = String(req.query.teleconsultId || "").trim();
-      const access = canAccessHospital(claims, hospitalId);
-      if (!access.ok || !access.tenantId) {
-        res.status(403).json({ code: "FORBIDDEN", message: "Access denied to this hospital." });
+      const auth = authorizeHospitalTelemedicineAction(claims, hospitalId, [
+        "telemedicine.view",
+        "telemedicine.create",
+        "telemedicine.update",
+        "appointments.view",
+        "appointments.create",
+        "appointments.update"
+      ]);
+      if (!auth.ok || !auth.tenantId) {
+        res.status(403).json({ code: "FORBIDDEN", message: auth.message || "Access denied to this hospital." });
         return;
       }
+      const access = { ok: true, tenantId: auth.tenantId };
       const maskPhone = (p) => {
         const d = String(p || "").replace(/\D+/g, "");
         if (d.length < 4) return "\u2022\u2022\u2022\u2022";
@@ -12560,6 +12724,7 @@ async function createApiApp() {
         providerMessageId: l.providerMessageId,
         attempts: l.attempts,
         lastError: l.lastError,
+        technicalError: auth.isAdmin ? l.lastError : void 0,
         sentAt: l.lastAttemptAt || l.createdAt,
         deliveredAt: l.deliveredAt,
         readAt: l.readAt,
@@ -12583,11 +12748,17 @@ async function createApiApp() {
       const claims = requireAuth(req, res);
       if (!claims) return;
       const hospitalId = String(req.body?.hospitalId || claims.hospitalId || "").trim();
-      const access = canAccessHospital(claims, hospitalId);
-      if (!access.ok || !access.tenantId) {
-        res.status(403).json({ code: "FORBIDDEN", message: "Access denied to this hospital." });
+      const auth = authorizeHospitalTelemedicineAction(claims, hospitalId, [
+        "telemedicine.create",
+        "telemedicine.update",
+        "appointments.create",
+        "appointments.update"
+      ]);
+      if (!auth.ok || !auth.tenantId) {
+        res.status(403).json({ code: "FORBIDDEN", message: auth.message || "Access denied to this hospital." });
         return;
       }
+      const access = { ok: true, tenantId: auth.tenantId };
       const allowedRoles = ["patient", "doctor", "reception", "admin", "staff", "guest", "external"];
       const templateKey = String(req.body?.templateKey || "appointment_confirmation").trim();
       const rawRole = String(req.body?.recipientRole || "patient").trim();
@@ -12596,7 +12767,9 @@ async function createApiApp() {
       const recipientPhone = String(req.body?.recipientPhone || "").trim();
       const appointmentId = req.body?.appointmentId ? String(req.body.appointmentId).trim() : void 0;
       const teleconsultId = req.body?.teleconsultId ? String(req.body.teleconsultId).trim() : void 0;
-      const variables = req.body?.variables && typeof req.body.variables === "object" ? req.body.variables : {};
+      const rawVars = req.body?.variables && typeof req.body.variables === "object" ? req.body.variables : {};
+      const variables = { ...rawVars };
+      const isResend = Boolean(req.body?.isResend);
       const explicitConsent = req.body?.consentConfirmed;
       if (explicitConsent === false) {
         res.status(400).json({
@@ -12612,22 +12785,48 @@ async function createApiApp() {
         });
         return;
       }
-      if (!serverDb.whatsappLogs) serverDb.whatsappLogs = [];
-      const idempotencyKey = `${hospitalId}:${appointmentId || teleconsultId || recipientPhone}:${templateKey}:${recipientRole}`;
-      const existing = serverDb.whatsappLogs.find(
-        (l) => l.idempotencyKey === idempotencyKey && (l.status === "sent" || l.status === "delivered" || l.status === "read")
-      );
-      if (existing) {
-        res.json({
-          log: existing,
-          accepted: true,
-          delivered: existing.status === "delivered" || existing.status === "read",
-          deduplicated: true,
-          message: "Appointment message was already submitted to WhatsApp."
+      const linkedTc = teleconsultId ? (serverDb.teleconsultSessions || []).find((t) => t.id === teleconsultId && t.deletedAt === null) : void 0;
+      if (linkedTc && (linkedTc.tenantId !== access.tenantId || linkedTc.hospitalId !== hospitalId)) {
+        res.status(403).json({ code: "CROSS_HOSPITAL_DENIED", message: "Teleconsultation does not belong to this hospital." });
+        return;
+      }
+      const linkedAppt = appointmentId ? (serverDb.appointments || []).find((a) => a.id === appointmentId && a.deletedAt === null) : void 0;
+      if (linkedAppt && (linkedAppt.tenantId !== access.tenantId || linkedAppt.hospitalId && linkedAppt.hospitalId !== hospitalId)) {
+        res.status(403).json({ code: "CROSS_HOSPITAL_DENIED", message: "Appointment does not belong to this hospital." });
+        return;
+      }
+      if (!variables.meetingUrl && linkedTc?.consultJoinUrl && (templateKey === "video_consultation_confirmation" || templateKey === "join_teleconsultation")) {
+        variables.meetingUrl = linkedTc.consultJoinUrl;
+      }
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.deletedAt === null);
+      if (hosp?.name) {
+        variables.hospitalName = hosp.name;
+      }
+      const rec = serverIntegrations[hospitalId];
+      if (isResend && !auth.isAdmin && rec?.whatsapp?.allowManualResend === false) {
+        res.status(403).json({
+          code: "RESEND_DISABLED",
+          message: "Manual resend is disabled by Hospital Administration."
         });
         return;
       }
-      const rec = serverIntegrations[hospitalId];
+      if (!serverDb.whatsappLogs) serverDb.whatsappLogs = [];
+      const idempotencyKey = `${hospitalId}:${appointmentId || teleconsultId || recipientPhone}:${templateKey}:${recipientRole}`;
+      if (!isResend) {
+        const existing = serverDb.whatsappLogs.find(
+          (l) => l.idempotencyKey === idempotencyKey && (l.status === "sent" || l.status === "delivered" || l.status === "read")
+        );
+        if (existing) {
+          res.json({
+            log: existing,
+            accepted: true,
+            delivered: existing.status === "delivered" || existing.status === "read",
+            deduplicated: true,
+            message: "Appointment message was already submitted to WhatsApp."
+          });
+          return;
+        }
+      }
       const templateName = rec?.whatsapp?.templates?.[templateKey] || DEFAULT_WA_TEMPLATES[templateKey] || templateKey;
       const messagePreview = formatPreviewMessage(templateKey, variables);
       const ts = (/* @__PURE__ */ new Date()).toISOString();
@@ -12687,9 +12886,19 @@ async function createApiApp() {
         res.status(404).json({ code: "NOT_FOUND", message: "Notification log not found." });
         return;
       }
-      const access = canAccessHospital(claims, log.hospitalId);
-      if (!access.ok || !access.tenantId) {
-        res.status(403).json({ code: "FORBIDDEN", message: "Access denied." });
+      const auth = authorizeHospitalTelemedicineAction(claims, log.hospitalId, [
+        "telemedicine.create",
+        "telemedicine.update",
+        "appointments.create",
+        "appointments.update"
+      ]);
+      if (!auth.ok || !auth.tenantId) {
+        res.status(403).json({ code: "FORBIDDEN", message: auth.message || "Access denied." });
+        return;
+      }
+      const access = { ok: true, tenantId: auth.tenantId };
+      if (!auth.isAdmin && serverIntegrations[log.hospitalId]?.whatsapp?.allowManualResend === false) {
+        res.status(403).json({ code: "RESEND_DISABLED", message: "Manual resend is disabled by Hospital Administration." });
         return;
       }
       if ((log.attempts || 0) >= 3) {

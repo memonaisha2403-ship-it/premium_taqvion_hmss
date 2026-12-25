@@ -165,8 +165,9 @@ export const integrationsClient = {
     hospitalId: string;
     teleconsultId: string;
     appointmentId?: string;
-    provider: 'google_meet' | 'jitsi' | 'manual';
+    provider?: 'google_meet' | 'jitsi' | 'manual';
     manualUrl?: string;
+    forceRegenerate?: boolean;
     summary: string;
     description?: string;
     startIso: string;
@@ -180,6 +181,8 @@ export const integrationsClient = {
     calendarEventId?: string;
     consultJoinUrl?: string;
     status: string;
+    expiresAt?: string;
+    reused?: boolean;
     recordingDisabledByDefault?: boolean;
   }> {
     const res = await fetch('/api/v1/telemedicine/meeting/generate', {
@@ -195,6 +198,8 @@ export const integrationsClient = {
       calendarEventId?: string;
       consultJoinUrl?: string;
       status: string;
+      expiresAt?: string;
+      reused?: boolean;
       recordingDisabledByDefault?: boolean;
     }>(res);
     try {
@@ -206,6 +211,7 @@ export const integrationsClient = {
         tc.meetingId = out.meetingId;
         tc.calendarEventId = out.calendarEventId;
         tc.consultJoinUrl = out.consultJoinUrl;
+        if (out.expiresAt) tc.meetingExpiresAt = out.expiresAt;
         tc.meetingProviderStatus = 'created';
         tc.meetingProviderError = undefined;
         tc.updatedAt = new Date().toISOString();
@@ -350,6 +356,7 @@ export const integrationsClient = {
       providerMessageId?: string;
       attempts: number;
       lastError?: string;
+      technicalError?: string;
       sentAt: string;
       deliveredAt?: string;
       readAt?: string;
@@ -651,6 +658,7 @@ export const integrationsClient = {
     recipientName: string;
     recipientPhone: string;
     consentConfirmed?: boolean;
+    isResend?: boolean;
     appointmentId?: string;
     teleconsultId?: string;
     variables: Record<string, string>;
