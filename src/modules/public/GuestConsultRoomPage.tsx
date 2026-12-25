@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Link, useLocation, useParams } from 'react-router-dom';
+import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -26,9 +26,14 @@ function providerDisplayName(provider?: string): string {
 }
 
 export function GuestConsultRoomPage() {
-  const { token: inviteToken = '' } = useParams();
+  const { token: paramToken = '' } = useParams();
+  const [searchParams] = useSearchParams();
+  const queryToken = searchParams.get('token')?.trim() || '';
+  const inviteToken = paramToken || queryToken;
   const location = useLocation();
-  const isDirectConsultRoute = location.pathname.startsWith('/consult/join/');
+  const isDirectConsultRoute =
+    location.pathname.startsWith('/consult/join/') ||
+    location.pathname.startsWith('/consultation/join');
 
   // Direct opaque appointment join gateway state (/consult/join/:token)
   const [mode, setMode] = useState<'loading' | 'direct' | 'guest_otp' | 'error'>(

@@ -105,6 +105,12 @@ export interface HospitalIntegrationPublicConfig {
     webhookVerifyTokenSet: boolean;
     hasAppSecret?: boolean;
     otpTemplateName?: string;
+    templateLanguage?: string;
+    consultLinkExpiryHours?: number;
+    enableReminders?: boolean;
+    enableCancellationAlerts?: boolean;
+    enableRescheduleAlerts?: boolean;
+    allowManualResend?: boolean;
     templates: Record<WhatsAppTemplateKey, string>;
     source: 'hospital' | 'env' | 'none';
     updatedAt?: string;

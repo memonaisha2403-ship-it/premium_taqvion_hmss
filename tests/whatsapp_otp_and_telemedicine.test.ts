@@ -699,6 +699,287 @@ test('Integration: Full Patient WhatsApp OTP flow, Meta webhook HMAC, video meet
     assert.equal(typeof docsArr[0].hasVideoSchedule, 'boolean');
     assert.equal(typeof docsArr[0].supportsOnline, 'boolean');
 
+    // 13b. Reception-to-Patient WhatsApp Appointment Notification & Owner Controls
+    const receptionLogin = await jsonPost('/api/v1/auth/demo-login', { email: 'reception@arogyacare.in' });
+    assert.equal(receptionLogin.status, 200);
+    const receptionToken = String(receptionLogin.data.accessToken);
+
+    // Non-admin cannot test WhatsApp config
+    const recTestDenied = await jsonPost(
+      '/api/v1/integrations/whatsapp/test',
+      { hospitalId: 'hosp-arogya-1' },
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(recTestDenied.status, 403);
+
+    // Unconfigured test returns exact message
+    const waTestUnconf = await jsonPost(
+      '/api/v1/integrations/whatsapp/test',
+      { hospitalId: 'hosp-arogya-1' },
+      { Authorization: `Bearer ${ownerToken}` }
+    );
+    assert.equal(waTestUnconf.status, 200);
+    assert.equal(waTestUnconf.data.ok, false);
+    assert.equal(waTestUnconf.data.status, 'not_configured');
+    assert.equal(
+      waTestUnconf.data.message,
+      'WhatsApp Business API is not configured. Please contact Hospital Administration.'
+    );
+
+    // Unconfigured send returns exact message
+    const sendUnconf = await jsonPost(
+      '/api/v1/integrations/whatsapp/send',
+      {
+        hospitalId: 'hosp-arogya-1',
+        templateKey: 'video_consultation_confirmation',
+        recipientRole: 'patient',
+        recipientName: 'Riya Shah',
+        recipientPhone: '+919825099001',
+        consentConfirmed: true,
+        appointmentId: 'apt-unconf-1',
+        variables: { patientName: 'Riya Shah' },
+      },
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(sendUnconf.status, 200);
+    assert.equal(sendUnconf.data.accepted, false);
+    assert.equal(sendUnconf.data.delivered, false);
+    assert.equal(
+      sendUnconf.data.message,
+      'WhatsApp Business API is not configured. Please contact Hospital Administration.'
+    );
+
+    // Consent required (400)
+    const noWaConsent = await jsonPost(
+      '/api/v1/integrations/whatsapp/send',
+      {
+        hospitalId: 'hosp-arogya-1',
+        templateKey: 'video_consultation_confirmation',
+        recipientRole: 'patient',
+        recipientName: 'Riya Shah',
+        recipientPhone: '+919825099001',
+        consentConfirmed: false,
+        appointmentId: 'apt-consent-1',
+        variables: {},
+      },
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(noWaConsent.status, 400);
+    assert.equal(noWaConsent.data.code, 'CONSENT_REQUIRED');
+
+    // Invalid E.164 phone (400)
+    const badWaPhone = await jsonPost(
+      '/api/v1/integrations/whatsapp/send',
+      {
+        hospitalId: 'hosp-arogya-1',
+        templateKey: 'video_consultation_confirmation',
+        recipientRole: 'patient',
+        recipientName: 'Riya Shah',
+        recipientPhone: '12345',
+        consentConfirmed: true,
+        appointmentId: 'apt-badphone-1',
+        variables: {},
+      },
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(badWaPhone.status, 400);
+    assert.equal(badWaPhone.data.code, 'INVALID_WHATSAPP_NUMBER');
+
+    // Cross-hospital send forbidden (403)
+    const crossWaSend = await jsonPost(
+      '/api/v1/integrations/whatsapp/send',
+      {
+        hospitalId: 'hosp-other-999',
+        templateKey: 'video_consultation_confirmation',
+        recipientRole: 'patient',
+        recipientName: 'Riya Shah',
+        recipientPhone: '+919825099001',
+        consentConfirmed: true,
+        appointmentId: 'apt-cross-1',
+        variables: {},
+      },
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(crossWaSend.status, 403);
+
+    // Owner saves WhatsApp Cloud API config with new fields (never leaks raw token)
+    const saveWaCfg = await jsonPost(
+      '/api/v1/integrations/whatsapp',
+      {
+        hospitalId: 'hosp-arogya-1',
+        enabled: true,
+        phoneNumberId: '102938475612345',
+        businessAccountId: '192837465019283',
+        apiVersion: 'v21.0',
+        senderName: 'ArogyaCare HMS',
+        accessToken: 'EAAG_SECRET_TOKEN_9876',
+        webhookVerifyToken: 'verify-tok-123',
+        templateLanguage: 'hi',
+        consultLinkExpiryHours: 48,
+        enableReminders: true,
+        enableCancellationAlerts: true,
+        enableRescheduleAlerts: false,
+        allowManualResend: true,
+      },
+      { Authorization: `Bearer ${ownerToken}` }
+    );
+    assert.equal(saveWaCfg.status, 200);
+    assert.equal(JSON.stringify(saveWaCfg.data).includes('EAAG_SECRET_TOKEN_9876'), false);
+    const waPub = saveWaCfg.data.whatsapp as {
+      hasAccessToken: boolean;
+      tokenLast4: string;
+      templateLanguage: string;
+      consultLinkExpiryHours: number;
+      enableRescheduleAlerts: boolean;
+      allowManualResend: boolean;
+    };
+    assert.equal(waPub.hasAccessToken, true);
+    assert.equal(waPub.tokenLast4, '9876');
+    assert.equal(waPub.templateLanguage, 'hi');
+    assert.equal(waPub.consultLinkExpiryHours, 48);
+    assert.equal(waPub.enableRescheduleAlerts, false);
+    assert.equal(waPub.allowManualResend, true);
+
+    const waTestConf = await jsonPost(
+      '/api/v1/integrations/whatsapp/test',
+      { hospitalId: 'hosp-arogya-1' },
+      { Authorization: `Bearer ${ownerToken}` }
+    );
+    assert.equal(waTestConf.status, 200);
+    assert.equal(waTestConf.data.ok, true);
+    assert.equal(waTestConf.data.status, 'configured');
+    assert.match(String(waTestConf.data.message), /9876/);
+    assert.match(String(waTestConf.data.message), /hi/);
+
+    // Stub Meta Graph API fetch: verify 8 non-truncated params, templateLanguage='hi', accepted=true, delivered=false
+    const realFetchFn = globalThis.fetch;
+    const capturedWaPayloads: Array<{
+      template?: {
+        name?: string;
+        language?: { code?: string };
+        components?: Array<{ parameters?: Array<{ text?: string }> }>;
+      };
+    }> = [];
+    try {
+      globalThis.fetch = async (url, init) => {
+        if (String(url).includes('graph.facebook.com')) {
+          capturedWaPayloads.push(JSON.parse(String(init?.body || '{}')));
+          return new Response(JSON.stringify({ messages: [{ id: 'wamid.APPT_CONF_001' }] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return realFetchFn(url, init);
+      };
+
+      const longJoinUrl = `${baseUrl}/consultation/join?token=${'A'.repeat(48)}`;
+      const sendOk = await jsonPost(
+        '/api/v1/integrations/whatsapp/send',
+        {
+          hospitalId: 'hosp-arogya-1',
+          templateKey: 'video_consultation_confirmation',
+          recipientRole: 'patient',
+          recipientName: 'Riya Shah',
+          recipientPhone: '+919825099001',
+          consentConfirmed: true,
+          appointmentId: 'apt-live-001',
+          teleconsultId: 'tc-live-001',
+          variables: {
+            patientName: 'Riya Shah',
+            doctorName: 'Dr. Aarav Mehta',
+            date: '2026-12-26',
+            time: '10:30',
+            type: 'Online Video Consultation',
+            appointmentId: 'TC-LIVE01',
+            meetingUrl: longJoinUrl,
+            hospitalName: 'ArogyaCare Hospital',
+          },
+        },
+        { Authorization: `Bearer ${receptionToken}` }
+      );
+      assert.equal(sendOk.status, 200);
+      assert.equal(sendOk.data.accepted, true);
+      assert.equal(sendOk.data.delivered, false, 'Must NOT mark delivered before webhook confirmation');
+      assert.equal(sendOk.data.message, 'Appointment message successfully submitted to WhatsApp.');
+      const capturedWaPayload = capturedWaPayloads[0];
+      assert.equal(capturedWaPayload?.template?.language?.code, 'hi');
+      const sentParams = capturedWaPayload?.template?.components?.[0]?.parameters ?? [];
+      assert.equal(sentParams.length, 8, 'All 8 template parameters including join URL and hospital name must be sent');
+      assert.equal(sentParams[6]?.text, longJoinUrl, 'Join URL must not be truncated at 120 chars');
+      assert.equal(sentParams[7]?.text, 'ArogyaCare Hospital');
+
+      // Idempotency: repeat send deduplicates without extra Meta API call
+      const sendDup = await jsonPost(
+        '/api/v1/integrations/whatsapp/send',
+        {
+          hospitalId: 'hosp-arogya-1',
+          templateKey: 'video_consultation_confirmation',
+          recipientRole: 'patient',
+          recipientName: 'Riya Shah',
+          recipientPhone: '+919825099001',
+          consentConfirmed: true,
+          appointmentId: 'apt-live-001',
+          teleconsultId: 'tc-live-001',
+          variables: { patientName: 'Riya Shah' },
+        },
+        { Authorization: `Bearer ${receptionToken}` }
+      );
+      assert.equal(sendDup.status, 200);
+      assert.equal(sendDup.data.deduplicated, true);
+      assert.equal(sendDup.data.accepted, true);
+      assert.equal(sendDup.data.delivered, false);
+    } finally {
+      globalThis.fetch = realFetchFn;
+    }
+
+    // Webhook transitions appointment log from sent -> delivered
+    const apptWhBody = JSON.stringify({
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                statuses: [{ id: 'wamid.APPT_CONF_001', status: 'delivered' }],
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const apptWhRes = await fetch(`${baseUrl}/api/v1/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-hub-signature-256': signMetaWebhook(apptWhBody, 'test-meta-app-secret'),
+      },
+      body: apptWhBody,
+    });
+    assert.equal(apptWhRes.status, 200);
+
+    // Status endpoint returns masked phone, delivered status, timestamp, and isolates tenants
+    const statusRes = await jsonGet(
+      '/api/v1/telemedicine/whatsapp-status?hospitalId=hosp-arogya-1&appointmentId=apt-live-001',
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(statusRes.status, 200);
+    const statusLogs = statusRes.data.logs as Array<{
+      maskedPhone: string;
+      status: string;
+      providerMessageId: string;
+      deliveredAt?: string;
+    }>;
+    assert.equal(statusLogs.length, 1);
+    assert.equal(statusLogs[0].maskedPhone.includes('9825099001'), false, 'Phone must be masked');
+    assert.equal(statusLogs[0].status, 'delivered');
+    assert.equal(statusLogs[0].providerMessageId, 'wamid.APPT_CONF_001');
+    assert.ok(statusLogs[0].deliveredAt);
+
+    const statusCross = await jsonGet(
+      '/api/v1/telemedicine/whatsapp-status?hospitalId=hosp-other-999&appointmentId=apt-live-001',
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(statusCross.status, 403);
+
     // 14. Staff regression & Founder demo-login lock
     for (const email of ['owner@arogyacare.in', 'reception@arogyacare.in', 'nurse@arogyacare.in']) {
       const sr = await jsonPost('/api/v1/auth/demo-login', { email });

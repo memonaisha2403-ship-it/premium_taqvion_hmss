@@ -306,6 +306,12 @@ export const integrationsClient = {
     receptionWhatsAppNumber?: string;
     accessToken?: string;
     webhookVerifyToken?: string;
+    templateLanguage?: string;
+    consultLinkExpiryHours?: number;
+    enableReminders?: boolean;
+    enableCancellationAlerts?: boolean;
+    enableRescheduleAlerts?: boolean;
+    allowManualResend?: boolean;
     templates?: Partial<Record<WhatsAppTemplateKey, string>>;
   }): Promise<HospitalIntegrationPublicConfig> {
     const res = await fetch('/api/v1/integrations/whatsapp', {
@@ -314,6 +320,50 @@ export const integrationsClient = {
       body: JSON.stringify(input),
     });
     return readJsonOrThrow<HospitalIntegrationPublicConfig>(res);
+  },
+
+  async testWhatsAppConfig(hospitalId: string): Promise<{
+    ok: boolean;
+    status: 'configured' | 'not_configured';
+    message: string;
+  }> {
+    const res = await fetch('/api/v1/integrations/whatsapp/test', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ hospitalId }),
+    });
+    return readJsonOrThrow(res);
+  },
+
+  async getAppointmentWhatsAppStatus(input: {
+    hospitalId: string;
+    appointmentId?: string;
+    teleconsultId?: string;
+  }): Promise<{
+    ok: boolean;
+    logs: {
+      id: string;
+      maskedPhone: string;
+      templateName: string;
+      templateKey: string;
+      status: string;
+      providerMessageId?: string;
+      attempts: number;
+      lastError?: string;
+      sentAt: string;
+      deliveredAt?: string;
+      readAt?: string;
+      sentBy?: string;
+    }[];
+  }> {
+    const qs = new URLSearchParams({ hospitalId: input.hospitalId });
+    if (input.appointmentId) qs.set('appointmentId', input.appointmentId);
+    if (input.teleconsultId) qs.set('teleconsultId', input.teleconsultId);
+    const res = await fetch(`/api/v1/telemedicine/whatsapp-status?${qs.toString()}`, {
+      headers: authHeaders(),
+      cache: 'no-store',
+    });
+    return readJsonOrThrow(res);
   },
 
   async sendWhatsAppToAnyNumber(input: {
@@ -600,10 +650,17 @@ export const integrationsClient = {
     recipientRole: 'patient' | 'doctor';
     recipientName: string;
     recipientPhone: string;
+    consentConfirmed?: boolean;
     appointmentId?: string;
     teleconsultId?: string;
     variables: Record<string, string>;
-  }): Promise<{ log: WhatsAppNotificationLog; delivered: boolean; deduplicated?: boolean }> {
+  }): Promise<{
+    log: WhatsAppNotificationLog;
+    accepted?: boolean;
+    delivered: boolean;
+    deduplicated?: boolean;
+    message?: string;
+  }> {
     const res = await fetch('/api/v1/integrations/whatsapp/send', {
       method: 'POST',
       headers: authHeaders(),
@@ -612,7 +669,12 @@ export const integrationsClient = {
     return readJsonOrThrow(res);
   },
 
-  async retryWhatsAppLog(logId: string): Promise<{ log: WhatsAppNotificationLog; delivered: boolean }> {
+  async retryWhatsAppLog(logId: string): Promise<{
+    log: WhatsAppNotificationLog;
+    accepted?: boolean;
+    delivered: boolean;
+    message?: string;
+  }> {
     const res = await fetch(`/api/v1/integrations/whatsapp/retry/${encodeURIComponent(logId)}`, {
       method: 'POST',
       headers: authHeaders(),

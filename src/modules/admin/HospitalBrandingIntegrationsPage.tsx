@@ -94,6 +94,14 @@ export function HospitalBrandingIntegrationsPage() {
   const [waReceptionPhone, setWaReceptionPhone] = useState('');
   const [waAccessToken, setWaAccessToken] = useState('');
   const [waVerifyToken, setWaVerifyToken] = useState('');
+  const [waTemplateLanguage, setWaTemplateLanguage] = useState('en');
+  const [waLinkExpiryHours, setWaLinkExpiryHours] = useState('24');
+  const [waEnableReminders, setWaEnableReminders] = useState(true);
+  const [waEnableCancelAlerts, setWaEnableCancelAlerts] = useState(true);
+  const [waEnableRescheduleAlerts, setWaEnableRescheduleAlerts] = useState(true);
+  const [waAllowManualResend, setWaAllowManualResend] = useState(true);
+  const [testingWa, setTestingWa] = useState(false);
+  const [waTestResult, setWaTestResult] = useState<{ ok: boolean; status: string; message: string } | null>(null);
   const [waTemplates, setWaTemplates] = useState<Record<WhatsAppTemplateKey, string>>({
     patient_otp: 'taqvion_patient_otp',
     appointment_confirmation: 'hms_appointment_confirmation',
@@ -184,6 +192,12 @@ export function HospitalBrandingIntegrationsPage() {
       setWaApiVersion(cfg.whatsapp.apiVersion);
       setWaSenderName(cfg.whatsapp.senderName);
       setWaReceptionPhone(cfg.whatsapp.receptionWhatsAppNumber || '');
+      setWaTemplateLanguage(cfg.whatsapp.templateLanguage || 'en');
+      setWaLinkExpiryHours(String(cfg.whatsapp.consultLinkExpiryHours || 24));
+      setWaEnableReminders(cfg.whatsapp.enableReminders !== false);
+      setWaEnableCancelAlerts(cfg.whatsapp.enableCancellationAlerts !== false);
+      setWaEnableRescheduleAlerts(cfg.whatsapp.enableRescheduleAlerts !== false);
+      setWaAllowManualResend(cfg.whatsapp.allowManualResend !== false);
       setWaTemplates(cfg.whatsapp.templates);
       setGEmail(cfg.google.accountEmail);
       setGCalendarId(cfg.google.calendarId);
@@ -265,6 +279,7 @@ export function HospitalBrandingIntegrationsPage() {
 
   const handleSaveWhatsApp = async () => {
     setSaving(true);
+    setWaTestResult(null);
     try {
       const cfg = await integrationsClient.saveWhatsAppConfig({
         hospitalId: hospital.id,
@@ -276,11 +291,18 @@ export function HospitalBrandingIntegrationsPage() {
         receptionWhatsAppNumber: waReceptionPhone.trim(),
         accessToken: waAccessToken || undefined,
         webhookVerifyToken: waVerifyToken || undefined,
+        templateLanguage: waTemplateLanguage,
+        consultLinkExpiryHours: Math.max(1, Math.min(168, Number(waLinkExpiryHours) || 24)),
+        enableReminders: waEnableReminders,
+        enableCancellationAlerts: waEnableCancelAlerts,
+        enableRescheduleAlerts: waEnableRescheduleAlerts,
+        allowManualResend: waAllowManualResend,
         templates: waTemplates,
       });
       setIntegrationCfg(cfg);
       setWaAccessToken('');
       setWaVerifyToken('');
+      setWaLinkExpiryHours(String(cfg.whatsapp.consultLinkExpiryHours || 24));
       pushToast({
         variant: 'success',
         title: 'WhatsApp Cloud API settings saved',
@@ -290,6 +312,26 @@ export function HospitalBrandingIntegrationsPage() {
       pushToast({ variant: 'error', title: 'Save failed', message: err instanceof Error ? err.message : '' });
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleTestWhatsApp = async () => {
+    setTestingWa(true);
+    setWaTestResult(null);
+    try {
+      const res = await integrationsClient.testWhatsAppConfig(hospital.id);
+      setWaTestResult(res);
+      pushToast({
+        variant: res.ok ? 'success' : 'warning',
+        title: res.ok ? 'WhatsApp configuration verified' : 'WhatsApp configuration incomplete',
+        message: res.message,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to test WhatsApp configuration.';
+      setWaTestResult({ ok: false, status: 'not_configured', message: msg });
+      pushToast({ variant: 'error', title: 'Test failed', message: msg });
+    } finally {
+      setTestingWa(false);
     }
   };
 
@@ -715,7 +757,7 @@ export function HospitalBrandingIntegrationsPage() {
                   API tokens are stored strictly on the backend server and never exposed to browsers.
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <StatusChip
                   tone={integrationCfg?.whatsapp.hasAccessToken && waEnabled ? 'green' : 'amber'}
                   label={
@@ -724,11 +766,26 @@ export function HospitalBrandingIntegrationsPage() {
                       : 'Setup Required'
                   }
                 />
+                <Button variant="outline" size="sm" leftIcon={<ShieldCheck className="h-4 w-4" />} isLoading={testingWa} onClick={handleTestWhatsApp}>
+                  Test Configuration
+                </Button>
                 <Button variant="primary" size="sm" leftIcon={<Save className="h-4 w-4" />} isLoading={saving} onClick={handleSaveWhatsApp}>
                   Save Settings
                 </Button>
               </div>
             </div>
+
+            {waTestResult && (
+              <div
+                className={`rounded-lg border px-3.5 py-2.5 text-xs ${
+                  waTestResult.ok
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+                    : 'border-amber-200 bg-amber-50 text-amber-950'
+                }`}
+              >
+                {waTestResult.message}
+              </div>
+            )}
 
             <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#020B2D] cursor-pointer">
               <input
@@ -765,6 +822,63 @@ export function HospitalBrandingIntegrationsPage() {
                 onChange={(e) => setWaVerifyToken(e.target.value)}
                 placeholder="Custom verify string"
               />
+              <Select
+                label="Template Language"
+                value={waTemplateLanguage}
+                onChange={(e) => setWaTemplateLanguage(e.target.value)}
+                options={[
+                  { value: 'en', label: 'English (en)' },
+                  { value: 'hi', label: 'Hindi (hi)' },
+                  { value: 'gu', label: 'Gujarati (gu)' },
+                ]}
+              />
+              <Input
+                label="Consultation Link Expiry (Hours)"
+                type="number"
+                min="1"
+                max="168"
+                value={waLinkExpiryHours}
+                onChange={(e) => setWaLinkExpiryHours(e.target.value)}
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
+              <label className="inline-flex items-center gap-2 cursor-pointer text-slate-800">
+                <input
+                  type="checkbox"
+                  checked={waEnableReminders}
+                  onChange={(e) => setWaEnableReminders(e.target.checked)}
+                  className="accent-[#020B2D]"
+                />
+                Appointment Reminders
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer text-slate-800">
+                <input
+                  type="checkbox"
+                  checked={waEnableCancelAlerts}
+                  onChange={(e) => setWaEnableCancelAlerts(e.target.checked)}
+                  className="accent-[#020B2D]"
+                />
+                Cancellation Alerts
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer text-slate-800">
+                <input
+                  type="checkbox"
+                  checked={waEnableRescheduleAlerts}
+                  onChange={(e) => setWaEnableRescheduleAlerts(e.target.checked)}
+                  className="accent-[#020B2D]"
+                />
+                Reschedule Alerts
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer text-slate-800">
+                <input
+                  type="checkbox"
+                  checked={waAllowManualResend}
+                  onChange={(e) => setWaAllowManualResend(e.target.checked)}
+                  className="accent-[#020B2D]"
+                />
+                Allow Manual Resend
+              </label>
             </div>
 
             {/* Webhook callback URL */}

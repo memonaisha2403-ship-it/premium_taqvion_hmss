@@ -119,6 +119,7 @@ export default function App() {
             <Route path="/track/:token" element={<PublicAppointmentTrackPage />} />
             <Route path="/guest-consult/:token" element={<GuestConsultRoomPage />} />
             <Route path="/consult/join/:token" element={<GuestConsultRoomPage />} />
+            <Route path="/consultation/join" element={<GuestConsultRoomPage />} />
             <Route path="*" element={<LoginPage />} />
           </Routes>
         </Suspense>
@@ -142,6 +143,7 @@ export default function App() {
           <Route path="/track/:token" element={<PublicAppointmentTrackPage />} />
           <Route path="/guest-consult/:token" element={<GuestConsultRoomPage />} />
           <Route path="/consult/join/:token" element={<GuestConsultRoomPage />} />
+          <Route path="/consultation/join" element={<GuestConsultRoomPage />} />
 
           {/* Full-screen TV route outside AppShell */}
           <Route

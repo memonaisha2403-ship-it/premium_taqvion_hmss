@@ -296,6 +296,12 @@ interface HospitalIntegrationSecretRecord {
     webhookVerifyToken?: string;
     appSecret?: string;
     otpTemplateName?: string;
+    templateLanguage?: string;
+    consultLinkExpiryHours?: number;
+    enableReminders?: boolean;
+    enableCancellationAlerts?: boolean;
+    enableRescheduleAlerts?: boolean;
+    allowManualResend?: boolean;
     templates: Record<string, string>;
     updatedAt?: string;
   };
@@ -3434,6 +3440,12 @@ export async function createApiApp(): Promise<express.Express> {
             rec?.whatsapp?.otpTemplateName ||
             (process.env.WHATSAPP_OTP_TEMPLATE_NAME || '').trim() ||
             'taqvion_patient_otp',
+          templateLanguage: rec?.whatsapp?.templateLanguage || 'en',
+          consultLinkExpiryHours: Math.max(1, Math.min(168, rec?.whatsapp?.consultLinkExpiryHours || 24)),
+          enableReminders: rec?.whatsapp?.enableReminders !== false,
+          enableCancellationAlerts: rec?.whatsapp?.enableCancellationAlerts !== false,
+          enableRescheduleAlerts: rec?.whatsapp?.enableRescheduleAlerts !== false,
+          allowManualResend: rec?.whatsapp?.allowManualResend !== false,
           templates: { ...DEFAULT_WA_TEMPLATES, ...(rec?.whatsapp?.templates || {}) },
           source: waSource,
           updatedAt: rec?.whatsapp?.updatedAt,
@@ -3601,27 +3613,28 @@ export async function createApiApp(): Promise<express.Express> {
         return {
           ok: false,
           status: 'failed',
-          error: 'WhatsApp Business Cloud API is not configured for this hospital yet. Configure Access Token & Phone Number ID in Admin → Branding & Integrations.',
+          error: 'WhatsApp Business API is not configured. Please contact Hospital Administration.',
         };
       }
 
       const toDigits = normalizePhoneE164(log.recipientPhone);
       if (!isValidWhatsAppE164(toDigits)) {
-        return { ok: false, status: 'failed', error: 'Recipient WhatsApp number must be a valid international number with country code (7–15 digits).' };
+        return { ok: false, status: 'failed', error: 'Recipient WhatsApp number must be a valid international E.164 number with country code (7–15 digits).' };
       }
 
       const paramsList = Object.values(log.variables || {})
         .filter((v) => String(v || '').trim().length > 0)
-        .slice(0, 6)
-        .map((text) => ({ type: 'text', text: String(text).slice(0, 120) }));
+        .slice(0, 8)
+        .map((text) => ({ type: 'text', text: String(text).slice(0, 300) }));
 
+      const templateLanguage = (rec?.whatsapp?.templateLanguage || 'en').trim() || 'en';
       const bodyPayload = {
         messaging_product: 'whatsapp',
         to: toDigits,
         type: 'template',
         template: {
           name: log.templateName || DEFAULT_WA_TEMPLATES[log.templateKey] || 'hms_appointment_confirmation',
-          language: { code: 'en' },
+          language: { code: templateLanguage },
           ...(paramsList.length > 0
             ? { components: [{ type: 'body', parameters: paramsList }] }
             : {}),
@@ -4271,7 +4284,8 @@ export async function createApiApp(): Promise<express.Express> {
       const origin = getOriginForLinks(req);
       const consultJoinUrl = `${origin || ''}/consult/join/${opaqueJoinToken}`;
       const ts = new Date().toISOString();
-      const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      const expiryHours = Math.max(1, Math.min(168, Number(serverIntegrations[hospitalId]?.whatsapp?.consultLinkExpiryHours) || 24));
+      const expiresAt = new Date(Date.now() + expiryHours * 60 * 60 * 1000).toISOString();
 
       // Store hashed opaque join token securely (revoke any previous token for this teleconsult session)
       const hospRec = serverIntegrations[hospitalId] || { hospitalId, tenantId: access.tenantId };
@@ -4565,6 +4579,16 @@ export async function createApiApp(): Promise<express.Express> {
         receptionWhatsAppNumber: String(req.body?.receptionWhatsAppNumber ?? prev?.receptionWhatsAppNumber ?? '').trim(),
         accessToken: incomingToken || prev?.accessToken,
         webhookVerifyToken: incomingVerify || prev?.webhookVerifyToken,
+        appSecret: String(req.body?.appSecret ?? '').trim() || prev?.appSecret,
+        otpTemplateName: String(req.body?.otpTemplateName ?? prev?.otpTemplateName ?? '').trim() || prev?.otpTemplateName,
+        templateLanguage: String(req.body?.templateLanguage ?? prev?.templateLanguage ?? 'en').trim() || 'en',
+        consultLinkExpiryHours: Math.max(1, Math.min(168, Number(req.body?.consultLinkExpiryHours ?? prev?.consultLinkExpiryHours) || 24)),
+        enableReminders: req.body?.enableReminders !== undefined ? Boolean(req.body.enableReminders) : (prev?.enableReminders !== false),
+        enableCancellationAlerts:
+          req.body?.enableCancellationAlerts !== undefined ? Boolean(req.body.enableCancellationAlerts) : (prev?.enableCancellationAlerts !== false),
+        enableRescheduleAlerts:
+          req.body?.enableRescheduleAlerts !== undefined ? Boolean(req.body.enableRescheduleAlerts) : (prev?.enableRescheduleAlerts !== false),
+        allowManualResend: req.body?.allowManualResend !== undefined ? Boolean(req.body.allowManualResend) : (prev?.allowManualResend !== false),
         templates: {
           ...DEFAULT_WA_TEMPLATES,
           ...(prev?.templates || {}),
@@ -4575,6 +4599,77 @@ export async function createApiApp(): Promise<express.Express> {
       serverIntegrations[hospitalId] = existing;
       writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
       res.json(buildPublicIntegrationConfig(hospitalId, access.tenantId));
+    });
+
+    app.post('/api/v1/integrations/whatsapp/test', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!isAdminClaims(claims)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Only Hospital Admin or Owner can test WhatsApp configuration.' });
+        return;
+      }
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Access denied to this hospital.' });
+        return;
+      }
+      const pub = buildPublicIntegrationConfig(hospitalId, access.tenantId).whatsapp;
+      if (!pub.enabled || !pub.hasAccessToken || !pub.phoneNumberId) {
+        res.json({
+          ok: false,
+          status: 'not_configured',
+          message: 'WhatsApp Business API is not configured. Please contact Hospital Administration.',
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        status: 'configured',
+        message: `WhatsApp Cloud API configuration verified locally (Phone ID set, Token ••••${pub.tokenLast4}, Template Language: ${pub.templateLanguage}). Confirm template approval and webhook verification inside Meta Business Manager.`,
+      });
+    });
+
+    app.get('/api/v1/telemedicine/whatsapp-status', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.query.hospitalId || claims.hospitalId || '').trim();
+      const appointmentId = String(req.query.appointmentId || '').trim();
+      const teleconsultId = String(req.query.teleconsultId || '').trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Access denied to this hospital.' });
+        return;
+      }
+      const maskPhone = (p: string) => {
+        const d = String(p || '').replace(/\D+/g, '');
+        if (d.length < 4) return '••••';
+        return `+${d.slice(0, 2)}${'•'.repeat(Math.max(2, d.length - 6))}${d.slice(-4)}`;
+      };
+      const logs = (serverDb.whatsappLogs || [])
+        .filter(
+          (l) =>
+            l.tenantId === access.tenantId &&
+            l.hospitalId === hospitalId &&
+            l.deletedAt === null &&
+            ((appointmentId && l.appointmentId === appointmentId) || (teleconsultId && l.teleconsultId === teleconsultId))
+        )
+        .slice(0, 20)
+        .map((l) => ({
+          id: l.id,
+          maskedPhone: maskPhone(l.recipientPhone),
+          templateName: l.templateName,
+          templateKey: l.templateKey,
+          status: l.status,
+          providerMessageId: l.providerMessageId,
+          attempts: l.attempts,
+          lastError: l.lastError,
+          sentAt: l.lastAttemptAt || l.createdAt,
+          deliveredAt: l.deliveredAt,
+          readAt: l.readAt,
+          sentBy: l.createdBy,
+        }));
+      res.json({ ok: true, logs });
     });
 
     app.get('/api/v1/integrations/whatsapp/logs', (req, res) => {
@@ -4609,6 +4704,22 @@ export async function createApiApp(): Promise<express.Express> {
       const appointmentId = req.body?.appointmentId ? String(req.body.appointmentId).trim() : undefined;
       const teleconsultId = req.body?.teleconsultId ? String(req.body.teleconsultId).trim() : undefined;
       const variables = req.body?.variables && typeof req.body.variables === 'object' ? (req.body.variables as Record<string, string>) : {};
+      const explicitConsent = req.body?.consentConfirmed;
+      if (explicitConsent === false) {
+        res.status(400).json({
+          code: 'CONSENT_REQUIRED',
+          message: 'Patient WhatsApp opt-in consent is required before sending notifications.',
+        });
+        return;
+      }
+
+      if (!isValidWhatsAppE164(normalizePhoneE164(recipientPhone))) {
+        res.status(400).json({
+          code: 'INVALID_WHATSAPP_NUMBER',
+          message: 'Please provide a valid WhatsApp mobile number with country code (E.164 format).',
+        });
+        return;
+      }
 
       if (!serverDb.whatsappLogs) serverDb.whatsappLogs = [];
       const idempotencyKey = `${hospitalId}:${appointmentId || teleconsultId || recipientPhone}:${templateKey}:${recipientRole}`;
@@ -4616,7 +4727,13 @@ export async function createApiApp(): Promise<express.Express> {
         (l) => l.idempotencyKey === idempotencyKey && (l.status === 'sent' || l.status === 'delivered' || l.status === 'read')
       );
       if (existing) {
-        res.json({ log: existing, delivered: true, deduplicated: true });
+        res.json({
+          log: existing,
+          accepted: true,
+          delivered: existing.status === 'delivered' || existing.status === 'read',
+          deduplicated: true,
+          message: 'Appointment message was already submitted to WhatsApp.',
+        });
         return;
       }
 
@@ -4665,7 +4782,14 @@ export async function createApiApp(): Promise<express.Express> {
         serverDb.whatsappLogs = serverDb.whatsappLogs.slice(0, 500);
       }
       persistServerState('whatsapp', new Set([access.tenantId]), false);
-      res.json({ log: logEntry, delivered: result.ok });
+      res.json({
+        log: logEntry,
+        accepted: result.ok,
+        delivered: false, // Never mark delivered merely because the API accepted the request; wait for verified webhook
+        message: result.ok
+          ? 'Appointment message successfully submitted to WhatsApp.'
+          : result.error || 'Message could not be sent. Please verify the WhatsApp configuration or retry.',
+      });
     });
 
     app.post('/api/v1/integrations/whatsapp/retry/:logId', async (req, res) => {
@@ -4702,7 +4826,14 @@ export async function createApiApp(): Promise<express.Express> {
       log.updatedAt = ts;
       log.version = (log.version || 1) + 1;
       persistServerState('whatsapp-retry', new Set([access.tenantId]), false);
-      res.json({ log, delivered: result.ok });
+      res.json({
+        log,
+        accepted: result.ok,
+        delivered: false,
+        message: result.ok
+          ? 'Appointment message successfully submitted to WhatsApp.'
+          : result.error || 'Message could not be sent. Please verify the WhatsApp configuration or retry.',
+      });
     });
 
     // Meta WhatsApp Webhook verification
