@@ -5182,6 +5182,15 @@ export async function createApiApp(): Promise<express.Express> {
         return;
       }
       const actorRole = ctx.isOwnerOrAdmin ? 'admin' : ctx.isDoctor ? 'doctor' : 'reception';
+      if (
+        actorRole === 'doctor' &&
+        tc.branchId &&
+        ctx.allowedBranchIds.size > 0 &&
+        !ctx.allowedBranchIds.has(tc.branchId)
+      ) {
+        res.status(403).json({ code: 'CROSS_BRANCH_DENIED', message: 'You do not have access to this branch consultation.' });
+        return;
+      }
       if (actorRole === 'reception' && !ctx.canManageLinks) {
         res.status(403).json({ code: 'FORBIDDEN', message: 'Reception cannot reveal the raw doctor Google Meet link without permission. Share the secure patient join link instead.' });
         return;
@@ -5222,6 +5231,10 @@ export async function createApiApp(): Promise<express.Express> {
         res.status(403).json({ code: 'CROSS_HOSPITAL_DENIED', message: 'Teleconsultation does not belong to this hospital.' });
         return;
       }
+      if (tc.branchId && ctx.allowedBranchIds.size > 0 && !ctx.allowedBranchIds.has(tc.branchId)) {
+        res.status(403).json({ code: 'CROSS_BRANCH_DENIED', message: 'You do not have access to start a consultation in this branch.' });
+        return;
+      }
       if (!ctx.isDoctor || tc.doctorId !== claims.sub) {
         res.status(403).json({ code: 'FORBIDDEN', message: 'Only the assigned doctor can start and admit the patient into this consultation.' });
         return;
@@ -5249,46 +5262,66 @@ export async function createApiApp(): Promise<express.Express> {
         actorUserId: claims.sub,
         actorName: getActorName(claims),
       });
+
+      // Strict gate: NEVER transition to in_consultation or unlock waiting room if doctor's Google Meet link is missing, disabled, or invalid!
+      if (meeting.provider === 'google_meet_manual' && (!meeting.ok || !meeting.meetingUrl)) {
+        tc.meetingRoomStatus = meeting.state === 'disabled' ? 'disabled' : 'room_pending';
+        tc.meetingProviderStatus = 'not_configured';
+        tc.meetingProviderError = meeting.message;
+        tc.updatedAt = ts;
+        tc.version = (tc.version || 1) + 1;
+        persistServerState('consultation-start-blocked', new Set([ctx.tenantId]), false);
+        const errorCode =
+          meeting.state === 'disabled'
+            ? 'DOCTOR_MEETING_DISABLED'
+            : meeting.state === 'forbidden'
+              ? 'FORBIDDEN'
+              : 'DOCTOR_MEETING_NOT_CONFIGURED';
+        res.status(meeting.status || 422).json({
+          ok: false,
+          code: errorCode,
+          message: meeting.message,
+          meeting,
+        });
+        return;
+      }
+
+      const wasAlreadyInProgress = tc.status === 'in_consultation';
+      const wasPatientWaiting = tc.status === 'patient_waiting';
       tc.status = 'in_consultation';
       tc.doctorJoinedAt = tc.doctorJoinedAt || ts;
       tc.startedAt = tc.startedAt || ts;
-      if (meeting.provider === 'google_meet_manual') {
-        if (meeting.ok && meeting.meetingUrl) {
-          const encryptedLatest = encryptMeetingUrl(meeting.meetingUrl, getOtpHashSecret());
-          tc.videoProvider = 'google_meet_manual';
-          tc.meetingUrl = undefined;
-          tc.meetingUrlEncrypted = encryptedLatest;
-          tc.doctorMeetingConfigId = meeting.configId;
-          tc.meetingProviderStatus = 'created';
-          tc.meetingProviderError = undefined;
-          tc.roomLastError = undefined;
-          tc.meetingRoomStatus = 'ready';
-          // Seamlessly upgrade any existing active opaque patient token for this session to google_meet_manual
-          const hospRec = serverIntegrations[hospitalId];
-          if (hospRec?.consultJoinTokens?.length) {
-            let tokenUpdated = false;
-            const nowMs = Date.now();
-            for (const tok of hospRec.consultJoinTokens) {
-              if (
-                tok.teleconsultId === tc.id &&
-                !tok.revokedAt &&
-                Date.parse(tok.expiresAt) > nowMs &&
-                tok.doctorId === tc.doctorId
-              ) {
-                tok.provider = 'google_meet_manual';
-                tok.encryptedMeetingUrl = encryptedLatest;
-                tok.doctorMeetingConfigId = meeting.configId;
-                tokenUpdated = true;
-              }
-            }
-            if (tokenUpdated) {
-              writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      if (meeting.provider === 'google_meet_manual' && meeting.ok && meeting.meetingUrl) {
+        const encryptedLatest = encryptMeetingUrl(meeting.meetingUrl, getOtpHashSecret());
+        tc.videoProvider = 'google_meet_manual';
+        tc.meetingUrl = undefined;
+        tc.meetingUrlEncrypted = encryptedLatest;
+        tc.doctorMeetingConfigId = meeting.configId;
+        tc.meetingProviderStatus = 'created';
+        tc.meetingProviderError = undefined;
+        tc.roomLastError = undefined;
+        tc.meetingRoomStatus = 'ready';
+        // Seamlessly upgrade any existing active opaque patient token for this session to google_meet_manual
+        const hospRec = serverIntegrations[hospitalId];
+        if (hospRec?.consultJoinTokens?.length) {
+          let tokenUpdated = false;
+          const nowMs = Date.now();
+          for (const tok of hospRec.consultJoinTokens) {
+            if (
+              tok.teleconsultId === tc.id &&
+              !tok.revokedAt &&
+              Date.parse(tok.expiresAt) > nowMs &&
+              tok.doctorId === tc.doctorId
+            ) {
+              tok.provider = 'google_meet_manual';
+              tok.encryptedMeetingUrl = encryptedLatest;
+              tok.doctorMeetingConfigId = meeting.configId;
+              tokenUpdated = true;
             }
           }
-        } else {
-          tc.meetingRoomStatus = meeting.state === 'disabled' ? 'disabled' : 'room_pending';
-          tc.meetingProviderStatus = 'not_configured';
-          tc.meetingProviderError = meeting.message;
+          if (tokenUpdated) {
+            writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+          }
         }
       } else {
         tc.meetingRoomStatus = meeting.ok ? 'ready' : 'room_pending';
@@ -5305,13 +5338,20 @@ export async function createApiApp(): Promise<express.Express> {
         'update',
         'telemedicine',
         tc.id,
-        `Doctor started consultation and admitted patient for ${tc.roomCode}`
+        wasAlreadyInProgress
+          ? `Doctor rejoined consultation Google Meet room for ${tc.roomCode}`
+          : `Doctor started consultation and admitted patient for ${tc.roomCode}`
       );
       persistServerState('consultation-start', new Set([ctx.tenantId]), false);
       res.json({
         ok: true,
         teleconsultId: tc.id,
+        appointmentId: tc.appointmentId,
+        doctorId: tc.doctorId,
         status: tc.status,
+        doctorStarted: true,
+        rejoined: wasAlreadyInProgress,
+        patientWasWaiting: wasPatientWaiting,
         meeting,
       });
     });

@@ -158,6 +158,11 @@ export const doctorMeetingLinksClient = {
     ok: boolean;
     status: string;
     teleconsultId: string;
+    appointmentId?: string;
+    doctorId?: string;
+    doctorStarted?: boolean;
+    rejoined?: boolean;
+    patientWasWaiting?: boolean;
     meeting?: ResolvedDoctorMeetingResult;
   }> {
     const res = await fetch('/api/v1/telemedicine/consultations/start', {

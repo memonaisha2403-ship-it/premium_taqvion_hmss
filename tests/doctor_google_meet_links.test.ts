@@ -1282,3 +1282,303 @@ test('Regression: Hospital videoProviderMode=jitsi MUST still use configured doc
   }
 });
 
+test('3-Doctor E2E: Doctor Start/Rejoin & Patient WhatsApp Join resolve identical Google Meet URL (no Jitsi, no hospital fallback, waiting-room sync, strict RBAC & missing-link block)', async () => {
+  const origCwd = process.cwd();
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'taqvion-3doc-join-'));
+  process.chdir(tempDir);
+
+  const savedEnv = {
+    NODE_ENV: process.env.NODE_ENV,
+    OTP_HASH_SECRET: process.env.OTP_HASH_SECRET,
+    DATABASE_URL: process.env.DATABASE_URL,
+  };
+  process.env.NODE_ENV = 'test';
+  process.env.OTP_HASH_SECRET = '3doc-join-secret-key-32-bytes!!!';
+  delete process.env.DATABASE_URL;
+
+  const { createApiApp } = await import(`../server-api.ts?3doc=${Date.now()}-${Math.random()}`);
+  const app = await createApiApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    const reqJson = async (urlPath: string, method: string, body?: unknown, token?: string) => {
+      const headers: Record<string, string> = {};
+      if (body !== undefined) headers['Content-Type'] = 'application/json';
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(`${baseUrl}${urlPath}`, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      return { status: res.status, data };
+    };
+
+    const loginDemo = async (email: string) => {
+      const res = await reqJson('/api/v1/auth/demo-login', 'POST', { email });
+      assert.equal(res.status, 200);
+      return {
+        token: String(res.data.accessToken || res.data.token || ''),
+        userId: String((res.data.user as { id?: string })?.id || (res.data.session as { userId?: string })?.userId || ''),
+        hospitalId: String((res.data.session as { hospitalId?: string })?.hospitalId || ''),
+      };
+    };
+
+    const loginPwd = async (email: string, password: string) => {
+      const res = await reqJson('/api/v1/auth/login', 'POST', { email, password });
+      assert.equal(res.status, 200);
+      return String(res.data.accessToken || res.data.token || '');
+    };
+
+    const owner = await loginDemo('owner@arogyacare.in');
+    const reception = await loginDemo('reception@arogyacare.in');
+    const hospitalId = owner.hospitalId || 'hosp-arogya-1';
+
+    // Leave hospital videoProviderMode as 'jitsi' to prove zero Jitsi fallback for configured doctors
+    await reqJson('/api/v1/integrations/google', 'POST', { hospitalId, videoProviderMode: 'jitsi', jitsiEnabled: true }, owner.token);
+
+    const snapRes = await reqJson('/api/v1/state/snapshot', 'GET', undefined, owner.token);
+    const state = (snapRes.data.db || snapRes.data) as Record<string, unknown>;
+    const users = state.users as Record<string, unknown>[];
+    const memberships = state.memberships as Record<string, unknown>[];
+    const roles = state.roles as Record<string, unknown>[];
+    const branches = state.branches as Record<string, unknown>[];
+    const patients = state.patients as Record<string, unknown>[];
+    const appointments = state.appointments as Record<string, unknown>[];
+    const teleconsultSessions = state.teleconsultSessions as Record<string, unknown>[];
+
+    const primaryBranch = branches.find((b) => b.hospitalId === hospitalId && b.deletedAt === null)!;
+    const branchId = String(primaryBranch.id);
+    const tenantId = String(primaryBranch.tenantId);
+    const doctorRole = roles.find((r) => r.code === 'doctor' && r.tenantId === tenantId) || roles.find((r) => r.code === 'doctor')!;
+    const patientId = String(patients.find((p) => p.hospitalId === hospitalId)?.id || 'pat-1');
+    const nowIso = new Date().toISOString();
+    const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+    const todayIst = istNow.toISOString().slice(0, 10);
+    const nowSlotIst = istNow.toISOString().slice(11, 16);
+
+    const base = (id: string) => ({
+      id,
+      tenantId,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      createdBy: owner.userId,
+      version: 1,
+      deletedAt: null,
+    });
+
+    const doctors = [
+      { key: 'A', id: 'user-3doc-a', email: 'doc.a.3@arogyacare.in', name: 'ankit parmar', dept: 'Cardiology', url: 'https://meet.google.com/aaa-bbbb-ccc', tcId: 'tc-3doc-a', apptId: 'appt-3doc-a', patName: 'Patient A' },
+      { key: 'B', id: 'user-3doc-b', email: 'doc.b.3@arogyacare.in', name: 'Dr. B Patel', dept: 'Dermatology', url: 'https://meet.google.com/ddd-eeee-fff', tcId: 'tc-3doc-b', apptId: 'appt-3doc-b', patName: 'Patient B' },
+      { key: 'C', id: 'user-3doc-c', email: 'doc.c.3@arogyacare.in', name: 'Dr. C Shah', dept: 'General Medicine', url: 'https://meet.google.com/ggg-hhhh-iii', tcId: 'tc-3doc-c', apptId: 'appt-3doc-c', patName: 'Patient C' },
+    ];
+    const missingDoc = { id: 'user-3doc-missing', email: 'doc.missing.3@arogyacare.in', name: 'Dr. Missing Link', dept: 'ENT', tcId: 'tc-3doc-missing', apptId: 'appt-3doc-missing' };
+
+    for (const d of [...doctors, missingDoc]) {
+      users.push({ ...base(d.id), email: d.email, fullName: d.name, mobile: '9825011223', department: d.dept, isActive: true, passwordDemo: 'ThreeDoc#2026' });
+      memberships.push({ ...base(`mem-${d.id}`), userId: d.id, hospitalId, branchId, allowedBranchIds: [branchId], roleIds: [doctorRole.id], isActive: true, status: 'active' });
+      appointments.push({
+        ...base(d.apptId),
+        hospitalId,
+        branchId,
+        patientId,
+        patientName: 'patName' in d ? d.patName : 'Patient M',
+        doctorId: d.id,
+        doctorName: d.name,
+        departmentName: d.dept,
+        appointmentDate: todayIst,
+        slotTime: nowSlotIst,
+        status: 'booked',
+        appointmentType: 'teleconsultation',
+      });
+      teleconsultSessions.push({
+        ...base(d.tcId),
+        hospitalId,
+        branchId,
+        appointmentId: d.apptId,
+        appointmentType: 'teleconsultation',
+        roomCode: `VC-${d.tcId.toUpperCase()}`,
+        patientId,
+        patientName: 'patName' in d ? d.patName : 'Patient M',
+        patientUhid: `UH-${d.tcId.toUpperCase()}`,
+        patientAgeYears: 35,
+        patientMobile: '9825099887',
+        doctorId: d.id,
+        doctorName: d.name,
+        departmentName: d.dept,
+        scheduledDate: todayIst,
+        slotTime: nowSlotIst,
+        bookingSource: 'reception',
+        chiefComplaint: 'Online consult',
+        status: 'booked',
+        videoProvider: 'google_meet_manual',
+        serviceId: 'svc-tele',
+        feePaise: 50000,
+        paymentStatus: 'paid',
+        recordingEnabled: false,
+        patientRecordingConsent: false,
+      });
+    }
+
+    assert.equal((await reqJson('/api/v1/state/sync', 'POST', { db: state }, owner.token)).status, 200);
+
+    // Configure Doctor A, B, C meeting links (intentionally NOT configuring missingDoc)
+    for (const d of doctors) {
+      const saveRes = await reqJson(
+        '/api/v1/telemedicine/doctor-meeting-links',
+        'POST',
+        { hospitalId, branchId, doctorId: d.id, meetingUrl: d.url, isActive: true },
+        owner.token
+      );
+      assert.equal(saveRes.status, 200);
+    }
+
+    const tokens: Record<string, string> = {};
+    for (const d of [...doctors, missingDoc]) {
+      tokens[d.id] = await loginPwd(d.email, 'ThreeDoc#2026');
+    }
+
+    const reportLines: string[] = ['--- SECTION 13 VERIFICATION OUTPUT ---'];
+
+    for (const d of doctors) {
+      // 1. Reception generates secure opaque patient link (WhatsApp workflow)
+      const genRes = await reqJson(
+        '/api/v1/telemedicine/meeting/generate',
+        'POST',
+        { hospitalId, teleconsultId: d.tcId, appointmentId: d.apptId },
+        reception.token
+      );
+      assert.equal(genRes.status, 200);
+      assert.equal(genRes.data.provider, 'google_meet_manual');
+      assert.equal(genRes.data.meetingUrl, '');
+      const opaqueToken = String(genRes.data.consultJoinUrl).split('/').pop()!;
+
+      // 2. Patient opens WhatsApp link BEFORE doctor starts -> MUST NOT receive Meet URL, state becomes patient_waiting
+      const preConsent = await reqJson(`/api/v1/public/consult/join/${opaqueToken}/consent`, 'POST', {
+        consentAccepted: true,
+        viewerName: d.patName,
+      });
+      assert.equal(preConsent.status, 200);
+      assert.equal(preConsent.data.meetingReleased, false);
+      assert.equal(preConsent.data.waitingReason, 'waiting_for_doctor');
+      assert.ok(!preConsent.data.meetingUrl);
+
+      // 3. Wrong doctor attempting to start MUST fail with 403
+      const wrongDoc = doctors.find((x) => x.id !== d.id)!;
+      const crossStart = await reqJson(
+        '/api/v1/telemedicine/consultations/start',
+        'POST',
+        { hospitalId, teleconsultId: d.tcId },
+        tokens[wrongDoc.id]
+      );
+      assert.equal(crossStart.status, 403);
+
+      // 4. Assigned doctor clicks Start Video Consultation -> resolves exact Link A/B/C & marks in_consultation
+      const startRes = await reqJson(
+        '/api/v1/telemedicine/consultations/start',
+        'POST',
+        { hospitalId, teleconsultId: d.tcId },
+        tokens[d.id]
+      );
+      assert.equal(startRes.status, 200);
+      assert.equal(startRes.data.status, 'in_consultation');
+      assert.equal(startRes.data.doctorStarted, true);
+      assert.equal(startRes.data.patientWasWaiting, true);
+      const doctorUrl = String((startRes.data.meeting as { meetingUrl?: string }).meetingUrl || '');
+      assert.equal(doctorUrl, d.url);
+
+      // 5. Doctor clicks Rejoin Video Consultation -> returns EXACT SAME Google Meet URL (no new room, no Jitsi, no OAuth)
+      const rejoinRes = await reqJson(
+        '/api/v1/telemedicine/meetings/resolve',
+        'POST',
+        { hospitalId, teleconsultId: d.tcId },
+        tokens[d.id]
+      );
+      assert.equal(rejoinRes.status, 200);
+      assert.equal(String(rejoinRes.data.meetingUrl), d.url);
+
+      // 6. Patient gateway polls -> meetingReadyToJoin=true -> Join Google Meet unlocks exact SAME Google Meet URL!
+      const infoReady = await reqJson(`/api/v1/public/consult/join/${opaqueToken}`, 'GET');
+      assert.equal(infoReady.status, 200);
+      assert.equal(infoReady.data.meetingReadyToJoin, true);
+      assert.equal(infoReady.data.doctorJoined, true);
+
+      const patJoin = await reqJson(`/api/v1/public/consult/join/${opaqueToken}/consent`, 'POST', {
+        consentAccepted: true,
+        viewerName: d.patName,
+      });
+      assert.equal(patJoin.status, 200);
+      assert.equal(patJoin.data.meetingReleased, true);
+      const patientUrl = String(patJoin.data.meetingUrl || '');
+      assert.equal(patientUrl, d.url);
+      assert.equal(patientUrl, doctorUrl);
+
+      // Verify other doctors' URLs are strictly different
+      for (const other of doctors) {
+        if (other.id !== d.id) {
+          assert.notEqual(patientUrl, other.url);
+        }
+      }
+
+      reportLines.push(
+        `Appointment ID: ${d.apptId}`,
+        `Assigned Doctor ID: ${d.id}`,
+        `Logged-in Doctor ID: ${d.id}`,
+        `Patient Waiting State: patient_waiting -> admitted`,
+        `Doctor Start State: ${String(startRes.data.status)} (rejoin verified: true)`,
+        `Doctor Resolved Meeting URL (masked): ${maskMeetingUrl(doctorUrl)}`,
+        `Patient Resolved Meeting URL (masked): ${maskMeetingUrl(patientUrl)}`,
+        `Both URLs Match: ${doctorUrl === patientUrl ? 'YES' : 'NO'}`,
+        `Provider: Google Meet`,
+        `Fallback Used: NO`,
+        '---'
+      );
+    }
+
+    // 10. Missing meeting configuration blocks start cleanly with 422 (does NOT transition to in_consultation!)
+    const missingStart = await reqJson(
+      '/api/v1/telemedicine/consultations/start',
+      'POST',
+      { hospitalId, teleconsultId: missingDoc.tcId },
+      tokens[missingDoc.id]
+    );
+    assert.equal(missingStart.status, 422);
+    assert.equal(missingStart.data.code, 'DOCTOR_MEETING_NOT_CONFIGURED');
+
+    const postMissingSnap = await reqJson('/api/v1/state/snapshot', 'GET', undefined, owner.token);
+    const postMissingDb = (postMissingSnap.data.db || postMissingSnap.data) as Record<string, unknown>;
+    const missingTcRow = (postMissingDb.teleconsultSessions as Record<string, unknown>[]).find((s) => s.id === missingDoc.tcId)!;
+    assert.equal(missingTcRow.status, 'booked', 'Missing Google Meet link must NOT transition session to in_consultation!');
+
+    // Check completed consultation closes further HMS admission
+    missingTcRow.status = 'completed';
+    const docATc = (postMissingDb.teleconsultSessions as Record<string, unknown>[]).find((s) => s.id === doctors[0].tcId)!;
+    docATc.status = 'completed';
+    docATc.version = Number(docATc.version || 1) + 5;
+    docATc.updatedAt = new Date(Date.now() + 2000).toISOString();
+    await reqJson('/api/v1/state/sync', 'POST', { db: postMissingDb }, owner.token);
+
+    const closedResolve = await reqJson(
+      '/api/v1/telemedicine/meetings/resolve',
+      'POST',
+      { hospitalId, teleconsultId: doctors[0].tcId },
+      tokens[doctors[0].id]
+    );
+    assert.equal(closedResolve.data.ok, false);
+    assert.equal(closedResolve.data.state, 'closed');
+
+    reportLines.push('------------------------------------');
+    console.log(reportLines.join('\n'));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    process.chdir(origCwd);
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+

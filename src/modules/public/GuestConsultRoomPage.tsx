@@ -325,7 +325,7 @@ export function GuestConsultRoomPage() {
     setDirectError(null);
     setDirectErrorCode(null);
     refreshDirectInfo(cancelledRef);
-    const poll = window.setInterval(() => refreshDirectInfo(cancelledRef), 10000);
+    const poll = window.setInterval(() => refreshDirectInfo(cancelledRef), 5000);
     return () => {
       cancelledRef.cancelled = true;
       window.clearInterval(poll);
@@ -669,7 +669,9 @@ export function GuestConsultRoomPage() {
                 </label>
 
                 <Button type="submit" variant="primary" className="w-full" isLoading={unlocking} leftIcon={<Video className="h-4 w-4" />}>
-                  Accept Consent &amp; Join Waiting Room
+                  {directInfo.meetingReadyToJoin && (directInfo.provider === 'google_meet_manual' || directInfo.provider === 'google_meet')
+                    ? 'Accept Consent & Join Google Meet'
+                    : 'Accept Consent & Join Waiting Room'}
                 </Button>
               </form>
             ) : !unlockedUrl && waitingGate ? (
@@ -681,13 +683,17 @@ export function GuestConsultRoomPage() {
                       ? 'Doctor is Finishing Previous Consultation'
                       : waitingGate.reason === 'doctor_link_unavailable'
                         ? 'Video Room Pending Setup'
-                        : 'Waiting for Your Doctor to Admit You'}
+                        : 'Waiting for Doctor'}
                   </div>
                   <StatusChip tone="amber" label="HMS Waiting Room" />
                 </div>
-                <p>{waitingGate.message}</p>
+                <p>
+                  {waitingGate.reason === 'waiting_for_doctor' || !waitingGate.reason
+                    ? 'Please keep this page open. Your Join Google Meet button will enable automatically when your assigned doctor starts the consultation.'
+                    : waitingGate.message}
+                </p>
                 <p className="text-[11px] text-amber-900/80">
-                  This screen checks automatically every 10 seconds and will reveal your Join Video Consultation button as soon as your assigned doctor starts your visit. No meeting link is exposed before admission.
+                  This screen refreshes automatically every 5 seconds. No meeting link is exposed before admission.
                 </p>
                 <div className="flex flex-wrap gap-2">
                   <Button
@@ -705,15 +711,15 @@ export function GuestConsultRoomPage() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="font-bold flex items-center gap-1.5 text-sm">
                     <CheckCircle2 className="h-4 w-4 text-emerald-700" />
-                    {callState === 'connected' ? 'Doctor Ready — Join Video Call Now' : 'Waiting Room Ready — You May Enter the Call'}
+                    {callState === 'connected' ? 'Your doctor is ready.' : 'Waiting Room Ready — You May Enter the Call'}
                   </div>
                   <StatusChip
                     tone={callState === 'connected' ? 'green' : 'amber'}
-                    label={callState === 'connected' ? 'Connected / Ready' : 'Waiting for Doctor'}
+                    label={callState === 'connected' ? 'Doctor Ready' : 'Waiting for Doctor'}
                   />
                 </div>
                 <p>
-                  Stop preview or click below to enter the private <strong>{providerDisplayName(directInfo.provider)}</strong> room.
+                  Click below to enter the private <strong>{providerDisplayName(directInfo.provider)}</strong> room.
                   {directInfo.provider === 'google_meet_manual'
                     ? ' If Google Meet displays "Ask to join", wait briefly for your doctor to admit you inside Google Meet.'
                     : ' Both you and your doctor join this exact appointment-specific room.'}
@@ -730,7 +736,9 @@ export function GuestConsultRoomPage() {
                     className="inline-flex flex-1 min-w-[200px] items-center justify-center gap-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 px-4 py-3 text-sm font-bold text-white transition-colors"
                   >
                     <Video className="h-4 w-4" />
-                    Join {providerDisplayName(directInfo.provider)} Consultation
+                    {directInfo.provider === 'google_meet_manual' || directInfo.provider === 'google_meet'
+                      ? 'Join Google Meet'
+                      : `Join ${providerDisplayName(directInfo.provider)} Consultation`}
                     <ExternalLink className="h-4 w-4" />
                   </a>
                   <Button

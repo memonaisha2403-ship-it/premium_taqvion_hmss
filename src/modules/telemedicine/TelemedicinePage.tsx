@@ -25,7 +25,7 @@ import {
 } from 'lucide-react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api } from '../../api';
-import { flushSyncNow, getCloudSyncStatus, subscribeCloudSync, type CloudSyncStatus } from '../../api/cloudSync';
+import { flushSyncNow, getCloudSyncStatus, pullServerSnapshot, subscribeCloudSync, type CloudSyncStatus } from '../../api/cloudSync';
 import { integrationsClient } from '../../api/integrationsClient';
 import { doctorMeetingLinksClient } from '../../api/doctorMeetingLinksClient';
 import { useAuthStore } from '../../store/useAuthStore';
@@ -81,7 +81,13 @@ export function TelemedicinePage() {
   const [openingMeetId, setOpeningMeetId] = useState<string | null>(null);
   const [startingConsultId, setStartingConsultId] = useState<string | null>(null);
   const [repairingSessionId, setRepairingSessionId] = useState<string | null>(null);
-  const [doctorOpenMeetUrl, setDoctorOpenMeetUrl] = useState<{ doctorName: string; patientName: string; url: string } | null>(null);
+  const [doctorOpenMeetUrl, setDoctorOpenMeetUrl] = useState<{
+    doctorName: string;
+    patientName: string;
+    url: string;
+    mode: 'start' | 'rejoin';
+    roomCode?: string;
+  } | null>(null);
 
   useEffect(() => subscribeCloudSync((st) => setCloudSync(st)), []);
 
@@ -257,6 +263,23 @@ export function TelemedicinePage() {
   }, [session, activeDocId, schedDate, tick]);
 
   const refresh = () => setTick((t) => t + 1);
+
+  // Live waiting-room synchronization for doctors & reception while viewing My Online Appointments / Queue
+  useEffect(() => {
+    if (!session?.hospitalId || tab !== 'queue') return;
+    let active = true;
+    const syncId = window.setInterval(() => {
+      void pullServerSnapshot(false)
+        .then((updated) => {
+          if (active && updated) setTick((t) => t + 1);
+        })
+        .catch(() => {});
+    }, 8000);
+    return () => {
+      active = false;
+      window.clearInterval(syncId);
+    };
+  }, [session?.hospitalId, tab]);
 
   // Auto-open matching room when navigated via /teleconsult/doctor/:appointmentId
   useEffect(() => {
@@ -847,17 +870,22 @@ export function TelemedicinePage() {
         hospitalId: session.hospitalId,
         teleconsultId: tcId,
       });
+      await pullServerSnapshot(false).catch(() => false);
       pushToast({
         variant: 'success',
-        title: 'Consultation started — patient admitted',
-        message: 'Waiting room gate released for this patient only.',
+        title: out.rejoined ? 'Ready to rejoin your Google Meet room' : 'Consultation started — patient admitted',
+        message: out.rejoined
+          ? 'Reopening your assigned Google Meet room without creating a new session.'
+          : 'Waiting room notified: your patient can now click Join Google Meet.',
       });
       if (out.meeting?.meetingUrl && out.meeting.provider === 'google_meet_manual') {
         const s = sessions.find((x) => x.id === tcId);
         setDoctorOpenMeetUrl({
-          doctorName: s?.doctorName || 'Doctor',
+          doctorName: s?.doctorName || session.userName || 'Doctor',
           patientName: s?.patientName || 'Patient',
           url: out.meeting.meetingUrl,
+          mode: out.rejoined ? 'rejoin' : 'start',
+          roomCode: s?.roomCode,
         });
       }
       refresh();
@@ -883,9 +911,11 @@ export function TelemedicinePage() {
       if (res.ok && res.meetingUrl) {
         const s = sessions.find((x) => x.id === tcId);
         setDoctorOpenMeetUrl({
-          doctorName: s?.doctorName || 'Doctor',
+          doctorName: s?.doctorName || session.userName || 'Doctor',
           patientName: s?.patientName || 'Patient',
           url: res.meetingUrl,
+          mode: s?.status === 'in_consultation' ? 'rejoin' : 'start',
+          roomCode: s?.roomCode,
         });
       } else {
         pushToast({
@@ -1130,7 +1160,9 @@ export function TelemedicinePage() {
             tab === 'queue' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
           }`}
         >
-          Waiting Room &amp; Sessions ({myOrBranchSessions.length})
+          {session.activeRoleCode === 'doctor' || session.activeRoleCode === 'resident'
+            ? `My Online Appointments (${myOrBranchSessions.length})`
+            : `Waiting Room & Sessions (${myOrBranchSessions.length})`}
         </button>
         {can('telemedicine.create') && (
           <button
@@ -1180,7 +1212,9 @@ export function TelemedicinePage() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-sm font-bold text-[#020B2D] flex items-center gap-2">
                   <Users className="h-4 w-4" />
-                  Doctor Waiting Room &amp; Active Teleconsultations ({waitingQueue.length})
+                  {session.activeRoleCode === 'doctor' || session.activeRoleCode === 'resident'
+                    ? `My Online Appointments (${waitingQueue.length} active)`
+                    : `Doctor Waiting Room & Active Teleconsultations (${waitingQueue.length})`}
                 </h2>
                 <span className="text-[11px] text-slate-500">Strict access: Assigned Doctor + Linked Patient only</span>
               </div>
@@ -1239,7 +1273,15 @@ export function TelemedicinePage() {
                                   ? 'neutral'
                                   : 'red'
                               }
-                              label={tc.status.replace('_', ' ')}
+                              label={
+                                tc.status === 'in_consultation'
+                                  ? 'In Progress'
+                                  : tc.status === 'patient_waiting'
+                                    ? 'Patient Waiting'
+                                    : tc.status === 'booked'
+                                      ? 'Booked / Upcoming'
+                                      : tc.status.replace('_', ' ')
+                              }
                             />
                             <StatusChip
                               tone={tc.paymentStatus === 'paid' ? 'green' : 'red'}
@@ -1247,10 +1289,24 @@ export function TelemedicinePage() {
                             />
                           </div>
                           <div className="text-[11px] text-slate-600">
-                            {tc.scheduledDate} · {tc.slotTime} · <strong>{tc.doctorName}</strong> ({tc.departmentName}) ·{' '}
-                            {tc.chiefComplaint}
+                            <span className="font-mono text-slate-500">Appt ID: {tc.appointmentId}</span> · {tc.scheduledDate} · {tc.slotTime} ·{' '}
+                            <strong>{tc.doctorName}</strong> ({tc.departmentName}) · {tc.chiefComplaint}
                           </div>
                           <div className="text-[11px] text-slate-500 flex flex-wrap gap-3 items-center">
+                            <span>
+                              Patient Waiting:{' '}
+                              <strong className={tc.status === 'patient_waiting' ? 'text-amber-800' : tc.status === 'in_consultation' ? 'text-emerald-700' : 'text-slate-700'}>
+                                {tc.status === 'patient_waiting'
+                                  ? 'Patient Waiting'
+                                  : tc.status === 'in_consultation'
+                                    ? 'Admitted / In Call'
+                                    : tc.status === 'completed'
+                                      ? 'Completed'
+                                      : tc.status === 'cancelled' || tc.status === 'no_show'
+                                        ? 'Closed'
+                                        : 'Not Joined Yet'}
+                              </strong>
+                            </span>
                             <span>Consent: {tc.preConsultConsent ? `Accepted (${tc.preConsultConsent.language.toUpperCase()})` : 'Pending'}</span>
                             <span>ID Check: {tc.identityCheck ? 'Confirmed' : 'Pending'}</span>
                             <span>Recording: {tc.recordingEnabled ? 'ON' : 'OFF (Default)'}</span>
@@ -1380,24 +1436,31 @@ export function TelemedicinePage() {
                                 isLoading={startingConsultId === tc.id}
                                 onClick={() => void handleDoctorStartConsultation(tc.id)}
                               >
-                                Start / Admit
+                                Start Video Consultation
                               </Button>
                               <Button variant="outline" size="sm" onClick={() => handleDoctorReady(tc.id)}>
                                 Doctor Ready Alert
                               </Button>
                             </>
                           )}
-                          {isAssignedDoctor && isManualDoctorMeet && tc.status !== 'cancelled' && tc.status !== 'completed' && tc.status !== 'no_show' && (
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              leftIcon={<ExternalLink className="h-3.5 w-3.5" />}
-                              isLoading={openingMeetId === tc.id}
-                              onClick={() => void handleDoctorOpenGoogleMeet(tc.id)}
-                            >
-                              Open My Google Meet
+                          {isAssignedDoctor &&
+                            isManualDoctorMeet &&
+                            tc.status === 'in_consultation' && (
+                              <Button
+                                variant="primary"
+                                size="sm"
+                                leftIcon={<ExternalLink className="h-3.5 w-3.5" />}
+                                isLoading={openingMeetId === tc.id}
+                                onClick={() => void handleDoctorOpenGoogleMeet(tc.id)}
+                              >
+                                Rejoin Video Consultation
+                              </Button>
+                            )}
+                          <Link to={`/patients/${tc.patientId}`}>
+                            <Button variant="outline" size="sm">
+                              View Patient
                             </Button>
-                          )}
+                          </Link>
                           {(tc.status === 'booked' || tc.status === 'patient_waiting') &&
                             tc.videoProvider === 'jitsi' &&
                             (can('telemedicine.update') || isAssignedDoctor) && (
@@ -1438,14 +1501,15 @@ export function TelemedicinePage() {
                                         outcome: 'completed',
                                         reasonOrNotes: 'Completed by assigned doctor from queue',
                                       });
-                                      pushToast({ variant: 'success', title: 'Consultation marked completed' });
+                                      void flushSyncNow();
+                                      pushToast({ variant: 'success', title: 'Consultation completed — HMS admission closed' });
                                       refresh();
                                     } catch (err) {
                                       pushToast({ variant: 'error', title: 'Complete failed', message: err instanceof Error ? err.message : '' });
                                     }
                                   }}
                                 >
-                                  Complete
+                                  Complete Consultation
                                 </Button>
                               )}
                               <Button
@@ -2626,14 +2690,18 @@ export function TelemedicinePage() {
         </div>
       </Modal>
 
-      {/* Doctor Open Google Meet Modal */}
+      {/* Doctor Open / Rejoin Google Meet Modal */}
       <Modal
         open={Boolean(doctorOpenMeetUrl)}
         onClose={() => setDoctorOpenMeetUrl(null)}
-        title="Open Your Google Meet Room"
+        title={
+          doctorOpenMeetUrl?.mode === 'rejoin'
+            ? 'Rejoin Video Consultation (Google Meet)'
+            : 'Start Video Consultation (Google Meet)'
+        }
         subtitle={
           doctorOpenMeetUrl
-            ? `${doctorOpenMeetUrl.doctorName} — Patient: ${doctorOpenMeetUrl.patientName}`
+            ? `${doctorOpenMeetUrl.doctorName} — Patient: ${doctorOpenMeetUrl.patientName}${doctorOpenMeetUrl.roomCode ? ` (${doctorOpenMeetUrl.roomCode})` : ''}`
             : undefined
         }
         maxWidthClass="max-w-md"
@@ -2650,7 +2718,7 @@ export function TelemedicinePage() {
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#020B2D] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0b1b54]"
               >
                 <ExternalLink className="h-3.5 w-3.5" />
-                Open My Google Meet
+                {doctorOpenMeetUrl.mode === 'rejoin' ? 'Rejoin Google Meet' : 'Open Google Meet'}
               </a>
             )}
           </div>
@@ -2658,10 +2726,12 @@ export function TelemedicinePage() {
       >
         <div className="space-y-2.5 text-xs text-slate-700">
           <p>
-            This opens your assigned personal Google Meet room. Because Google Meet admission is controlled by Google Meet host settings, keep <strong>Ask to join / Host Management</strong> enabled so only the admitted patient joins.
+            {doctorOpenMeetUrl?.mode === 'rejoin'
+              ? 'This reopens your exact same saved Google Meet room without creating a new room or changing your patient link.'
+              : 'Your patient waiting room has been notified that you are ready. Click below to open your assigned Google Meet room in a new tab.'}
           </p>
           <p className="text-[11px] text-slate-500">
-            After finishing with this patient, click <strong>Complete</strong> in the HMS queue before admitting the next waiting patient.
+            Because Google Meet admission is controlled by Google Meet host settings, keep <strong>Ask to join / Host Management</strong> enabled. After finishing, click <strong>Complete Consultation</strong> in My Online Appointments.
           </p>
         </div>
       </Modal>
