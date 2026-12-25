@@ -1,15 +1,21 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
+  Camera,
+  CameraOff,
   CheckCircle2,
   Clock,
   ExternalLink,
+  FlipHorizontal2,
   Lock,
+  Mic,
+  MicOff,
   RefreshCw,
   ShieldCheck,
   Users,
   Video,
+  Volume2,
 } from 'lucide-react';
 import { integrationsClient } from '../../api/integrationsClient';
 import { isSafeImageUrl } from '../../components/common/HospitalBrandMark';
@@ -32,10 +38,11 @@ export function GuestConsultRoomPage() {
   const inviteToken = paramToken || queryToken;
   const location = useLocation();
   const isDirectConsultRoute =
+    location.pathname.startsWith('/teleconsult/patient/') ||
     location.pathname.startsWith('/consult/join/') ||
     location.pathname.startsWith('/consultation/join');
 
-  // Direct opaque appointment join gateway state (/consult/join/:token)
+  // Direct opaque appointment join gateway state (/teleconsult/patient/:token, /consult/join/:token)
   const [mode, setMode] = useState<'loading' | 'direct' | 'guest_otp' | 'error'>(
     isDirectConsultRoute ? 'loading' : 'guest_otp'
   );
@@ -45,6 +52,19 @@ export function GuestConsultRoomPage() {
   const [viewerName, setViewerName] = useState('');
   const [unlocking, setUnlocking] = useState(false);
   const [unlockedUrl, setUnlockedUrl] = useState<string | null>(null);
+  const [callState, setCallState] = useState<'waiting' | 'connected' | 'ended'>('waiting');
+
+  // Pre-call Camera & Mic Preview state
+  const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const previewStreamRef = useRef<MediaStream | null>(null);
+  const [previewActive, setPreviewActive] = useState(false);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [micMuted, setMicMuted] = useState(false);
+  const [camOff, setCamOff] = useState(false);
+  const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
+  const [audioOutputs, setAudioOutputs] = useState<MediaDeviceInfo[]>([]);
+  const [selectedSpeaker, setSelectedSpeaker] = useState('');
 
   // Guest invite OTP + doctor approval flow (/guest-consult/:token)
   const [guestName, setGuestName] = useState('');
@@ -59,35 +79,160 @@ export function GuestConsultRoomPage() {
   const [guestToken, setGuestToken] = useState<string | null>(null);
   const [sessionData, setSessionData] = useState<GuestSessionData | null>(null);
 
+  const stopPreview = () => {
+    if (previewStreamRef.current) {
+      previewStreamRef.current.getTracks().forEach((t) => t.stop());
+      previewStreamRef.current = null;
+    }
+    if (previewVideoRef.current) {
+      previewVideoRef.current.srcObject = null;
+    }
+    setPreviewActive(false);
+  };
+
   useEffect(() => {
-    if (!isDirectConsultRoute || !inviteToken) {
-      setMode('guest_otp');
+    return () => {
+      stopPreview();
+    };
+  }, []);
+
+  const loadAudioOutputs = async () => {
+    try {
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return;
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const speakers = devices.filter((d) => d.kind === 'audiooutput');
+      setAudioOutputs(speakers);
+      if (!selectedSpeaker && speakers[0]?.deviceId) {
+        setSelectedSpeaker(speakers[0].deviceId);
+      }
+    } catch {
+      // Browser may hide device list until permissions granted
+    }
+  };
+
+  const startPreview = async (modeOverride?: 'user' | 'environment') => {
+    const nextFacing = modeOverride ?? facingMode;
+    setPreviewError(null);
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      setPreviewError('Camera and microphone preview is not supported in this browser. You can still join the video link directly.');
       return;
     }
-    let cancelled = false;
-    setMode('loading');
-    setDirectError(null);
+    setPreviewBusy(true);
+    stopPreview();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: nextFacing },
+        audio: true,
+      });
+      previewStreamRef.current = stream;
+      if (previewVideoRef.current) {
+        previewVideoRef.current.srcObject = stream;
+        await previewVideoRef.current.play().catch(() => {});
+      }
+      stream.getAudioTracks().forEach((t) => {
+        t.enabled = !micMuted;
+      });
+      stream.getVideoTracks().forEach((t) => {
+        t.enabled = !camOff;
+      });
+      setFacingMode(nextFacing);
+      setPreviewActive(true);
+      void loadAudioOutputs();
+    } catch (err) {
+      const msg =
+        err instanceof Error && /Permission|NotAllowed/i.test(err.name + err.message)
+          ? 'Camera or microphone permission was denied. Please allow access in your browser settings before joining.'
+          : err instanceof Error
+            ? err.message
+            : 'Unable to access camera or microphone.';
+      setPreviewError(msg);
+      setPreviewActive(false);
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
+
+  const toggleMic = () => {
+    const nextMuted = !micMuted;
+    setMicMuted(nextMuted);
+    previewStreamRef.current?.getAudioTracks().forEach((t) => {
+      t.enabled = !nextMuted;
+    });
+  };
+
+  const toggleCam = () => {
+    const nextOff = !camOff;
+    setCamOff(nextOff);
+    previewStreamRef.current?.getVideoTracks().forEach((t) => {
+      t.enabled = !nextOff;
+    });
+  };
+
+  const handleFlipCamera = () => {
+    const nextFacing = facingMode === 'user' ? 'environment' : 'user';
+    if (previewActive) {
+      void startPreview(nextFacing);
+    } else {
+      setFacingMode(nextFacing);
+    }
+  };
+
+  const handleSpeakerChange = async (deviceId: string) => {
+    setSelectedSpeaker(deviceId);
+    const el = previewVideoRef.current as (HTMLVideoElement & { setSinkId?: (id: string) => Promise<void> }) | null;
+    if (el && typeof el.setSinkId === 'function' && deviceId) {
+      try {
+        await el.setSinkId(deviceId);
+      } catch {
+        // Ignore browsers rejecting setSinkId on default output
+      }
+    }
+  };
+
+  const refreshDirectInfo = (cancelledRef?: { cancelled: boolean }) => {
+    if (!inviteToken) return;
     integrationsClient
       .getConsultJoinInfo(inviteToken)
       .then((info) => {
-        if (cancelled) return;
+        if (cancelledRef?.cancelled) return;
         setDirectInfo(info);
+        if (info.patientName && !viewerName) {
+          setViewerName(info.patientName);
+        }
+        if (info.consultationEnded) {
+          setCallState('ended');
+        } else if (info.doctorJoined || !info.waitingForDoctor) {
+          setCallState((prev) => (prev === 'ended' ? 'ended' : 'connected'));
+        }
         setMode('direct');
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (cancelledRef?.cancelled) return;
         const status = (err as { status?: number })?.status;
         if (status === 404) {
-          // May be a legacy /guest-consult/:token invite opened via alias
           setMode('guest_otp');
         } else {
           setDirectError(err instanceof Error ? err.message : 'This consultation link is no longer active.');
           setMode('error');
         }
       });
+  };
+
+  useEffect(() => {
+    if (!isDirectConsultRoute || !inviteToken) {
+      setMode('guest_otp');
+      return;
+    }
+    const cancelledRef = { cancelled: false };
+    setMode('loading');
+    setDirectError(null);
+    refreshDirectInfo(cancelledRef);
+    const poll = window.setInterval(() => refreshDirectInfo(cancelledRef), 15000);
     return () => {
-      cancelled = true;
+      cancelledRef.cancelled = true;
+      window.clearInterval(poll);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inviteToken, isDirectConsultRoute]);
 
   const loadSession = (tok: string) => {
@@ -120,9 +265,16 @@ export function GuestConsultRoomPage() {
       const res = await integrationsClient.acceptConsultJoinConsent({
         token: inviteToken,
         consentAccepted: true,
-        viewerName: viewerName.trim() || undefined,
+        viewerName: viewerName.trim() || directInfo?.patientName || undefined,
       });
       setUnlockedUrl(res.meetingUrl);
+      if (directInfo?.consultationEnded) {
+        setCallState('ended');
+      } else if (directInfo?.doctorJoined) {
+        setCallState('connected');
+      } else {
+        setCallState('waiting');
+      }
     } catch (err) {
       setDirectError(err instanceof Error ? err.message : 'Unable to unlock video consultation link.');
     } finally {
@@ -165,6 +317,16 @@ export function GuestConsultRoomPage() {
 
   const activeHospital = directInfo?.hospital || sessionData?.hospital;
   const logoUrl = isSafeImageUrl(activeHospital?.logoDataUrl) ? activeHospital?.logoDataUrl : undefined;
+  const statusChipTone = directInfo?.consultationEnded
+    ? 'neutral'
+    : directInfo?.doctorJoined || !directInfo?.waitingForDoctor
+      ? 'green'
+      : 'amber';
+  const statusChipLabel = directInfo?.consultationEnded
+    ? 'Consultation Ended'
+    : directInfo?.doctorJoined || !directInfo?.waitingForDoctor
+      ? 'Doctor Ready / Connected'
+      : 'Waiting for Doctor';
 
   return (
     <div className="min-h-screen bg-[#020B2D] text-white flex flex-col">
@@ -180,7 +342,7 @@ export function GuestConsultRoomPage() {
             )}
             <div>
               <div className="text-sm font-bold">{activeHospital?.name || 'Secure Video Consultation Gateway'}</div>
-              <div className="text-[11px] text-white/65">Consent-protected · Encrypted appointment-specific link</div>
+              <div className="text-[11px] text-white/65">No login or email required · Consent-protected private room</div>
             </div>
           </div>
           <Link to="/book" className="text-xs text-white/70 hover:text-white">
@@ -202,7 +364,7 @@ export function GuestConsultRoomPage() {
             </div>
             <p className="text-xs text-slate-700">{directError}</p>
             <p className="text-[11px] text-slate-500">
-              Expired, cancelled, or completed consultation links cannot be joined. Contact the hospital desk if you need a new appointment.
+              Expired, cancelled, or completed consultation links cannot be joined. Please contact {activeHospital?.name || 'the hospital'} reception for assistance.
             </p>
             <Link to="/book" className="inline-flex items-center justify-center rounded-lg bg-[#020B2D] px-4 py-2 text-xs font-semibold text-white">
               Book New Appointment
@@ -211,31 +373,149 @@ export function GuestConsultRoomPage() {
         )}
 
         {mode === 'direct' && directInfo && (
-          <div className="w-full max-w-lg rounded-2xl bg-white text-[#020B2D] p-6 shadow-2xl space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="w-full max-w-2xl rounded-2xl bg-white text-[#020B2D] p-5 sm:p-6 shadow-2xl space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
-                <div className="text-[11px] text-slate-500">Consultation {directInfo.appointmentCode}</div>
-                <h1 className="text-base font-bold">{directInfo.doctorName}</h1>
+                <div className="text-xs font-semibold text-emerald-700">
+                  {directInfo.patientName ? `Welcome, ${directInfo.patientName}` : 'Welcome to your online consultation'}
+                </div>
+                <h1 className="text-lg font-bold mt-0.5">{directInfo.doctorName}</h1>
                 <div className="text-xs text-slate-600">
                   {directInfo.departmentName} · {directInfo.appointmentDate} · {directInfo.slotTime}
                 </div>
+                <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                  Appointment Ref: {directInfo.appointmentCode}
+                  {directInfo.appointmentStatus ? ` · Status: ${directInfo.appointmentStatus.replace('_', ' ')}` : ''}
+                </div>
               </div>
-              <StatusChip
-                tone={directInfo.waitingForDoctor ? 'amber' : 'green'}
-                label={directInfo.waitingForDoctor ? 'Waiting for Doctor' : 'Doctor Ready'}
-              />
+              <div className="flex flex-col items-end gap-1.5">
+                <StatusChip tone={statusChipTone} label={statusChipLabel} />
+                <div className="flex items-center gap-1.5">
+                  <StatusChip tone="blue" label={providerDisplayName(directInfo.provider)} />
+                  <StatusChip tone="neutral" label="Recording OFF" />
+                </div>
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 text-[11px]">
-              <StatusChip tone="blue" label={providerDisplayName(directInfo.provider)} />
-              <StatusChip tone="neutral" label="Recording OFF by default" />
-            </div>
+            {directInfo.consultationEnded && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs text-slate-700 space-y-1">
+                <div className="font-bold text-[#020B2D]">This consultation has ended</div>
+                <p>Thank you for visiting {activeHospital?.name || 'our hospital'}. Please contact reception for follow-up appointments or prescriptions.</p>
+              </div>
+            )}
+
+            {/* Pre-call Camera, Mic & Speaker Preview */}
+            {!directInfo.consultationEnded && (
+              <div className="rounded-xl border border-slate-200 bg-slate-950 text-white overflow-hidden">
+                <div className="relative aspect-video bg-slate-900 flex items-center justify-center">
+                  <video
+                    ref={previewVideoRef}
+                    muted
+                    playsInline
+                    className={`w-full h-full object-cover ${previewActive && !camOff ? 'block' : 'hidden'} ${facingMode === 'user' ? 'scale-x-[-1]' : ''}`}
+                  />
+                  {(!previewActive || camOff) && (
+                    <div className="text-center px-4 space-y-2">
+                      <div className="mx-auto h-12 w-12 rounded-full bg-white/10 flex items-center justify-center">
+                        {camOff ? <CameraOff className="h-6 w-6 text-white/70" /> : <Camera className="h-6 w-6 text-[#12D9FF]" />}
+                      </div>
+                      <div className="text-xs text-white/80">
+                        {camOff
+                          ? 'Camera is turned off for preview'
+                          : 'Test your camera and microphone before joining the doctor'}
+                      </div>
+                    </div>
+                  )}
+                  {previewActive && (
+                    <div className="absolute bottom-2.5 left-2.5 rounded-full bg-black/60 px-2.5 py-1 text-[10px] font-semibold flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                      {micMuted ? 'Mic muted' : 'Mic active'} · {camOff ? 'Camera off' : facingMode === 'user' ? 'Front camera' : 'Rear camera'}
+                    </div>
+                  )}
+                </div>
+                <div className="bg-slate-900 border-t border-white/10 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {!previewActive ? (
+                      <button
+                        type="button"
+                        disabled={previewBusy}
+                        onClick={() => void startPreview()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#12D9FF] text-[#020B2D] px-3 py-1.5 text-xs font-bold hover:bg-[#3ee2ff] disabled:opacity-60 cursor-pointer"
+                      >
+                        <Camera className="h-3.5 w-3.5" />
+                        {previewBusy ? 'Checking...' : 'Test Camera & Mic'}
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={toggleMic}
+                          className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold cursor-pointer ${
+                            micMuted ? 'bg-red-600 text-white' : 'bg-white/10 hover:bg-white/20 text-white'
+                          }`}
+                        >
+                          {micMuted ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                          {micMuted ? 'Unmute' : 'Mute'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={toggleCam}
+                          className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold cursor-pointer ${
+                            camOff ? 'bg-red-600 text-white' : 'bg-white/10 hover:bg-white/20 text-white'
+                          }`}
+                        >
+                          {camOff ? <CameraOff className="h-3.5 w-3.5" /> : <Camera className="h-3.5 w-3.5" />}
+                          {camOff ? 'Turn Cam On' : 'Turn Cam Off'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleFlipCamera}
+                          className="inline-flex items-center gap-1 rounded-lg bg-white/10 hover:bg-white/20 px-2.5 py-1.5 text-xs font-semibold text-white cursor-pointer"
+                          title="Switch front / rear camera"
+                        >
+                          <FlipHorizontal2 className="h-3.5 w-3.5" />
+                          Flip
+                        </button>
+                        <button
+                          type="button"
+                          onClick={stopPreview}
+                          className="inline-flex items-center gap-1 rounded-lg bg-white/10 hover:bg-white/20 px-2.5 py-1.5 text-xs text-white/80 cursor-pointer"
+                        >
+                          Stop Preview
+                        </button>
+                      </>
+                    )}
+                  </div>
+                  {audioOutputs.length > 0 && (
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-white/80">
+                      <Volume2 className="h-3.5 w-3.5 text-[#12D9FF]" />
+                      <select
+                        value={selectedSpeaker}
+                        onChange={(e) => void handleSpeakerChange(e.target.value)}
+                        className="rounded bg-slate-800 border border-white/15 px-2 py-1 text-[11px] text-white max-w-[160px]"
+                      >
+                        {audioOutputs.map((spk, idx) => (
+                          <option key={spk.deviceId || idx} value={spk.deviceId}>
+                            {spk.label || `Speaker ${idx + 1}`}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                </div>
+                {previewError && (
+                  <div className="bg-amber-950/80 border-t border-amber-500/30 px-3 py-2 text-[11px] text-amber-100">
+                    {previewError}
+                  </div>
+                )}
+              </div>
+            )}
 
             {directError && (
               <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">{directError}</div>
             )}
 
-            {!unlockedUrl ? (
+            {!directInfo.consultationEnded && (!unlockedUrl ? (
               <form onSubmit={handleAcceptDirectConsent} className="space-y-4">
                 <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2 text-xs text-slate-700">
                   <div className="font-bold text-[#020B2D] flex items-center gap-1.5">
@@ -248,8 +528,12 @@ export function GuestConsultRoomPage() {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Your Name (optional, for join audit log)</label>
-                  <Input value={viewerName} onChange={(e) => setViewerName(e.target.value)} placeholder="Patient or attendee name" />
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Your Display Name (optional, no email needed)</label>
+                  <Input
+                    value={viewerName}
+                    onChange={(e) => setViewerName(e.target.value)}
+                    placeholder={directInfo.patientName || 'Patient or attendee name'}
+                  />
                 </div>
 
                 <label className="flex items-start gap-2.5 text-xs text-slate-800 cursor-pointer">
@@ -263,30 +547,50 @@ export function GuestConsultRoomPage() {
                 </label>
 
                 <Button type="submit" variant="primary" className="w-full" isLoading={unlocking} leftIcon={<Video className="h-4 w-4" />}>
-                  Accept Consent &amp; Unlock Video Call
+                  Accept Consent &amp; Join Waiting Room
                 </Button>
               </form>
             ) : (
               <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 space-y-3 text-xs text-emerald-950">
-                <div className="font-bold flex items-center gap-1.5 text-sm">
-                  <CheckCircle2 className="h-4 w-4 text-emerald-700" />
-                  Consent recorded — Ready to join
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-bold flex items-center gap-1.5 text-sm">
+                    <CheckCircle2 className="h-4 w-4 text-emerald-700" />
+                    {callState === 'connected' ? 'Doctor Ready — Join Video Call Now' : 'Waiting Room Ready — You May Enter the Call'}
+                  </div>
+                  <StatusChip
+                    tone={callState === 'connected' ? 'green' : 'amber'}
+                    label={callState === 'connected' ? 'Connected / Ready' : 'Waiting for Doctor'}
+                  />
                 </div>
                 <p>
-                  Allow camera and microphone access when prompted by your browser. Both you and your doctor join this same appointment-specific room.
+                  Stop preview or click below to enter the private <strong>{providerDisplayName(directInfo.provider)}</strong> room. Both you and your doctor join this exact appointment-specific room.
                 </p>
-                <a
-                  href={unlockedUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 px-4 py-3 text-sm font-bold text-white transition-colors"
-                >
-                  <Video className="h-4 w-4" />
-                  Join {providerDisplayName(directInfo.provider)} Consultation
-                  <ExternalLink className="h-4 w-4" />
-                </a>
+                <div className="flex flex-wrap gap-2">
+                  <a
+                    href={unlockedUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => {
+                      stopPreview();
+                      setCallState('connected');
+                    }}
+                    className="inline-flex flex-1 min-w-[200px] items-center justify-center gap-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 px-4 py-3 text-sm font-bold text-white transition-colors"
+                  >
+                    <Video className="h-4 w-4" />
+                    Join {providerDisplayName(directInfo.provider)} Consultation
+                    <ExternalLink className="h-4 w-4" />
+                  </a>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
+                    onClick={() => refreshDirectInfo()}
+                  >
+                    Refresh Status
+                  </Button>
+                </div>
               </div>
-            )}
+            ))}
           </div>
         )}
 
@@ -311,9 +615,9 @@ export function GuestConsultRoomPage() {
             </div>
 
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-slate-600">Need a code on WhatsApp?</span>
+              <span className="text-[11px] text-slate-600">Need a verification code?</span>
               <Button type="button" variant="outline" size="sm" isLoading={sendingOtp} onClick={handleRequestOtp}>
-                {otpRequested ? 'Resend OTP' : 'Send OTP on WhatsApp'}
+                {otpRequested ? 'Resend OTP' : 'Request Code'}
               </Button>
             </div>
 

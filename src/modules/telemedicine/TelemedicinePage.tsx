@@ -13,6 +13,7 @@ import {
   PauseCircle,
   PlayCircle,
   Plus,
+  Printer,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -20,8 +21,9 @@ import {
   UserPlus,
   Users,
   Video,
+  X,
 } from 'lucide-react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api } from '../../api';
 import { flushSyncNow, getCloudSyncStatus, subscribeCloudSync, type CloudSyncStatus } from '../../api/cloudSync';
 import { integrationsClient } from '../../api/integrationsClient';
@@ -34,10 +36,14 @@ import type { TeleconsultSchedule } from '../../types/telemedicine';
 import { formatINR, formatISTDateTime } from '../../utils/format';
 import {
   buildVideoConsultWhatsAppMessage,
-  buildWhatsAppShareUrl,
+  INVALID_WHATSAPP_NUMBER_MESSAGE,
   normalizeWhatsAppDigits,
+  WHATSAPP_SHARE_STATUS_LABELS,
+  type SupportedMessageLang,
+  type WhatsAppShareStatus,
 } from '../../utils/whatsappLink';
 import { HospitalBrandMark } from '../../components/common/HospitalBrandMark';
+import { WhatsAppShareButton } from '../../components/common/WhatsAppShareButton';
 import { Button, ErrorState, Input, Modal, Select, StatusChip } from '../../components/ui';
 import { TelemedicineRoomModal } from './TelemedicineRoomModal';
 
@@ -53,15 +59,47 @@ export function TelemedicinePage() {
   const { session, can } = useAuthStore();
   const pushToast = useToastStore((s) => s.push);
   const navigate = useNavigate();
+  const { appointmentId: routeAppointmentId } = useParams();
 
   const [tick, setTick] = useState(0);
   const [tab, setTab] = useState<TeleTab>('queue');
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
   const [cloudSync, setCloudSync] = useState<CloudSyncStatus>(() => getCloudSyncStatus());
 
+  // Hospital telemedicine sharing config (zero-API defaults)
+  const [shareLang, setShareLang] = useState<SupportedMessageLang>('en');
+  const [customTemplates, setCustomTemplates] = useState<{ en?: string; hi?: string; gu?: string } | undefined>(undefined);
+  const [allowReceptionJoin, setAllowReceptionJoin] = useState(false);
+
   useEffect(() => subscribeCloudSync((st) => setCloudSync(st)), []);
 
-  // Reception booking form
+  useEffect(() => {
+    if (!session?.hospitalId) return;
+    integrationsClient
+      .getConfig(session.hospitalId)
+      .then((cfg) => {
+        if (cfg.whatsapp.defaultCountryCode) {
+          setWaCountryCode(cfg.whatsapp.defaultCountryCode);
+        }
+        const tplLang = cfg.whatsapp.templateLanguage;
+        if (tplLang === 'en' || tplLang === 'hi' || tplLang === 'gu') {
+          setShareLang(tplLang);
+        }
+        if (cfg.whatsapp.customShareTemplates) {
+          setCustomTemplates(cfg.whatsapp.customShareTemplates);
+        }
+        setAllowReceptionJoin(Boolean(cfg.whatsapp.allowReceptionJoin));
+      })
+      .catch(() => {
+        // Fall back gracefully to zero-API defaults
+      });
+  }, [session?.hospitalId]);
+
+  // Reception booking form (supports Existing Patient OR Quick Register without email)
+  const [patientMode, setPatientMode] = useState<'existing' | 'new'>('existing');
+  const [newPatientName, setNewPatientName] = useState('');
+  const [newPatientSex, setNewPatientSex] = useState<'M' | 'F' | 'O'>('M');
+  const [newPatientAge, setNewPatientAge] = useState('30');
   const [patientId, setPatientId] = useState('');
   const [doctorId, setDoctorId] = useState('');
   const [schedDate, setSchedDate] = useState(() => new Date().toISOString().slice(0, 10));
@@ -70,12 +108,11 @@ export function TelemedicinePage() {
   const [isFirstConsult, setIsFirstConsult] = useState(false);
   const [waCountryCode, setWaCountryCode] = useState('+91');
   const [waMobileInput, setWaMobileInput] = useState('');
-  const [waConsent, setWaConsent] = useState(false);
   const [bookingBusy, setBookingBusy] = useState(false);
   const [retryingRoom, setRetryingRoom] = useState(false);
   const [retryingSync, setRetryingSync] = useState(false);
-  const [sendingWa, setSendingWa] = useState(false);
-  const [resendingWa, setResendingWa] = useState(false);
+  const [checkingRoom, setCheckingRoom] = useState(false);
+  const [shareStatuses, setShareStatuses] = useState<Record<string, WhatsAppShareStatus>>({});
   const [confirmedBooking, setConfirmedBooking] = useState<{
     teleconsultId: string;
     appointmentId: string;
@@ -91,38 +128,17 @@ export function TelemedicinePage() {
     slotTime: string;
     slotLengthMinutes: number;
     feePaise: number;
+    patientJoinUrl?: string;
     consultJoinUrl?: string;
     meetingUrl?: string;
+    provider?: 'jitsi' | 'google_meet' | 'manual';
     roomStatus: 'PENDING' | 'READY' | 'FAILED';
     roomError?: string;
-    lastLogId?: string;
-    waState: 'not_sent' | 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
-    lastWaMessage?: string;
-    apiUnconfigured?: boolean;
+    shareStatus: WhatsAppShareStatus;
+    shareAttemptedAt?: string;
     cloudSyncState: 'pending' | 'synced' | 'failed';
     cloudSyncError?: string;
   } | null>(null);
-
-  // WhatsApp delivery status modal
-  const [waStatusModalOpen, setWaStatusModalOpen] = useState(false);
-  const [waStatusLoading, setWaStatusLoading] = useState(false);
-  const [waStatusLogs, setWaStatusLogs] = useState<
-    {
-      id: string;
-      maskedPhone: string;
-      templateName: string;
-      templateKey: string;
-      status: string;
-      providerMessageId?: string;
-      attempts: number;
-      lastError?: string;
-      technicalError?: string;
-      sentAt: string;
-      deliveredAt?: string;
-      readAt?: string;
-      sentBy?: string;
-    }[]
-  >([]);
 
   // Payment modal
   const [paySessionId, setPaySessionId] = useState<string | null>(null);
@@ -185,6 +201,18 @@ export function TelemedicinePage() {
   }, [session, activeDocId, schedDate, tick]);
 
   const refresh = () => setTick((t) => t + 1);
+
+  // Auto-open matching room when navigated via /teleconsult/doctor/:appointmentId
+  useEffect(() => {
+    if (!routeAppointmentId || !workspace.ws?.sessions?.length) return;
+    const match = workspace.ws.sessions.find(
+      (s) => s.id === routeAppointmentId || s.appointmentId === routeAppointmentId
+    );
+    if (match) {
+      setTab('queue');
+      setActiveRoomId(match.id);
+    }
+  }, [routeAppointmentId, workspace.ws?.sessions]);
 
   if (!session) return null;
   if (workspace.error || !workspace.ws) {
@@ -257,46 +285,116 @@ export function TelemedicinePage() {
     return raw;
   };
 
-  const toCanonicalJoinUrl = (rawUrl?: string): string | undefined => {
+  const toCanonicalJoinUrl = (rawUrl?: string, patientJoinUrl?: string): string | undefined => {
+    if (patientJoinUrl) {
+      return patientJoinUrl.startsWith('http')
+        ? patientJoinUrl
+        : `${typeof window !== 'undefined' ? window.location.origin : ''}${patientJoinUrl}`;
+    }
     if (!rawUrl) return undefined;
-    const match = rawUrl.match(/\/consult\/join\/([A-Za-z0-9_-]+)/);
+    const match = rawUrl.match(/\/(?:consult\/join|teleconsult\/patient)\/([A-Za-z0-9_-]+)/);
     if (match && typeof window !== 'undefined') {
-      return `${window.location.origin}/consultation/join?token=${match[1]}`;
+      return `${window.location.origin}/teleconsult/patient/${match[1]}`;
     }
     return rawUrl;
   };
 
-  const provisionVideoRoom = async (target: {
-    teleconsultId: string;
-    appointmentId: string;
-    patientName: string;
-    doctorName: string;
-    scheduledDate: string;
-    slotTime: string;
-    slotLengthMinutes: number;
-  }): Promise<{
+  const buildShareMessageForBooking = (
+    b: {
+      patientName: string;
+      patientUhid?: string;
+      doctorName: string;
+      departmentName?: string;
+      scheduledDate: string;
+      slotTime: string;
+      roomCode: string;
+      patientJoinUrl?: string;
+      consultJoinUrl?: string;
+      meetingUrl?: string;
+    },
+    kind: 'confirmation' | 'rescheduled' | 'cancelled' = 'confirmation'
+  ) => {
+    const joinUrl = b.patientJoinUrl || b.consultJoinUrl || b.meetingUrl || '';
+    return buildVideoConsultWhatsAppMessage({
+      hospitalName: safeHospitalName,
+      patientName: b.patientName,
+      patientUhid: b.patientUhid,
+      doctorName: b.doctorName,
+      departmentName: b.departmentName,
+      appointmentDate: b.scheduledDate,
+      slotTime: b.slotTime,
+      joinUrl,
+      roomCode: b.roomCode,
+      event: kind,
+      language: shareLang,
+      customTemplate: kind === 'confirmation' ? customTemplates?.[shareLang] : undefined,
+    });
+  };
+
+  const trackWhatsAppShare = (
+    teleconsultId: string,
+    appointmentId: string | undefined,
+    status: WhatsAppShareStatus,
+    updateConfirmed = false
+  ) => {
+    setShareStatuses((prev) => ({ ...prev, [teleconsultId]: status }));
+    if (updateConfirmed) {
+      setConfirmedBooking((prev) =>
+        prev && prev.teleconsultId === teleconsultId
+          ? { ...prev, shareStatus: status, shareAttemptedAt: new Date().toISOString() }
+          : prev
+      );
+    }
+    if (status === 'not_shared') return;
+    void integrationsClient
+      .recordWhatsAppShareEvent({
+        hospitalId: session.hospitalId,
+        teleconsultId,
+        status,
+      })
+      .catch(() => {
+        // Non-blocking audit event
+      });
+  };
+
+  const provisionVideoRoom = async (
+    target: {
+      teleconsultId: string;
+      appointmentId: string;
+      patientName: string;
+      doctorName: string;
+      scheduledDate: string;
+      slotTime: string;
+      slotLengthMinutes: number;
+    },
+    forceRegenerate = false
+  ): Promise<{
     roomStatus: 'READY' | 'FAILED';
+    patientJoinUrl?: string;
     consultJoinUrl?: string;
     meetingUrl?: string;
+    provider?: 'jitsi' | 'google_meet' | 'manual';
     roomError?: string;
   }> => {
     try {
-      // Omit provider so backend uses the hospital's configured video provider mode (least privilege)
       const startIso = new Date(`${target.scheduledDate}T${target.slotTime}:00`).toISOString();
       const gen = await integrationsClient.generateVideoMeeting({
         hospitalId: session.hospitalId,
         teleconsultId: target.teleconsultId,
         appointmentId: target.appointmentId,
+        forceRegenerate,
         summary: `Video Consultation: ${target.patientName} with ${target.doctorName}`,
         startIso: Number.isNaN(Date.parse(startIso)) ? new Date().toISOString() : startIso,
         durationMinutes: target.slotLengthMinutes || 15,
       });
-      const joinUrl = toCanonicalJoinUrl(gen.consultJoinUrl);
-      if (gen.status === 'READY' && (joinUrl || gen.meetingUrl)) {
+      const patientUrl = toCanonicalJoinUrl(gen.consultJoinUrl, gen.patientJoinUrl);
+      if (gen.status === 'READY' && (patientUrl || gen.meetingUrl)) {
         return {
           roomStatus: 'READY',
-          consultJoinUrl: joinUrl,
+          patientJoinUrl: patientUrl,
+          consultJoinUrl: gen.consultJoinUrl,
           meetingUrl: gen.meetingUrl,
+          provider: gen.provider,
         };
       }
       return {
@@ -308,15 +406,23 @@ export function TelemedicinePage() {
         roomStatus: 'FAILED',
         roomError: toFriendlyError(
           err,
-          'Unable to create the video consultation room. Verify the hospital video provider settings or retry.'
+          'Unable to create the video consultation room. Please retry.'
         ),
       };
     }
   };
 
   const handleBook = async () => {
-    if (!activePatientId || !activeDocId || !selectedSlotTime) {
-      pushToast({ variant: 'error', title: 'Select patient, doctor, and an available teleconsult slot.' });
+    if (!activeDocId || !selectedSlotTime) {
+      pushToast({ variant: 'error', title: 'Select doctor and an available teleconsult slot.' });
+      return;
+    }
+    if (patientMode === 'existing' && !activePatientId) {
+      pushToast({ variant: 'error', title: 'Select a patient or switch to Quick Register New Patient.' });
+      return;
+    }
+    if (patientMode === 'new' && newPatientName.trim().length < 2) {
+      pushToast({ variant: 'error', title: 'Enter the new patient full name.' });
       return;
     }
     const whatsappE164 = toE164(waCountryCode, effectiveWaRaw);
@@ -324,14 +430,52 @@ export function TelemedicinePage() {
       pushToast({
         variant: 'error',
         title: 'Invalid WhatsApp number',
-        message: 'Enter a valid mobile number with country code (E.164 format, e.g. +919876543210).',
+        message: INVALID_WHATSAPP_NUMBER_MESSAGE,
       });
       return;
     }
+
     setBookingBusy(true);
     try {
+      let targetPatientId = activePatientId;
+      if (patientMode === 'new') {
+        const local10 = whatsappE164.replace(/\D+/g, '').slice(-10);
+        if (!/^[6-9]\d{9}$/.test(local10) && local10.length !== 10) {
+          pushToast({
+            variant: 'error',
+            title: 'Invalid mobile number',
+            message: 'Quick registration requires a 10-digit mobile number (no email required).',
+          });
+          setBookingBusy(false);
+          return;
+        }
+        const hosp = api.admin.getHospitals(session).find((h) => h.id === session.hospitalId);
+        const ageNum = Math.max(18, Math.min(120, Number(newPatientAge) || 30));
+        const newPatient = api.patients.create(session, {
+          fullName: newPatientName.trim(),
+          sex: newPatientSex,
+          estimatedAge: ageNum,
+          mobile: local10,
+          city: hosp?.address?.city || 'Ahmedabad',
+          state: hosp?.address?.state || 'Gujarat',
+          pinCode: hosp?.address?.pinCode && /^\d{6}$/.test(hosp.address.pinCode) ? hosp.address.pinCode : '380001',
+          payerClass: 'cash',
+          consents: {
+            treatment: true,
+            data_sharing: false,
+            communication: true,
+            language: shareLang,
+          },
+          duplicateOverrideReason: 'Quick registered during online video consultation booking',
+        });
+        targetPatientId = newPatient.id;
+        setPatientId(newPatient.id);
+        setPatientMode('existing');
+        setNewPatientName('');
+      }
+
       const created = api.telemedicine.bookTeleconsultation(session, {
-        patientId: activePatientId,
+        patientId: targetPatientId,
         doctorId: activeDocId,
         scheduledDate: schedDate,
         slotTime: selectedSlotTime,
@@ -355,14 +499,14 @@ export function TelemedicinePage() {
         slotLengthMinutes: selectedSchedule?.slotLengthMinutes ?? 15,
         feePaise: created.feePaise,
         roomStatus: 'PENDING' as const,
-        waState: 'not_sent' as const,
+        shareStatus: 'not_shared' as WhatsAppShareStatus,
         cloudSyncState: 'pending' as const,
       };
       setConfirmedBooking(baseBooking);
       setComplaint('');
       setSlotTime('');
 
-      // 1. Flush confirmed appointment to cloud via staff-scoped /api/v1/state/sync BEFORE provisioning the room
+      // 1. Flush confirmed appointment to cloud BEFORE provisioning the room
       const synced = await flushSyncNow().catch(() => false);
       const syncErr = synced ? undefined : getCloudSyncStatus().lastError || 'Cloud sync is still pending.';
       setConfirmedBooking((prev) =>
@@ -375,21 +519,27 @@ export function TelemedicinePage() {
           : prev
       );
 
-      // 2. Provision (or retrieve existing) secure video consultation room
+      // 2. Provision secure video consultation room automatically (no email required)
       const roomRes = await provisionVideoRoom(baseBooking);
+      const initialShareStatus: WhatsAppShareStatus = roomRes.roomStatus === 'READY' ? 'message_prepared' : 'not_shared';
       setConfirmedBooking((prev) =>
         prev && prev.teleconsultId === created.id
           ? {
               ...prev,
               roomStatus: roomRes.roomStatus,
+              patientJoinUrl: roomRes.patientJoinUrl,
               consultJoinUrl: roomRes.consultJoinUrl,
               meetingUrl: roomRes.meetingUrl,
+              provider: roomRes.provider,
               roomError: roomRes.roomError,
+              shareStatus: initialShareStatus,
             }
           : prev
       );
+      if (initialShareStatus === 'message_prepared') {
+        trackWhatsAppShare(created.id, baseBooking.appointmentId, 'message_prepared', false);
+      }
 
-      // 3. Persist updated local room fields cleanly if needed
       if (roomRes.roomStatus === 'READY') {
         const postSync = await flushSyncNow().catch(() => false);
         setConfirmedBooking((prev) =>
@@ -411,7 +561,7 @@ export function TelemedicinePage() {
             : `Appointment Confirmed (${created.roomCode}) — Room Pending Retry`,
         message:
           roomRes.roomStatus === 'READY'
-            ? `Consultation charge posted (${formatINR(created.feePaise)}). You can now copy the link or send it on WhatsApp.`
+            ? `Fee posted (${formatINR(created.feePaise)}). Ready to share on WhatsApp or copy the consultation link.`
             : roomRes.roomError || 'Appointment is saved. Click Retry Room Creation to provision the video link.',
       });
       refresh();
@@ -426,7 +576,7 @@ export function TelemedicinePage() {
     }
   };
 
-  const handleRetryRoomCreation = async () => {
+  const handleRetryRoomCreation = async (forceRegenerate = false) => {
     if (!confirmedBooking) return;
     setRetryingRoom(true);
     setConfirmedBooking((prev) =>
@@ -434,15 +584,18 @@ export function TelemedicinePage() {
     );
     try {
       const synced = await flushSyncNow().catch(() => false);
-      const roomRes = await provisionVideoRoom(confirmedBooking);
+      const roomRes = await provisionVideoRoom(confirmedBooking, forceRegenerate);
       setConfirmedBooking((prev) =>
         prev
           ? {
               ...prev,
               roomStatus: roomRes.roomStatus,
-              consultJoinUrl: roomRes.consultJoinUrl ?? prev.consultJoinUrl,
-              meetingUrl: roomRes.meetingUrl ?? prev.meetingUrl,
+              patientJoinUrl: roomRes.patientJoinUrl ?? (forceRegenerate ? undefined : prev.patientJoinUrl),
+              consultJoinUrl: roomRes.consultJoinUrl ?? (forceRegenerate ? undefined : prev.consultJoinUrl),
+              meetingUrl: roomRes.meetingUrl ?? (forceRegenerate ? undefined : prev.meetingUrl),
+              provider: roomRes.provider ?? prev.provider,
               roomError: roomRes.roomError,
+              shareStatus: roomRes.roomStatus === 'READY' ? 'message_prepared' : prev.shareStatus,
               cloudSyncState: synced ? 'synced' : prev.cloudSyncState,
             }
           : prev
@@ -451,8 +604,8 @@ export function TelemedicinePage() {
         void flushSyncNow();
         pushToast({
           variant: 'success',
-          title: 'Video consultation room is READY',
-          message: 'You can now copy the consultation link and notify the patient on WhatsApp.',
+          title: forceRegenerate ? 'New video room generated' : 'Video consultation room is READY',
+          message: 'You can now share the updated consultation link on WhatsApp.',
         });
       } else {
         pushToast({
@@ -464,6 +617,42 @@ export function TelemedicinePage() {
       refresh();
     } finally {
       setRetryingRoom(false);
+    }
+  };
+
+  const handleCheckRoomStatus = async () => {
+    if (!confirmedBooking) return;
+    setCheckingRoom(true);
+    try {
+      const token =
+        confirmedBooking.patientJoinUrl?.match(/\/teleconsult\/patient\/([A-Za-z0-9_-]+)/)?.[1] ||
+        confirmedBooking.consultJoinUrl?.match(/\/consult\/join\/([A-Za-z0-9_-]+)/)?.[1];
+      if (!token) {
+        pushToast({
+          variant: confirmedBooking.roomStatus === 'READY' ? 'success' : 'warning',
+          title: `Room Status: ${confirmedBooking.roomStatus}`,
+          message: confirmedBooking.roomError || 'Click Retry Room Creation to generate a fresh patient link.',
+        });
+        return;
+      }
+      const info = await integrationsClient.getConsultJoinInfo(token);
+      pushToast({
+        variant: info.consultationEnded ? 'info' : 'success',
+        title: info.consultationEnded
+          ? 'Consultation Ended'
+          : info.doctorJoined
+            ? 'Room READY — Doctor Joined'
+            : 'Room READY — Waiting for Doctor',
+        message: `${info.doctorName} · ${info.appointmentDate} ${info.slotTime}`,
+      });
+    } catch (err) {
+      pushToast({
+        variant: 'warning',
+        title: 'Room link check failed',
+        message: err instanceof Error ? err.message : 'Unable to verify room status right now.',
+      });
+    } finally {
+      setCheckingRoom(false);
     }
   };
 
@@ -482,140 +671,6 @@ export function TelemedicinePage() {
       });
     } finally {
       setRetryingSync(false);
-    }
-  };
-
-  const handleSendConfirmedWhatsApp = async (isResend = false) => {
-    if (!confirmedBooking) return;
-    if (!waConsent) {
-      pushToast({
-        variant: 'error',
-        title: 'Patient consent required',
-        message: 'Confirm patient WhatsApp opt-in consent before submitting the message.',
-      });
-      return;
-    }
-    if (isResend) setResendingWa(true);
-    else setSendingWa(true);
-    setConfirmedBooking((prev) => (prev ? { ...prev, waState: 'sending', lastWaMessage: undefined } : prev));
-    try {
-      let res: {
-        log: { id: string; status: string; lastError?: string };
-        accepted?: boolean;
-        delivered: boolean;
-        deduplicated?: boolean;
-        message?: string;
-      };
-      if (isResend && confirmedBooking.lastLogId && confirmedBooking.waState === 'failed') {
-        res = await integrationsClient.retryWhatsAppLog(confirmedBooking.lastLogId);
-      } else {
-        const joinLink = confirmedBooking.consultJoinUrl || confirmedBooking.meetingUrl || '';
-        res = await integrationsClient.sendWhatsAppNotification({
-          hospitalId: session.hospitalId,
-          branchId: session.branchId,
-          templateKey: 'video_consultation_confirmation',
-          recipientRole: 'patient',
-          recipientName: confirmedBooking.patientName,
-          recipientPhone: confirmedBooking.whatsappE164,
-          consentConfirmed: true,
-          isResend,
-          appointmentId: confirmedBooking.appointmentId,
-          teleconsultId: confirmedBooking.teleconsultId,
-          variables: {
-            patientName: confirmedBooking.patientName,
-            doctorName: confirmedBooking.doctorName,
-            date: confirmedBooking.scheduledDate,
-            time: confirmedBooking.slotTime,
-            type: 'Online Video Consultation',
-            appointmentId: confirmedBooking.roomCode,
-            meetingUrl: joinLink,
-            hospitalName: safeHospitalName,
-          },
-        });
-      }
-      const msg =
-        res.message ||
-        (res.accepted
-          ? 'Appointment message successfully submitted to WhatsApp.'
-          : res.log?.lastError || 'Message could not be sent. Please verify the WhatsApp configuration or retry.');
-      const unconfigured = /not configured/i.test(msg);
-      const nextWaState: 'sent' | 'delivered' | 'read' | 'failed' =
-        res.log?.status === 'read'
-          ? 'read'
-          : res.log?.status === 'delivered'
-            ? 'delivered'
-            : res.accepted
-              ? 'sent'
-              : 'failed';
-      setConfirmedBooking((prev) =>
-        prev
-          ? {
-              ...prev,
-              lastLogId: res.log?.id ?? prev.lastLogId,
-              waState: nextWaState,
-              lastWaMessage: msg,
-              apiUnconfigured: unconfigured,
-            }
-          : prev
-      );
-      pushToast({
-        variant: res.accepted ? 'success' : unconfigured ? 'warning' : 'error',
-        title: res.accepted ? 'Submitted to WhatsApp' : unconfigured ? 'WhatsApp API Not Configured' : 'WhatsApp Send Failed',
-        message: msg,
-      });
-    } catch (err) {
-      const msg = toFriendlyError(
-        err,
-        'Message could not be sent. Please verify the WhatsApp configuration or retry.'
-      );
-      const unconfigured = /not configured/i.test(msg);
-      setConfirmedBooking((prev) =>
-        prev ? { ...prev, waState: 'failed', lastWaMessage: msg, apiUnconfigured: unconfigured } : prev
-      );
-      pushToast({ variant: 'error', title: 'WhatsApp Error', message: msg });
-    } finally {
-      setSendingWa(false);
-      setResendingWa(false);
-    }
-  };
-
-  const handleOpenWhatsAppStatusModal = async () => {
-    if (!confirmedBooking) return;
-    setWaStatusModalOpen(true);
-    setWaStatusLoading(true);
-    try {
-      const res = await integrationsClient.getAppointmentWhatsAppStatus({
-        hospitalId: session.hospitalId,
-        appointmentId: confirmedBooking.appointmentId,
-        teleconsultId: confirmedBooking.teleconsultId,
-      });
-      const logs = res.logs ?? [];
-      setWaStatusLogs(logs);
-      const latest = logs[0];
-      if (latest) {
-        const mapped =
-          latest.status === 'read'
-            ? 'read'
-            : latest.status === 'delivered'
-              ? 'delivered'
-              : latest.status === 'sent'
-                ? 'sent'
-                : latest.status === 'failed'
-                  ? 'failed'
-                  : undefined;
-        if (mapped) {
-          setConfirmedBooking((prev) => (prev ? { ...prev, waState: mapped } : prev));
-        }
-      }
-    } catch (err) {
-      setWaStatusLogs([]);
-      pushToast({
-        variant: 'error',
-        title: 'Status fetch failed',
-        message: toFriendlyError(err, 'Unable to load WhatsApp delivery status.'),
-      });
-    } finally {
-      setWaStatusLoading(false);
     }
   };
 
@@ -1001,26 +1056,65 @@ export function TelemedicinePage() {
                                   <ExternalLink className="h-3 w-3" />
                                   Join Video Call
                                 </a>
-                                <a
-                                  href={buildWhatsAppShareUrl(
-                                    tc.patientMobile,
-                                    buildVideoConsultWhatsAppMessage({
-                                      patientName: tc.patientName,
-                                      doctorName: tc.doctorName,
-                                      appointmentDate: tc.scheduledDate,
-                                      slotTime: tc.slotTime,
-                                      joinUrl: tc.consultJoinUrl || tc.meetingUrl,
-                                      roomCode: tc.roomCode,
-                                    })
-                                  )}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 font-semibold text-emerald-700 hover:underline"
+                                <WhatsAppShareButton
+                                  variant="icon"
+                                  phone={tc.patientMobile}
+                                  countryCode={waCountryCode}
+                                  label="Share on WhatsApp"
+                                  message={buildShareMessageForBooking({
+                                    patientName: tc.patientName,
+                                    patientUhid: tc.patientUhid,
+                                    doctorName: tc.doctorName,
+                                    departmentName: tc.departmentName,
+                                    scheduledDate: tc.scheduledDate,
+                                    slotTime: tc.slotTime,
+                                    roomCode: tc.roomCode,
+                                    consultJoinUrl: tc.consultJoinUrl,
+                                    meetingUrl: tc.meetingUrl,
+                                  })}
+                                  onShareOpened={() => trackWhatsAppShare(tc.id, tc.appointmentId, 'whatsapp_opened')}
+                                />
+                                <button
+                                  type="button"
+                                  title="Copy Patient Consultation Link"
+                                  onClick={() => {
+                                    const link = toCanonicalJoinUrl(tc.consultJoinUrl) || tc.meetingUrl || '';
+                                    void navigator.clipboard?.writeText(link);
+                                    pushToast({ variant: 'info', title: 'Patient consultation link copied' });
+                                  }}
+                                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 hover:text-[#020B2D] cursor-pointer"
                                 >
-                                  <MessageSquare className="h-3 w-3" />
-                                  Send on WhatsApp
-                                </a>
+                                  <Copy className="h-3 w-3" />
+                                  Copy Link
+                                </button>
+                                {(shareStatuses[tc.id] || tc.whatsappShareStatus) && (
+                                  <StatusChip
+                                    tone={(shareStatuses[tc.id] || tc.whatsappShareStatus) === 'manually_confirmed_sent' ? 'green' : 'blue'}
+                                    label={WHATSAPP_SHARE_STATUS_LABELS[(shareStatuses[tc.id] || tc.whatsappShareStatus) as WhatsAppShareStatus] || 'Not Shared'}
+                                  />
+                                )}
                               </>
+                            )}
+                            {tc.status === 'cancelled' && tc.patientMobile && (
+                              <WhatsAppShareButton
+                                variant="icon"
+                                phone={tc.patientMobile}
+                                countryCode={waCountryCode}
+                                label="Share Cancellation on WhatsApp"
+                                message={buildShareMessageForBooking(
+                                  {
+                                    patientName: tc.patientName,
+                                    patientUhid: tc.patientUhid,
+                                    doctorName: tc.doctorName,
+                                    departmentName: tc.departmentName,
+                                    scheduledDate: tc.scheduledDate,
+                                    slotTime: tc.slotTime,
+                                    roomCode: tc.roomCode,
+                                  },
+                                  'cancelled'
+                                )}
+                                onShareOpened={() => trackWhatsAppShare(tc.id, tc.appointmentId, 'whatsapp_opened')}
+                              />
                             )}
                           </div>
                         </div>
@@ -1121,11 +1215,25 @@ export function TelemedicinePage() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-emerald-900">
                     <CheckCircle2 className="h-5 w-5 text-emerald-700" />
-                    <h2 className="text-sm font-bold">Registration &amp; Online Consultation Confirmed</h2>
+                    <h2 className="text-sm font-bold">Appointment Confirmed — Online Video Consultation</h2>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {(['en', 'hi', 'gu'] as SupportedMessageLang[]).map((lng) => (
+                      <button
+                        key={lng}
+                        type="button"
+                        onClick={() => setShareLang(lng)}
+                        className={`rounded px-2 py-0.5 text-[11px] font-bold uppercase cursor-pointer ${
+                          shareLang === lng ? 'bg-[#020B2D] text-white' : 'bg-white text-slate-700 border border-slate-300'
+                        }`}
+                      >
+                        {lng}
+                      </button>
+                    ))}
                   </div>
                 </div>
 
-                {/* Separate Real Status Row */}
+                {/* Honest Status Row — NEVER falsely reports Delivered/Read/Seen for click-to-chat */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
                   <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
                     <div className="text-[10px] uppercase text-slate-500 font-semibold">Appointment</div>
@@ -1141,38 +1249,24 @@ export function TelemedicinePage() {
                     <div className="mt-1">
                       <StatusChip
                         tone={confirmedBooking.roomStatus === 'READY' ? 'green' : confirmedBooking.roomStatus === 'FAILED' ? 'red' : 'amber'}
-                        label={confirmedBooking.roomStatus === 'READY' ? 'Ready' : confirmedBooking.roomStatus === 'FAILED' ? 'Failed' : 'Pending'}
+                        label={confirmedBooking.roomStatus === 'READY' ? 'READY' : confirmedBooking.roomStatus === 'FAILED' ? 'Failed' : 'Pending'}
                       />
                     </div>
                   </div>
                   <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
-                    <div className="text-[10px] uppercase text-slate-500 font-semibold">WhatsApp</div>
+                    <div className="text-[10px] uppercase text-slate-500 font-semibold">WhatsApp Share</div>
                     <div className="mt-1">
                       <StatusChip
                         tone={
-                          confirmedBooking.waState === 'delivered' || confirmedBooking.waState === 'read'
+                          confirmedBooking.shareStatus === 'manually_confirmed_sent'
                             ? 'green'
-                            : confirmedBooking.waState === 'sent'
+                            : confirmedBooking.shareStatus === 'whatsapp_opened' || confirmedBooking.shareStatus === 'sharing_attempted'
                               ? 'blue'
-                              : confirmedBooking.waState === 'failed'
-                                ? 'red'
-                                : confirmedBooking.waState === 'sending'
-                                  ? 'amber'
-                                  : 'neutral'
+                              : confirmedBooking.shareStatus === 'message_prepared'
+                                ? 'amber'
+                                : 'neutral'
                         }
-                        label={
-                          confirmedBooking.waState === 'not_sent'
-                            ? 'Not Sent'
-                            : confirmedBooking.waState === 'sending'
-                              ? 'Sending'
-                              : confirmedBooking.waState === 'sent'
-                                ? 'Sent'
-                                : confirmedBooking.waState === 'delivered'
-                                  ? 'Delivered'
-                                  : confirmedBooking.waState === 'read'
-                                    ? 'Read'
-                                    : 'Failed'
-                        }
+                        label={WHATSAPP_SHARE_STATUS_LABELS[confirmedBooking.shareStatus]}
                       />
                     </div>
                   </div>
@@ -1191,7 +1285,7 @@ export function TelemedicinePage() {
                           confirmedBooking.cloudSyncState === 'synced' && cloudSync.state !== 'pending'
                             ? 'Synced'
                             : confirmedBooking.cloudSyncState === 'failed' || cloudSync.state === 'offline'
-                              ? 'Failed'
+                              ? 'Pending'
                               : 'Pending'
                         }
                       />
@@ -1203,21 +1297,23 @@ export function TelemedicinePage() {
                   <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-950 flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <div className="font-semibold">
-                        {confirmedBooking.roomStatus === 'FAILED' ? 'Video Room Provisioning Failed' : 'Video Room Pending'}
+                        {confirmedBooking.roomStatus === 'FAILED' ? 'Video Room Pending Retry' : 'Provisioning Video Consultation Room...'}
                       </div>
                       <div className="mt-0.5">
-                        {confirmedBooking.roomError || 'Your appointment is safely confirmed. Provision the room to unlock the patient consultation link.'}
+                        {confirmedBooking.roomError || 'Your appointment is safely confirmed. Click Retry Room Creation to generate the patient consultation link.'}
                       </div>
                     </div>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
-                      isLoading={retryingRoom}
-                      onClick={() => void handleRetryRoomCreation()}
-                    >
-                      Retry Room Creation
-                    </Button>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
+                        isLoading={retryingRoom}
+                        onClick={() => void handleRetryRoomCreation(false)}
+                      >
+                        Retry Room Creation
+                      </Button>
+                    </div>
                   </div>
                 )}
 
@@ -1243,7 +1339,7 @@ export function TelemedicinePage() {
                     <div className="font-mono font-bold text-[#020B2D]">{confirmedBooking.patientUhid}</div>
                   </div>
                   <div>
-                    <div className="text-[11px] text-slate-500">Registered WhatsApp Number</div>
+                    <div className="text-[11px] text-slate-500">WhatsApp Mobile Number</div>
                     <div className="font-mono font-semibold text-[#020B2D]">{confirmedBooking.whatsappE164}</div>
                   </div>
                   <div>
@@ -1251,7 +1347,7 @@ export function TelemedicinePage() {
                     <div className="font-mono font-bold text-[#020B2D]">{confirmedBooking.roomCode}</div>
                   </div>
                   <div>
-                    <div className="text-[11px] text-slate-500">Assigned Doctor &amp; Specialization</div>
+                    <div className="text-[11px] text-slate-500">Assigned Doctor &amp; Department</div>
                     <div className="font-semibold text-[#020B2D]">
                       {confirmedBooking.doctorName} ({confirmedBooking.departmentName})
                     </div>
@@ -1264,109 +1360,76 @@ export function TelemedicinePage() {
                   </div>
                   <div>
                     <div className="text-[11px] text-slate-500">Consultation Type</div>
-                    <div className="font-semibold text-[#020B2D]">Online Video Consultation</div>
+                    <div className="font-semibold text-[#020B2D]">Online Video Consultation ({confirmedBooking.provider === 'google_meet' ? 'Google Meet' : confirmedBooking.provider === 'manual' ? 'Verified Link' : 'Jitsi Meet'})</div>
                   </div>
                   <div>
                     <div className="text-[11px] text-slate-500">Consultation Tariff</div>
                     <div className="font-semibold text-[#020B2D]">{formatINR(confirmedBooking.feePaise)}</div>
                   </div>
+                  {(confirmedBooking.patientJoinUrl || confirmedBooking.consultJoinUrl) && (
+                    <div className="sm:col-span-2 pt-1 border-t border-slate-100">
+                      <div className="text-[11px] text-slate-500">Secure Patient Consultation Link (No email or login required)</div>
+                      <div className="font-mono text-[11px] text-blue-700 break-all mt-0.5">
+                        {confirmedBooking.patientJoinUrl || confirmedBooking.consultJoinUrl}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
-                {confirmedBooking.lastWaMessage && (
-                  <div
-                    className={`rounded-lg border px-3.5 py-2.5 text-xs ${
-                      confirmedBooking.waState === 'sent' ||
-                      confirmedBooking.waState === 'delivered' ||
-                      confirmedBooking.waState === 'read'
-                        ? 'border-emerald-200 bg-white text-emerald-950'
-                        : 'border-amber-300 bg-amber-50 text-amber-950'
-                    }`}
-                  >
-                    <div className="font-semibold">
-                      WhatsApp Status: {confirmedBooking.waState.replace('_', ' ').toUpperCase()}
-                    </div>
-                    <div className="mt-0.5">{confirmedBooking.lastWaMessage}</div>
-                    {(confirmedBooking.apiUnconfigured || confirmedBooking.waState === 'failed') && (
-                      <div className="mt-2">
-                        <a
-                          href={buildWhatsAppShareUrl(
-                            confirmedBooking.whatsappE164,
-                            buildVideoConsultWhatsAppMessage({
-                              hospitalName: safeHospitalName,
-                              patientName: confirmedBooking.patientName,
-                              doctorName: confirmedBooking.doctorName,
-                              appointmentDate: confirmedBooking.scheduledDate,
-                              slotTime: confirmedBooking.slotTime,
-                              joinUrl:
-                                confirmedBooking.consultJoinUrl ||
-                                confirmedBooking.meetingUrl ||
-                                `${window.location.origin}/patient-portal`,
-                              roomCode: confirmedBooking.roomCode,
-                            })
-                          )}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-600 bg-white px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-50"
-                        >
-                          <ExternalLink className="h-3.5 w-3.5" />
-                          Manual WhatsApp Share (wa.me) — Does Not Track Delivery
-                        </a>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                <label className="flex items-start gap-2 text-xs text-slate-800 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={waConsent}
-                    onChange={(e) => setWaConsent(e.target.checked)}
-                    className="mt-0.5 accent-[#020B2D]"
-                  />
-                  <span>Patient has consented to receive appointment &amp; video consultation messages on WhatsApp.</span>
-                </label>
+                {/* Click-to-WhatsApp note */}
+                <div className="rounded-lg border border-emerald-200 bg-white px-3.5 py-2 text-[11px] text-slate-600 flex items-start gap-2">
+                  <MessageSquare className="h-4 w-4 text-[#25D366] shrink-0 mt-0.5" />
+                  <span>
+                    Zero-API Click-to-WhatsApp sharing opens WhatsApp Web or the mobile app with your pre-filled appointment message and secure join link. After tapping Send inside WhatsApp, click <strong>Mark Sent Manually</strong> to log it honestly.
+                  </span>
+                </div>
               </div>
 
-              {/* 5 Required Action Buttons Immediately Below Success Card */}
+              {/* Action Controls Immediately Below Success Card */}
               <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={sendingWa}
-                  onClick={() => void handleSendConfirmedWhatsApp(false)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#25D366] hover:bg-[#1fb858] disabled:opacity-60 px-4 py-2 text-xs font-bold text-white cursor-pointer transition-colors"
-                >
-                  <MessageSquare className="h-4 w-4" />
-                  {sendingWa ? 'Submitting...' : 'Send Appointment Message on WhatsApp'}
-                </button>
+                <WhatsAppShareButton
+                  variant="primary"
+                  phone={confirmedBooking.whatsappE164}
+                  countryCode={waCountryCode}
+                  label="Send Appointment on WhatsApp"
+                  message={buildShareMessageForBooking(confirmedBooking)}
+                  disabled={confirmedBooking.roomStatus !== 'READY' || (!confirmedBooking.patientJoinUrl && !confirmedBooking.consultJoinUrl && !confirmedBooking.meetingUrl)}
+                  disabledReason="Wait for Video Room to be READY before sharing the link."
+                  onShareOpened={() => trackWhatsAppShare(confirmedBooking.teleconsultId, confirmedBooking.appointmentId, 'whatsapp_opened', true)}
+                />
+                <WhatsAppShareButton
+                  variant="outline"
+                  phone={confirmedBooking.whatsappE164}
+                  countryCode={waCountryCode}
+                  label="Resend WhatsApp Message"
+                  message={buildShareMessageForBooking(confirmedBooking)}
+                  disabled={confirmedBooking.roomStatus !== 'READY' || (!confirmedBooking.patientJoinUrl && !confirmedBooking.consultJoinUrl && !confirmedBooking.meetingUrl)}
+                  disabledReason="Video room is not READY yet."
+                  onShareOpened={() => trackWhatsAppShare(confirmedBooking.teleconsultId, confirmedBooking.appointmentId, 'sharing_attempted', true)}
+                />
                 <Button
                   variant="outline"
                   size="sm"
-                  leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
-                  isLoading={resendingWa}
-                  onClick={() => void handleSendConfirmedWhatsApp(true)}
+                  leftIcon={<CheckCircle2 className="h-3.5 w-3.5 text-emerald-700" />}
+                  onClick={() => {
+                    trackWhatsAppShare(confirmedBooking.teleconsultId, confirmedBooking.appointmentId, 'manually_confirmed_sent', true);
+                    pushToast({ variant: 'success', title: 'Marked Sent Manually', message: 'Recorded as manually confirmed sent by Reception.' });
+                  }}
                 >
-                  Resend WhatsApp Message
+                  Mark Sent Manually
                 </Button>
                 <Button
                   variant="outline"
                   size="sm"
                   leftIcon={<Copy className="h-3.5 w-3.5" />}
-                  disabled={confirmedBooking.roomStatus !== 'READY' || (!confirmedBooking.consultJoinUrl && !confirmedBooking.meetingUrl)}
+                  disabled={confirmedBooking.roomStatus !== 'READY' || (!confirmedBooking.patientJoinUrl && !confirmedBooking.consultJoinUrl && !confirmedBooking.meetingUrl)}
                   onClick={() => {
-                    const url = confirmedBooking.consultJoinUrl || confirmedBooking.meetingUrl || '';
+                    const url = confirmedBooking.patientJoinUrl || confirmedBooking.consultJoinUrl || confirmedBooking.meetingUrl || '';
                     void navigator.clipboard?.writeText(url);
                     pushToast({ variant: 'info', title: 'Consultation link copied' });
                   }}
                 >
                   Copy Consultation Link
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  leftIcon={<Bell className="h-3.5 w-3.5" />}
-                  onClick={() => void handleOpenWhatsAppStatusModal()}
-                >
-                  View WhatsApp Delivery Status
                 </Button>
                 <Button
                   variant="primary"
@@ -1376,45 +1439,142 @@ export function TelemedicinePage() {
                     const isAssignedDoctor =
                       (session.activeRoleCode === 'doctor' || session.activeRoleCode === 'resident') &&
                       session.userId === confirmedBooking.doctorId;
-                    if (isAssignedDoctor) {
-                      setActiveRoomId(confirmedBooking.teleconsultId);
+                    if (isAssignedDoctor || allowReceptionJoin) {
+                      navigate(`/teleconsult/doctor/${confirmedBooking.teleconsultId}`);
                     } else {
                       navigate('/waiting-room');
                     }
                   }}
                 >
-                  Open Consultation Waiting Room
+                  Join Video Consultation
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  leftIcon={<Printer className="h-3.5 w-3.5" />}
+                  onClick={() => window.print()}
+                >
+                  Print Appointment
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  leftIcon={<X className="h-3.5 w-3.5" />}
+                  onClick={() => setConfirmedBooking(null)}
+                >
+                  Close
                 </Button>
               </div>
 
-              <div className="flex items-center gap-2 pt-1">
+              {/* Room Management & Utility Controls */}
+              <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-200">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
+                  isLoading={checkingRoom}
+                  onClick={() => void handleCheckRoomStatus()}
+                >
+                  Check Room Status
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
+                  isLoading={retryingRoom}
+                  onClick={() => void handleRetryRoomCreation(true)}
+                >
+                  Regenerate Session
+                </Button>
                 <Button variant="ghost" size="sm" onClick={() => setConfirmedBooking(null)}>
                   + Book Another Consultation
                 </Button>
                 <Button variant="ghost" size="sm" onClick={() => setTab('queue')}>
-                  Go to Waiting Room Queue
+                  Go to Queue
                 </Button>
               </div>
             </div>
           ) : (
             <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
-              <h2 className="text-sm font-bold text-[#020B2D]">Book Video Teleconsultation (Reception Desk)</h2>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-bold text-[#020B2D]">Book Video Teleconsultation (Reception Desk)</h2>
+                <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setPatientMode('existing')}
+                    className={`rounded-md px-3 py-1 font-semibold cursor-pointer ${
+                      patientMode === 'existing' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    Select Existing Patient
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPatientMode('new')}
+                    className={`rounded-md px-3 py-1 font-semibold cursor-pointer ${
+                      patientMode === 'new' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    + Quick Register New Patient
+                  </button>
+                </div>
+              </div>
+
+              {patientMode === 'new' && (
+                <div className="rounded-lg border border-cyan-200 bg-cyan-50/40 p-3.5 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="sm:col-span-3 text-[11px] text-slate-700 font-medium">
+                    Quick register using Name and WhatsApp mobile number only — <strong>no email required</strong>. UHID is generated automatically.
+                  </div>
+                  <Input
+                    label="Patient Full Name *"
+                    value={newPatientName}
+                    onChange={(e) => setNewPatientName(e.target.value)}
+                    placeholder="e.g. Rajesh Patel"
+                  />
+                  <Select
+                    label="Sex"
+                    value={newPatientSex}
+                    onChange={(e) => setNewPatientSex(e.target.value as 'M' | 'F' | 'O')}
+                    options={[
+                      { value: 'M', label: 'Male' },
+                      { value: 'F', label: 'Female' },
+                      { value: 'O', label: 'Other' },
+                    ]}
+                  />
+                  <Input
+                    label="Approx. Age (Years)"
+                    type="number"
+                    min="18"
+                    max="120"
+                    value={newPatientAge}
+                    onChange={(e) => setNewPatientAge(e.target.value)}
+                  />
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <Select
-                  label="Select Patient"
-                  value={activePatientId}
-                  onChange={(e) => {
-                    setPatientId(e.target.value);
-                    const p = patients.find((x) => x.id === e.target.value);
-                    if (p?.mobile) {
-                      setWaMobileInput(p.mobile.replace(/\D+/g, '').slice(-10));
-                    }
-                  }}
-                  options={patients.map((p) => ({
-                    value: p.id,
-                    label: `${p.fullName} (${p.uhid}) · ${p.mobile}`,
-                  }))}
-                />
+                {patientMode === 'existing' ? (
+                  <Select
+                    label="Select Patient"
+                    value={activePatientId}
+                    onChange={(e) => {
+                      setPatientId(e.target.value);
+                      const p = patients.find((x) => x.id === e.target.value);
+                      if (p?.mobile) {
+                        setWaMobileInput(p.mobile.replace(/\D+/g, '').slice(-10));
+                      }
+                    }}
+                    options={patients.map((p) => ({
+                      value: p.id,
+                      label: `${p.fullName} (${p.uhid}) · ${p.mobile}`,
+                    }))}
+                  />
+                ) : (
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600 flex flex-col justify-center">
+                    <span className="font-semibold text-[#020B2D]">Consultation Type</span>
+                    <span>Online Video Consultation (auto-creates secure room)</span>
+                  </div>
+                )}
                 <Select
                   label="Teleconsult Doctor"
                   value={activeDocId}
@@ -1441,8 +1601,8 @@ export function TelemedicinePage() {
                   placeholder="+91"
                 />
                 <Input
-                  label="WhatsApp Mobile Number (E.164 verified)"
-                  value={effectiveWaRaw}
+                  label="WhatsApp Mobile Number"
+                  value={patientMode === 'new' ? waMobileInput : effectiveWaRaw}
                   onChange={(e) => setWaMobileInput(e.target.value)}
                   placeholder="9876543210"
                 />
@@ -1478,15 +1638,6 @@ export function TelemedicinePage() {
                 <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={waConsent}
-                    onChange={(e) => setWaConsent(e.target.checked)}
-                    className="accent-[#020B2D]"
-                  />
-                  Patient consents to receiving WhatsApp appointment &amp; video consultation link notifications
-                </label>
-                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
                     checked={isFirstConsult}
                     onChange={(e) => setIsFirstConsult(e.target.checked)}
                     className="accent-[#020B2D]"
@@ -1506,7 +1657,7 @@ export function TelemedicinePage() {
                       {selectedSchedule.slotLengthMinutes} mins
                     </span>
                     <Button variant="primary" isLoading={bookingBusy} onClick={() => void handleBook()} disabled={!selectedSlotTime}>
-                      Confirm Teleconsult Booking &amp; Post Fee
+                      Confirm Teleconsult Booking &amp; Create Room
                     </Button>
                   </div>
                 )
@@ -2051,84 +2202,7 @@ export function TelemedicinePage() {
         </div>
       </Modal>
 
-      {/* WhatsApp Delivery Status Modal */}
-      <Modal
-        open={waStatusModalOpen}
-        onClose={() => setWaStatusModalOpen(false)}
-        title="WhatsApp Delivery Status"
-        maxWidthClass="max-w-xl"
-      >
-        <div className="space-y-3 text-xs">
-          <div className="flex items-center justify-between">
-            <span className="text-slate-600">
-              Delivery confirmation updates automatically via Meta webhook.
-            </span>
-            <Button
-              variant="outline"
-              size="sm"
-              leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
-              isLoading={waStatusLoading}
-              onClick={() => void handleOpenWhatsAppStatusModal()}
-            >
-              Refresh
-            </Button>
-          </div>
-          {waStatusLoading ? (
-            <div className="py-6 text-center text-slate-500">Loading delivery status...</div>
-          ) : waStatusLogs.length === 0 ? (
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-slate-600">
-              No WhatsApp Cloud API delivery records found for this appointment yet.
-            </div>
-          ) : (
-            <div className="space-y-2 max-h-80 overflow-y-auto">
-              {waStatusLogs.map((l) => (
-                <div key={l.id} className="rounded-lg border border-slate-200 bg-white p-3 space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono font-semibold text-[#020B2D]">{l.maskedPhone}</span>
-                    <StatusChip
-                      tone={
-                        l.status === 'delivered' || l.status === 'read'
-                          ? 'green'
-                          : l.status === 'sent'
-                            ? 'blue'
-                            : l.status === 'failed'
-                              ? 'red'
-                              : 'amber'
-                      }
-                      label={l.status}
-                    />
-                  </div>
-                  <div className="text-[11px] text-slate-600">
-                    Template: <span className="font-mono">{l.templateName}</span> · Retries: {l.attempts}/3
-                  </div>
-                  {l.providerMessageId && (
-                    <div className="text-[11px] text-slate-500 font-mono truncate">
-                      Message ID: {l.providerMessageId}
-                    </div>
-                  )}
-                  <div className="text-[11px] text-slate-500">
-                    Sent: {formatISTDateTime(l.sentAt)}
-                    {l.deliveredAt ? ` · Delivered: ${formatISTDateTime(l.deliveredAt)}` : ''}
-                    {l.readAt ? ` · Read: ${formatISTDateTime(l.readAt)}` : ''}
-                  </div>
-                  {l.sentBy && <div className="text-[11px] text-slate-500">Sent by: {l.sentBy}</div>}
-                  {l.lastError && <div className="text-[11px] text-red-700 font-medium">Reason: {l.lastError}</div>}
-                  {isAdminSession && l.technicalError && l.technicalError !== l.lastError && (
-                    <div className="text-[10px] text-slate-500 font-mono">Admin detail: {l.technicalError}</div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-          <div className="flex justify-end pt-2">
-            <Button variant="outline" onClick={() => setWaStatusModalOpen(false)}>
-              Close
-            </Button>
-          </div>
-        </div>
-      </Modal>
-
-      {/* Mock Video Room Modal */}
+      {/* Video Room Modal */}
       <TelemedicineRoomModal
         teleconsultId={activeRoomId}
         open={Boolean(activeRoomId)}

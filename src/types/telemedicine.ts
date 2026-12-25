@@ -149,7 +149,12 @@ export interface TeleconsultSession extends BaseEntity {
   meetingCancelledAt?: string;
   meetingProviderStatus?: 'not_configured' | 'pending' | 'created' | 'failed' | 'cancelled';
   meetingProviderError?: string;
+  roomLastError?: string;
+  roomRetryCount?: number;
   whatsappNotifiedAt?: string;
+  whatsappShareStatus?: 'not_shared' | 'message_prepared' | 'whatsapp_opened' | 'sharing_attempted' | 'manually_confirmed_sent';
+  whatsappShareAttemptedAt?: string;
+  whatsappShareAttemptedBy?: string;
 }
 
 export interface TeleconsultReportSummary {

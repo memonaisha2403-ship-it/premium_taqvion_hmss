@@ -4,6 +4,7 @@ import {
   Activity,
   CheckCircle2,
   Clock,
+  Copy,
   ExternalLink,
   Megaphone,
   MonitorPlay,
@@ -23,6 +24,8 @@ import type { DoctorAvailabilityState, GuestApprovalStatus } from '../../types/i
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import { HospitalBrandMark } from '../../components/common/HospitalBrandMark';
+import { WhatsAppShareButton } from '../../components/common/WhatsAppShareButton';
+import { buildVideoConsultWhatsAppMessage } from '../../utils/whatsappLink';
 import { Button, EmptyState, ErrorState, Input, Modal, Select, StatusChip } from '../../components/ui';
 
 type ViewMode = 'receptionist' | 'doctor' | 'patient';
@@ -600,14 +603,70 @@ export function DigitalWaitingRoomPage() {
                             </Button>
                           )}
                           {entry.appointmentType === 'teleconsultation' && entry.teleconsultId && (
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              leftIcon={<Video className="h-3.5 w-3.5" />}
-                              onClick={() => navigate('/telemedicine')}
-                            >
-                              Video
-                            </Button>
+                            <>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                leftIcon={<Video className="h-3.5 w-3.5" />}
+                                onClick={() => navigate(`/teleconsult/doctor/${entry.teleconsultId}`)}
+                              >
+                                Video
+                              </Button>
+                              {(entry.consultJoinUrl || entry.meetingUrl) && (
+                                <>
+                                  <WhatsAppShareButton
+                                    variant="icon"
+                                    phone={entry.patientMobile}
+                                    label="Send on WhatsApp"
+                                    message={buildVideoConsultWhatsAppMessage({
+                                      patientName: entry.patientName,
+                                      patientUhid: entry.patientUhid,
+                                      doctorName: entry.doctorName,
+                                      departmentName: entry.departmentName,
+                                      appointmentDate: entry.appointmentDate,
+                                      slotTime: entry.slotTime,
+                                      joinUrl: (() => {
+                                        const raw = entry.consultJoinUrl || '';
+                                        const m = raw.match(/\/(?:consult\/join|teleconsult\/patient)\/([A-Za-z0-9_-]+)/);
+                                        if (m && typeof window !== 'undefined') {
+                                          return `${window.location.origin}/teleconsult/patient/${m[1]}`;
+                                        }
+                                        return raw || entry.meetingUrl || '';
+                                      })(),
+                                      roomCode: entry.roomCode || entry.appointmentNumber,
+                                      event: entry.displayStatus === 'cancelled' ? 'cancelled' : 'confirmation',
+                                    })}
+                                    onShareOpened={() => {
+                                      if (!entry.teleconsultId) return;
+                                      void integrationsClient
+                                        .recordWhatsAppShareEvent({
+                                          hospitalId: session.hospitalId,
+                                          teleconsultId: entry.teleconsultId,
+                                          status: 'whatsapp_opened',
+                                        })
+                                        .catch(() => {});
+                                    }}
+                                  />
+                                  <button
+                                    type="button"
+                                    title="Copy Consultation Link"
+                                    onClick={() => {
+                                      const raw = entry.consultJoinUrl || '';
+                                      const m = raw.match(/\/(?:consult\/join|teleconsult\/patient)\/([A-Za-z0-9_-]+)/);
+                                      const link =
+                                        m && typeof window !== 'undefined'
+                                          ? `${window.location.origin}/teleconsult/patient/${m[1]}`
+                                          : raw || entry.meetingUrl || '';
+                                      void navigator.clipboard?.writeText(link);
+                                      pushToast({ variant: 'info', title: 'Consultation link copied' });
+                                    }}
+                                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-[#020B2D] cursor-pointer"
+                                  >
+                                    <Copy className="h-3.5 w-3.5" />
+                                  </button>
+                                </>
+                              )}
+                            </>
                           )}
                           {entry.displayStatus !== 'completed' && entry.displayStatus !== 'cancelled' && (
                             <Button
@@ -714,7 +773,13 @@ export function DigitalWaitingRoomPage() {
                     variant="outline"
                     size="sm"
                     leftIcon={<Video className="h-3.5 w-3.5" />}
-                    onClick={() => navigate('/telemedicine')}
+                    onClick={() =>
+                      navigate(
+                        myDocCard.nowServing?.teleconsultId
+                          ? `/teleconsult/doctor/${myDocCard.nowServing.teleconsultId}`
+                          : '/telemedicine'
+                      )
+                    }
                   >
                     Open Video Room
                   </Button>

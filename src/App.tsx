@@ -120,6 +120,7 @@ export default function App() {
             <Route path="/guest-consult/:token" element={<GuestConsultRoomPage />} />
             <Route path="/consult/join/:token" element={<GuestConsultRoomPage />} />
             <Route path="/consultation/join" element={<GuestConsultRoomPage />} />
+            <Route path="/teleconsult/patient/:token" element={<GuestConsultRoomPage />} />
             <Route path="*" element={<LoginPage />} />
           </Routes>
         </Suspense>
@@ -144,6 +145,7 @@ export default function App() {
           <Route path="/guest-consult/:token" element={<GuestConsultRoomPage />} />
           <Route path="/consult/join/:token" element={<GuestConsultRoomPage />} />
           <Route path="/consultation/join" element={<GuestConsultRoomPage />} />
+          <Route path="/teleconsult/patient/:token" element={<GuestConsultRoomPage />} />
 
           {/* Full-screen TV route outside AppShell */}
           <Route
@@ -335,6 +337,7 @@ export default function App() {
             {/* Step 9 & 9B: Patient Portal, Owner Analytics, Data Quality, Assistive AI, Telemedicine */}
             <Route path="/portal" element={<ProtectedRoute permission="patient_portal.view"><PatientPortalPage /></ProtectedRoute>} />
             <Route path="/telemedicine" element={<ProtectedRoute permission="telemedicine.view"><TelemedicinePage /></ProtectedRoute>} />
+            <Route path="/teleconsult/doctor/:appointmentId" element={<ProtectedRoute permission="telemedicine.view"><TelemedicinePage /></ProtectedRoute>} />
             <Route path="/analytics/owner" element={<ProtectedRoute permission="owner_analytics.view"><OwnerAnalyticsPage /></ProtectedRoute>} />
             <Route path="/analytics/data-quality" element={<ProtectedRoute permission="data_quality.view"><DataQualityPage /></ProtectedRoute>} />
             <Route path="/ai-assistant" element={<ProtectedRoute permission="ai_assistant.view"><AiAssistantPage /></ProtectedRoute>} />

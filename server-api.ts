@@ -266,6 +266,7 @@ interface ConsultJoinTokenRecord {
   teleconsultId: string;
   appointmentId: string;
   patientId?: string;
+  patientName?: string;
   doctorId?: string;
   doctorName: string;
   departmentName: string;
@@ -302,6 +303,15 @@ interface HospitalIntegrationSecretRecord {
     enableCancellationAlerts?: boolean;
     enableRescheduleAlerts?: boolean;
     allowManualResend?: boolean;
+    whatsappShareEnabled?: boolean;
+    videoConsultEnabled?: boolean;
+    defaultCountryCode?: string;
+    patientJoinBeforeMinutes?: number;
+    doctorJoinBeforeMinutes?: number;
+    allowReceptionJoin?: boolean;
+    allowRescheduling?: boolean;
+    enableWaitingRoom?: boolean;
+    customShareTemplates?: { en?: string; hi?: string; gu?: string };
     templates: Record<string, string>;
     updatedAt?: string;
   };
@@ -3446,6 +3456,15 @@ export async function createApiApp(): Promise<express.Express> {
           enableCancellationAlerts: rec?.whatsapp?.enableCancellationAlerts !== false,
           enableRescheduleAlerts: rec?.whatsapp?.enableRescheduleAlerts !== false,
           allowManualResend: rec?.whatsapp?.allowManualResend !== false,
+          whatsappShareEnabled: rec?.whatsapp?.whatsappShareEnabled !== false,
+          videoConsultEnabled: rec?.whatsapp?.videoConsultEnabled !== false,
+          defaultCountryCode: (rec?.whatsapp?.defaultCountryCode || '+91').trim() || '+91',
+          patientJoinBeforeMinutes: Math.max(5, Math.min(180, rec?.whatsapp?.patientJoinBeforeMinutes || 15)),
+          doctorJoinBeforeMinutes: Math.max(5, Math.min(180, rec?.whatsapp?.doctorJoinBeforeMinutes || 15)),
+          allowReceptionJoin: rec?.whatsapp?.allowReceptionJoin !== false,
+          allowRescheduling: rec?.whatsapp?.allowRescheduling !== false,
+          enableWaitingRoom: rec?.whatsapp?.enableWaitingRoom !== false,
+          customShareTemplates: rec?.whatsapp?.customShareTemplates || {},
           templates: { ...DEFAULT_WA_TEMPLATES, ...(rec?.whatsapp?.templates || {}) },
           source: waSource,
           updatedAt: rec?.whatsapp?.updatedAt,
@@ -3494,6 +3513,15 @@ export async function createApiApp(): Promise<express.Express> {
           enableCancellationAlerts: full.whatsapp.enableCancellationAlerts,
           enableRescheduleAlerts: full.whatsapp.enableRescheduleAlerts,
           allowManualResend: full.whatsapp.allowManualResend,
+          whatsappShareEnabled: full.whatsapp.whatsappShareEnabled,
+          videoConsultEnabled: full.whatsapp.videoConsultEnabled,
+          defaultCountryCode: full.whatsapp.defaultCountryCode,
+          patientJoinBeforeMinutes: full.whatsapp.patientJoinBeforeMinutes,
+          doctorJoinBeforeMinutes: full.whatsapp.doctorJoinBeforeMinutes,
+          allowReceptionJoin: full.whatsapp.allowReceptionJoin,
+          allowRescheduling: full.whatsapp.allowRescheduling,
+          enableWaitingRoom: full.whatsapp.enableWaitingRoom,
+          customShareTemplates: full.whatsapp.customShareTemplates,
           templates: full.whatsapp.templates,
           source: full.whatsapp.source,
           updatedAt: full.whatsapp.updatedAt,
@@ -4005,7 +4033,8 @@ export async function createApiApp(): Promise<express.Express> {
           connected: false,
           accountEmail: '',
           calendarId: 'primary',
-          videoProviderMode: 'webrtc_ready',
+          jitsiEnabled: true,
+          videoProviderMode: 'jitsi',
           updatedAt: ts,
         };
       } else {
@@ -4421,12 +4450,18 @@ export async function createApiApp(): Promise<express.Express> {
           meetingUrl: check.normalizedUrl,
           status: 'created',
         };
-      } else if (requestedProvider === 'jitsi') {
-        if (rec?.jitsiEnabled === false) {
+      } else if (requestedProvider === 'jitsi' || requestedProvider === 'webrtc_ready') {
+        if (requestedProvider === 'jitsi' && rec?.jitsiEnabled === false) {
+          if (tc) {
+            tc.roomRetryCount = (tc.roomRetryCount || 0) + 1;
+            tc.roomLastError = 'Jitsi Meet is disabled for this hospital. Enable Jitsi Meet in Admin → Settings → Telemedicine.';
+            tc.meetingProviderStatus = 'failed';
+            tc.updatedAt = new Date().toISOString();
+          }
           res.status(422).json({
             code: 'JITSI_DISABLED',
             provider: 'jitsi',
-            message: 'Jitsi Meet is disabled for this hospital. Enable Jitsi Meet in Branding & Integrations first.',
+            message: 'Jitsi Meet is disabled for this hospital. Enable Jitsi Meet in Admin → Settings → Telemedicine.',
           });
           return;
         }
@@ -4435,23 +4470,36 @@ export async function createApiApp(): Promise<express.Express> {
           rec?.jitsiBaseUrl
         );
       } else {
-        const liveAccessToken = String(req.headers['x-google-access-token'] || '').trim();
-        result = await createGoogleMeetEvent(
-          { hospitalId, teleconsultId, appointmentId, summary, description, startIso, durationMinutes, attendeeEmails },
-          {
-            clientId: rec?.clientId || (process.env.GOOGLE_CLIENT_ID || '').trim(),
-            clientSecret: rec?.clientSecret || (process.env.GOOGLE_CLIENT_SECRET || '').trim(),
-            refreshToken: rec?.refreshToken || (process.env.GOOGLE_REFRESH_TOKEN || '').trim(),
-            calendarId: rec?.calendarId || (process.env.GOOGLE_CALENDAR_ID || 'primary').trim() || 'primary',
-            liveAccessToken,
-          }
-        );
+        const gClientIdCandidate = (rec?.clientId || (process.env.GOOGLE_CLIENT_ID || '').trim());
+        if (gClientIdCandidate && gClientIdCandidate.includes('@')) {
+          result = {
+            ok: false,
+            provider: 'google_meet',
+            status: 'failed',
+            errorCode: 'INVALID_OAUTH_CLIENT_ID',
+            errorMessage: 'Google OAuth Client ID is invalid (it looks like an email address). Switch Video Provider to Jitsi Meet in Admin settings to create rooms without Google OAuth.',
+          };
+        } else {
+          const liveAccessToken = String(req.headers['x-google-access-token'] || '').trim();
+          result = await createGoogleMeetEvent(
+            { hospitalId, teleconsultId, appointmentId, summary, description, startIso, durationMinutes, attendeeEmails },
+            {
+              clientId: gClientIdCandidate,
+              clientSecret: rec?.clientSecret || (process.env.GOOGLE_CLIENT_SECRET || '').trim(),
+              refreshToken: rec?.refreshToken || (process.env.GOOGLE_REFRESH_TOKEN || '').trim(),
+              calendarId: rec?.calendarId || (process.env.GOOGLE_CALENDAR_ID || 'primary').trim() || 'primary',
+              liveAccessToken,
+            }
+          );
+        }
       }
 
       if (!result.ok || !result.meetingUrl) {
         if (tc) {
           tc.meetingProviderStatus = result.status === 'not_configured' ? 'not_configured' : 'failed';
           tc.meetingProviderError = result.errorMessage;
+          tc.roomLastError = result.errorMessage;
+          tc.roomRetryCount = (tc.roomRetryCount || 0) + 1;
           tc.updatedAt = new Date().toISOString();
           tc.version = (tc.version || 1) + 1;
           persistServerState('video-meeting-error', new Set([access.tenantId]), false);
@@ -4469,6 +4517,8 @@ export async function createApiApp(): Promise<express.Express> {
       const tokenHash = crypto.createHash('sha256').update(opaqueJoinToken, 'utf8').digest('hex');
       const origin = getOriginForLinks(req);
       const consultJoinUrl = `${origin || ''}/consult/join/${opaqueJoinToken}`;
+      const patientJoinUrl = `${origin || ''}/teleconsult/patient/${opaqueJoinToken}`;
+      const doctorJoinPath = `/teleconsult/doctor/${encodeURIComponent(teleconsultId || appointmentId)}`;
       const ts = new Date().toISOString();
       const expiryHours = Math.max(1, Math.min(168, Number(serverIntegrations[hospitalId]?.whatsapp?.consultLinkExpiryHours) || 24));
       const expiresAt = new Date(Date.now() + expiryHours * 60 * 60 * 1000).toISOString();
@@ -4483,6 +4533,7 @@ export async function createApiApp(): Promise<express.Express> {
       }
       const scheduledDate = tc?.scheduledDate || linkedAppt?.appointmentDate || ts.slice(0, 10);
       const slotTime = tc?.slotTime || linkedAppt?.slotTime || '09:00';
+      const safePatientName = String(tc?.patientName || linkedAppt?.patientName || req.body?.patientName || 'Patient').trim().slice(0, 80);
       existingTokens.push({
         id: `cjt-${crypto.randomUUID().slice(0, 12)}`,
         tokenHash,
@@ -4492,6 +4543,7 @@ export async function createApiApp(): Promise<express.Express> {
         teleconsultId: teleconsultId || appointmentId || `tc-${crypto.randomUUID().slice(0, 8)}`,
         appointmentId: appointmentId || tc?.appointmentId || '',
         patientId: tc?.patientId || linkedAppt?.patientId,
+        patientName: safePatientName,
         doctorId: tc?.doctorId || linkedAppt?.doctorId,
         doctorName: tc?.doctorName || linkedAppt?.doctorName || 'Consultant Doctor',
         departmentName: normalizeDepartmentLabel(tc?.departmentName || linkedAppt?.departmentName || CANONICAL_TELEMEDICINE_LABEL),
@@ -4522,6 +4574,7 @@ export async function createApiApp(): Promise<express.Express> {
         tc.meetingCancelledAt = undefined;
         tc.meetingProviderStatus = 'created';
         tc.meetingProviderError = undefined;
+        tc.roomLastError = undefined;
         tc.updatedAt = ts;
         tc.version = (tc.version || 1) + 1;
         persistServerState('video-meeting', new Set([access.tenantId]), false);
@@ -4534,6 +4587,8 @@ export async function createApiApp(): Promise<express.Express> {
         meetingUrl: result.meetingUrl,
         calendarEventId: result.calendarEventId || '',
         consultJoinUrl,
+        patientJoinUrl,
+        doctorJoinPath,
         status: 'READY',
         expiresAt,
         recordingDisabledByDefault: true,
@@ -4681,6 +4736,7 @@ export async function createApiApp(): Promise<express.Express> {
       tok.auditEvents = [...(tok.auditEvents || []).slice(-49), { at: ts, action: 'lookup' }];
       writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
       const sessionStatus = access.tc?.status || 'booked';
+      const apptStatus = access.appt?.status || (sessionStatus === 'completed' ? 'completed' : sessionStatus === 'cancelled' ? 'cancelled' : 'confirmed');
       res.json({
         ok: true,
         hospital: {
@@ -4689,13 +4745,17 @@ export async function createApiApp(): Promise<express.Express> {
           phone: hosp.phone,
           logoDataUrl: hosp.letterhead?.logoDataUrl,
         },
+        patientName: tok.patientName || access.tc?.patientName || access.appt?.patientName || 'Patient',
         doctorName: tok.doctorName,
         departmentName: tok.departmentName,
         appointmentDate: tok.appointmentDate,
         slotTime: tok.slotTime,
         appointmentCode: tok.appointmentCode,
+        appointmentStatus: apptStatus,
         provider: tok.provider,
         sessionStatus,
+        doctorJoined: Boolean(access.tc?.doctorJoinedAt || sessionStatus === 'in_consultation'),
+        consultationEnded: sessionStatus === 'completed' || sessionStatus === 'cancelled',
         waitingForDoctor: sessionStatus !== 'in_consultation',
         requiresConsent: true,
         consentAccepted: Boolean(tok.consentAcceptedAt),
@@ -4737,11 +4797,71 @@ export async function createApiApp(): Promise<express.Express> {
         { at: ts, action: 'join_granted', viewerName },
       ];
       writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      if (access.tc) {
+        access.tc.patientJoinedAt = access.tc.patientJoinedAt || ts;
+        if (access.tc.status === 'booked') {
+          access.tc.status = 'patient_waiting';
+        }
+        access.tc.updatedAt = ts;
+        access.tc.version = (access.tc.version || 1) + 1;
+        persistServerState('patient-join', new Set([tok.tenantId]), false);
+      }
       res.json({
         ok: true,
         provider: tok.provider,
         meetingUrl,
         recordingDisabledByDefault: true,
+      });
+    });
+
+    // Zero-API Click-to-WhatsApp share event tracking (honest statuses only — never falsely marks delivered/read)
+    app.post('/api/v1/telemedicine/whatsapp-share-event', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const auth = authorizeHospitalTelemedicineAction(claims, hospitalId, [
+        'telemedicine.create',
+        'telemedicine.update',
+        'appointments.create',
+        'appointments.update',
+      ]);
+      if (!auth.ok || !auth.tenantId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: auth.message || 'Access denied.' });
+        return;
+      }
+      const allowedStatuses = [
+        'message_prepared',
+        'whatsapp_opened',
+        'sharing_attempted',
+        'manually_confirmed_sent',
+      ] as const;
+      const rawStatus = String(req.body?.status || 'whatsapp_opened').trim();
+      const status = (allowedStatuses as readonly string[]).includes(rawStatus)
+        ? (rawStatus as (typeof allowedStatuses)[number])
+        : 'sharing_attempted';
+      const teleconsultId = String(req.body?.teleconsultId || '').trim();
+      const ts = new Date().toISOString();
+      const tc = teleconsultId
+        ? (serverDb.teleconsultSessions || []).find((t) => t.id === teleconsultId && t.tenantId === auth.tenantId)
+        : undefined;
+      if (tc && tc.hospitalId !== hospitalId) {
+        res.status(403).json({ code: 'CROSS_HOSPITAL_DENIED', message: 'Teleconsultation does not belong to this hospital.' });
+        return;
+      }
+      if (tc) {
+        tc.whatsappShareStatus = status;
+        tc.whatsappShareAttemptedAt = ts;
+        tc.whatsappShareAttemptedBy = claims.sub;
+        tc.updatedAt = ts;
+        tc.version = (tc.version || 1) + 1;
+        persistServerState('wa-share-event', new Set([auth.tenantId]), false);
+      }
+      res.json({
+        ok: true,
+        teleconsultId,
+        whatsappShareStatus: status,
+        whatsappShareAttemptedAt: ts,
+        whatsappShareAttemptedBy: claims.sub,
       });
     });
 
@@ -4782,6 +4902,23 @@ export async function createApiApp(): Promise<express.Express> {
         enableRescheduleAlerts:
           req.body?.enableRescheduleAlerts !== undefined ? Boolean(req.body.enableRescheduleAlerts) : (prev?.enableRescheduleAlerts !== false),
         allowManualResend: req.body?.allowManualResend !== undefined ? Boolean(req.body.allowManualResend) : (prev?.allowManualResend !== false),
+        whatsappShareEnabled:
+          req.body?.whatsappShareEnabled !== undefined ? Boolean(req.body.whatsappShareEnabled) : (prev?.whatsappShareEnabled !== false),
+        videoConsultEnabled:
+          req.body?.videoConsultEnabled !== undefined ? Boolean(req.body.videoConsultEnabled) : (prev?.videoConsultEnabled !== false),
+        defaultCountryCode: String(req.body?.defaultCountryCode ?? prev?.defaultCountryCode ?? '+91').trim() || '+91',
+        patientJoinBeforeMinutes: Math.max(5, Math.min(180, Number(req.body?.patientJoinBeforeMinutes ?? prev?.patientJoinBeforeMinutes) || 15)),
+        doctorJoinBeforeMinutes: Math.max(5, Math.min(180, Number(req.body?.doctorJoinBeforeMinutes ?? prev?.doctorJoinBeforeMinutes) || 15)),
+        allowReceptionJoin:
+          req.body?.allowReceptionJoin !== undefined ? Boolean(req.body.allowReceptionJoin) : (prev?.allowReceptionJoin !== false),
+        allowRescheduling:
+          req.body?.allowRescheduling !== undefined ? Boolean(req.body.allowRescheduling) : (prev?.allowRescheduling !== false),
+        enableWaitingRoom:
+          req.body?.enableWaitingRoom !== undefined ? Boolean(req.body.enableWaitingRoom) : (prev?.enableWaitingRoom !== false),
+        customShareTemplates: {
+          ...(prev?.customShareTemplates || {}),
+          ...(req.body?.customShareTemplates && typeof req.body.customShareTemplates === 'object' ? req.body.customShareTemplates : {}),
+        },
         templates: {
           ...DEFAULT_WA_TEMPLATES,
           ...(prev?.templates || {}),

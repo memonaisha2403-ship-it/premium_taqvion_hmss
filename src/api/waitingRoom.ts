@@ -39,6 +39,8 @@ export interface WaitingRoomEntry {
   teleconsultId?: string;
   teleconsultStatus?: string;
   meetingUrl?: string;
+  consultJoinUrl?: string;
+  roomCode?: string;
   chiefComplaint?: string;
   arrivedAt?: string;
   consultStartedAt?: string;
@@ -283,6 +285,8 @@ export const waitingRoomApi = {
         teleconsultId: tc?.id,
         teleconsultStatus: tc?.status,
         meetingUrl: tc?.meetingUrl,
+        consultJoinUrl: tc?.consultJoinUrl,
+        roomCode: tc?.roomCode,
         chiefComplaint: apt.chiefComplaint,
         arrivedAt: apt.arrivedAt ?? tc?.patientJoinedAt,
         consultStartedAt: apt.consultStartedAt,

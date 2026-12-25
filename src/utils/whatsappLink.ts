@@ -1,59 +1,273 @@
 /**
- * Simple manual WhatsApp sharing utility using official wa.me links.
- * Requires zero WhatsApp Business API setup, tokens, or template approvals.
- * IMPORTANT: Never include diagnoses, prescriptions, or sensitive clinical notes in messages.
+ * Zero-API Click-to-WhatsApp Message Sharing Engine.
+ * Uses official https://wa.me/NUMBER?text=ENCODED_MESSAGE links.
+ * Requires NO Meta Developer Account, NO WhatsApp Business Cloud API, NO tokens, and NO webhooks.
+ * IMPORTANT: Never include diagnoses, prescriptions, or sensitive clinical details in WhatsApp messages.
  */
 
-export function normalizeWhatsAppDigits(raw: string | undefined | null, defaultCountryCode = '91'): string | null {
-  if (!raw) return null;
-  const digits = raw.replace(/\D+/g, '');
-  if (!digits) return null;
-  if (digits.length === 10 && /^[6-9]/.test(digits)) {
-    return `${defaultCountryCode}${digits}`;
+export type WhatsAppShareStatus =
+  | 'not_shared'
+  | 'message_prepared'
+  | 'whatsapp_opened'
+  | 'sharing_attempted'
+  | 'manually_confirmed_sent';
+
+export const WHATSAPP_SHARE_STATUS_LABELS: Record<WhatsAppShareStatus, string> = {
+  not_shared: 'Not Shared',
+  message_prepared: 'Message Prepared',
+  whatsapp_opened: 'WhatsApp Opened',
+  sharing_attempted: 'Sharing Attempted',
+  manually_confirmed_sent: 'Manually Confirmed Sent',
+};
+
+export const INVALID_WHATSAPP_NUMBER_MESSAGE =
+  'Please enter a valid WhatsApp mobile number with country code.';
+
+export type SupportedMessageLang = 'en' | 'hi' | 'gu';
+
+export const DEFAULT_WHATSAPP_TEMPLATES: Record<SupportedMessageLang, string> = {
+  en: `*{hospital_name}*
+
+Dear {patient_name},
+
+Your online video consultation appointment has been successfully confirmed.
+
+*Appointment Details*
+
+Patient Name: {patient_name}
+Patient ID: {patient_uhid}
+Doctor: {doctor_name}
+Department: {department_name}
+Appointment Date: {appointment_date}
+Appointment Time: {appointment_time}
+Consultation Type: Online Video Consultation
+Appointment ID: {appointment_id}
+
+*Join Video Consultation*
+
+{secure_patient_consultation_link}
+
+Please join the consultation a few minutes before your scheduled appointment.
+
+Please keep your camera and microphone ready.
+
+If you need assistance, please contact our hospital reception.
+
+Thank you for choosing {hospital_name}.
+
+This is your private consultation link. Please do not share it with others.
+
+Regards,
+{hospital_name}`,
+
+  hi: `*{hospital_name}*
+
+प्रिय {patient_name},
+
+आपकी ऑनलाइन वीडियो परामर्श अपॉइंटमेंट सफलतापूर्वक कन्फर्म हो गई है।
+
+*अपॉइंटमेंट विवरण*
+
+रोगी का नाम: {patient_name}
+रोगी आईडी: {patient_uhid}
+डॉक्टर: {doctor_name}
+विभाग: {department_name}
+तारीख: {appointment_date}
+समय: {appointment_time}
+परामर्श प्रकार: ऑनलाइन वीडियो परामर्श
+अपॉइंटमेंट आईडी: {appointment_id}
+
+*वीडियो परामर्श से जुड़ें*
+
+{secure_patient_consultation_link}
+
+कृपया निर्धारित समय से कुछ मिनट पहले जुड़ें और अपना कैमरा व माइक्रोफ़ोन तैयार रखें।
+
+सहायता के लिए कृपया हमारे अस्पताल रिसेप्शन से संपर्क करें।
+
+यह आपका निजी परामर्श लिंक है। कृपया इसे दूसरों के साथ साझा न करें।
+
+सादर,
+{hospital_name}`,
+
+  gu: `*{hospital_name}*
+
+પ્રિય {patient_name},
+
+તમારી ઓનલાઇન વિડિયો કન્સલ્ટેશન એપોઇન્ટમેન્ટ સફળતાપૂર્વક કન્ફર્મ થઈ ગઈ છે.
+
+*એપોઇન્ટમેન્ટ વિગતો*
+
+દર્દીનું નામ: {patient_name}
+દર્દી આઈડી: {patient_uhid}
+ડોક્ટર: {doctor_name}
+વિભાગ: {department_name}
+તારીખ: {appointment_date}
+સમય: {appointment_time}
+કન્સલ્ટેશન પ્રકાર: ઓનલાઇન વિડિયો કન્સલ્ટેશન
+એપોઇન્ટમેન્ટ આઈડી: {appointment_id}
+
+*વિડિયો કન્સલ્ટેશનમાં જોડાઓ*
+
+{secure_patient_consultation_link}
+
+કૃપા કરીને નિર્ધારિત સમયથી થોડી મિનિટ પહેલાં જોડાઓ અને તમારો કેમેરા તથા માઇક્રોફોન તૈયાર રાખો.
+
+મદદ માટે કૃપા કરીને અમારા હોસ્પિટલ રિસેપ્શનનો સંપર્ક કરો.
+
+આ તમારી ખાનગી કન્સલ્ટેશન લિંક છે. કૃપા કરીને તેને અન્ય લોકો સાથે શેર કરશો નહીં.
+
+આભાર,
+{hospital_name}`,
+};
+
+export function normalizeWhatsAppNumber(phone: string | undefined | null, countryCode = '91'): string {
+  const cleanCc = String(countryCode || '91').replace(/\D+/g, '') || '91';
+  let digits = String(phone || '').replace(/\D+/g, '');
+
+  if (digits.length === 11 && digits.startsWith('0')) {
+    digits = digits.slice(1);
   }
-  if (digits.length === 11 && digits.startsWith('0') && /^[6-9]/.test(digits.slice(1))) {
-    return `${defaultCountryCode}${digits.slice(1)}`;
+  if (digits.length === 10) {
+    digits = `${cleanCc}${digits}`;
   }
-  if (digits.length >= 11 && digits.length <= 15) {
-    return digits;
+  if (digits.length < 10 || digits.length > 15) {
+    throw new Error(INVALID_WHATSAPP_NUMBER_MESSAGE);
   }
-  return null;
+  return digits;
 }
 
-export function buildWhatsAppShareUrl(phone: string | undefined | null, message: string): string {
-  const encodedText = encodeURIComponent(message.trim());
-  const digits = normalizeWhatsAppDigits(phone);
+export function normalizeWhatsAppDigits(
+  raw: string | undefined | null,
+  defaultCountryCode = '91'
+): string | null {
+  try {
+    return normalizeWhatsAppNumber(raw, defaultCountryCode);
+  } catch {
+    return null;
+  }
+}
+
+export function buildWhatsAppShareUrl(
+  phone: string | undefined | null,
+  message: string,
+  countryCode = '91'
+): string {
+  const encodedText = encodeURIComponent(String(message || '').trim());
+  const digits = normalizeWhatsAppDigits(phone, countryCode);
   return digits ? `https://wa.me/${digits}?text=${encodedText}` : `https://wa.me/?text=${encodedText}`;
+}
+
+export function renderWhatsAppTemplate(
+  template: string,
+  vars: Record<string, string | undefined | null>
+): string {
+  return template
+    .replace(/\{([a-zA-Z0-9_]+)\}/g, (_match, key: string) => {
+      const val = vars[key];
+      if (val === undefined || val === null) return '';
+      const str = String(val).trim();
+      if (str === 'undefined' || str === 'null') return '';
+      return str;
+    })
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function formatDateForMessage(isoDate: string): string {
+  if (!isoDate) return '';
+  const m = isoDate.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return isoDate;
+  return `${m[3]}-${m[2]}-${m[1]}`;
 }
 
 export function buildVideoConsultWhatsAppMessage(input: {
   hospitalName?: string;
   hospitalPhone?: string;
   patientName: string;
+  patientUhid?: string;
   doctorName: string;
+  departmentName?: string;
   appointmentDate: string;
   slotTime: string;
   joinUrl: string;
   roomCode?: string;
+  language?: SupportedMessageLang;
+  customTemplate?: string;
+  event?: 'confirmation' | 'rescheduled' | 'cancelled';
 }): string {
-  const lines = [
-    `Hello ${input.patientName},`,
-    '',
-    `Your online video consultation${input.hospitalName ? ` with ${input.hospitalName}` : ''} is READY.`,
-    input.roomCode ? `Consultation ID: ${input.roomCode}` : '',
-    `Doctor: ${input.doctorName}`,
-    `Date: ${input.appointmentDate}`,
-    `Time: ${input.slotTime}`,
-    '',
-    `Join Video Call: ${input.joinUrl}`,
-    '',
-    'Please open the link 5 minutes early and allow Camera & Microphone access.',
-    input.hospitalPhone ? `Hospital Helpdesk: ${input.hospitalPhone}` : '',
-  ].filter((line, idx, arr) => {
-    if (line !== '') return true;
-    return arr[idx - 1] !== '';
+  const hospitalName = (input.hospitalName || 'TAQVION Care Hospital').trim();
+  const patientName = (input.patientName || 'Patient').trim();
+  const patientUhid = (input.patientUhid || '').trim() || 'Registered';
+  const doctorName = (input.doctorName || 'Consultant Doctor').trim();
+  const departmentName = (input.departmentName || 'Telemedicine / Video Consultation').trim();
+  const appointmentDate = formatDateForMessage(input.appointmentDate);
+  const appointmentTime = (input.slotTime || '').trim();
+  const appointmentId = (input.roomCode || '').trim() || 'CONFIRMED';
+  const joinUrl = (input.joinUrl || '').trim();
+
+  if (input.event === 'cancelled') {
+    return renderWhatsAppTemplate(
+      `*{hospital_name}*
+
+Dear {patient_name},
+
+Your online video consultation appointment has been cancelled.
+
+*Appointment Details*
+
+Patient Name: {patient_name}
+Patient ID: {patient_uhid}
+Doctor: {doctor_name}
+Department: {department_name}
+Appointment Date: {appointment_date}
+Appointment Time: {appointment_time}
+Appointment ID: {appointment_id}
+
+Please contact our hospital reception if you would like to book a new appointment.
+
+Regards,
+{hospital_name}`,
+      {
+        hospital_name: hospitalName,
+        patient_name: patientName,
+        patient_uhid: patientUhid,
+        doctor_name: doctorName,
+        department_name: departmentName,
+        appointment_date: appointmentDate,
+        appointment_time: appointmentTime,
+        appointment_id: appointmentId,
+      }
+    );
+  }
+
+  const lang: SupportedMessageLang = input.language || 'en';
+  const baseTemplate =
+    input.customTemplate?.trim() ||
+    DEFAULT_WHATSAPP_TEMPLATES[lang] ||
+    DEFAULT_WHATSAPP_TEMPLATES.en;
+
+  let rendered = renderWhatsAppTemplate(baseTemplate, {
+    hospital_name: hospitalName,
+    hospital_phone: input.hospitalPhone || '',
+    patient_name: patientName,
+    patient_uhid: patientUhid,
+    doctor_name: doctorName,
+    department_name: departmentName,
+    appointment_date: appointmentDate,
+    appointment_time: appointmentTime,
+    appointment_id: appointmentId,
+    secure_patient_consultation_link: joinUrl,
   });
-  return lines.join('\n').trim();
+
+  if (input.event === 'rescheduled') {
+    rendered = rendered.replace(
+      'Your online video consultation appointment has been successfully confirmed.',
+      'Your online video consultation appointment has been rescheduled. Please note the updated date and time below.'
+    );
+  }
+
+  return rendered;
 }
 
 export function buildAppointmentWhatsAppMessage(input: {
@@ -65,19 +279,25 @@ export function buildAppointmentWhatsAppMessage(input: {
   slotTime?: string;
   customText?: string;
 }): string {
+  const hosp = (input.hospitalName || 'TAQVION Care Hospital').trim();
   if (input.customText && input.customText.trim()) {
-    const greeting = input.recipientName?.trim() ? `Hello ${input.recipientName.trim()},\n\n` : '';
-    const signOff = input.hospitalName ? `\n\n— ${input.hospitalName}${input.hospitalPhone ? ` (${input.hospitalPhone})` : ''}` : '';
+    const greeting = input.recipientName?.trim() ? `Dear ${input.recipientName.trim()},\n\n` : '';
+    const signOff = `\n\nRegards,\n${hosp}${input.hospitalPhone ? ` (${input.hospitalPhone})` : ''}`;
     return `${greeting}${input.customText.trim()}${signOff}`;
   }
   const lines = [
-    input.recipientName?.trim() ? `Hello ${input.recipientName.trim()},` : 'Hello,',
+    `*${hosp}*`,
     '',
-    `This is a reminder from ${input.hospitalName || 'our hospital'}.`,
+    input.recipientName?.trim() ? `Dear ${input.recipientName.trim()},` : 'Hello,',
+    '',
+    `This is an appointment reminder from ${hosp}.`,
     input.doctorName ? `Doctor: ${input.doctorName}` : '',
-    input.appointmentDate ? `Date: ${input.appointmentDate}` : '',
+    input.appointmentDate ? `Date: ${formatDateForMessage(input.appointmentDate)}` : '',
     input.slotTime ? `Time: ${input.slotTime}` : '',
-    input.hospitalPhone ? `Contact: ${input.hospitalPhone}` : '',
+    input.hospitalPhone ? `Reception Contact: ${input.hospitalPhone}` : '',
+    '',
+    'Regards,',
+    hosp,
   ].filter((line, idx, arr) => {
     if (line !== '') return true;
     return arr[idx - 1] !== '';

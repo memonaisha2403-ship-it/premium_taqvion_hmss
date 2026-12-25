@@ -112,6 +112,19 @@ export interface HospitalIntegrationPublicConfig {
     enableCancellationAlerts?: boolean;
     enableRescheduleAlerts?: boolean;
     allowManualResend?: boolean;
+    whatsappShareEnabled?: boolean;
+    videoConsultEnabled?: boolean;
+    defaultCountryCode?: string;
+    patientJoinBeforeMinutes?: number;
+    doctorJoinBeforeMinutes?: number;
+    allowReceptionJoin?: boolean;
+    allowRescheduling?: boolean;
+    enableWaitingRoom?: boolean;
+    customShareTemplates?: {
+      en?: string;
+      hi?: string;
+      gu?: string;
+    };
     templates: Record<WhatsAppTemplateKey, string>;
     source: 'hospital' | 'env' | 'none';
     updatedAt?: string;

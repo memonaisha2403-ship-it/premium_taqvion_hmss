@@ -121,13 +121,17 @@ export const integrationsClient = {
   async getConsultJoinInfo(token: string): Promise<{
     ok: boolean;
     hospital: { id: string; name: string; phone?: string; logoDataUrl?: string };
+    patientName?: string;
     doctorName: string;
     departmentName: string;
     appointmentDate: string;
     slotTime: string;
     appointmentCode: string;
+    appointmentStatus?: string;
     provider: 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready';
     sessionStatus: string;
+    doctorJoined?: boolean;
+    consultationEnded?: boolean;
     waitingForDoctor: boolean;
     requiresConsent: boolean;
     consentAccepted: boolean;
@@ -180,6 +184,8 @@ export const integrationsClient = {
     meetingUrl: string;
     calendarEventId?: string;
     consultJoinUrl?: string;
+    patientJoinUrl?: string;
+    doctorJoinPath?: string;
     status: string;
     expiresAt?: string;
     reused?: boolean;
@@ -197,6 +203,8 @@ export const integrationsClient = {
       meetingUrl: string;
       calendarEventId?: string;
       consultJoinUrl?: string;
+      patientJoinUrl?: string;
+      doctorJoinPath?: string;
       status: string;
       expiresAt?: string;
       reused?: boolean;
@@ -318,6 +326,15 @@ export const integrationsClient = {
     enableCancellationAlerts?: boolean;
     enableRescheduleAlerts?: boolean;
     allowManualResend?: boolean;
+    whatsappShareEnabled?: boolean;
+    videoConsultEnabled?: boolean;
+    defaultCountryCode?: string;
+    patientJoinBeforeMinutes?: number;
+    doctorJoinBeforeMinutes?: number;
+    allowReceptionJoin?: boolean;
+    allowRescheduling?: boolean;
+    enableWaitingRoom?: boolean;
+    customShareTemplates?: { en?: string; hi?: string; gu?: string };
     templates?: Partial<Record<WhatsAppTemplateKey, string>>;
   }): Promise<HospitalIntegrationPublicConfig> {
     const res = await fetch('/api/v1/integrations/whatsapp', {
@@ -326,6 +343,25 @@ export const integrationsClient = {
       body: JSON.stringify(input),
     });
     return readJsonOrThrow<HospitalIntegrationPublicConfig>(res);
+  },
+
+  async recordWhatsAppShareEvent(input: {
+    hospitalId: string;
+    teleconsultId: string;
+    status: 'message_prepared' | 'whatsapp_opened' | 'sharing_attempted' | 'manually_confirmed_sent';
+  }): Promise<{
+    ok: boolean;
+    teleconsultId: string;
+    whatsappShareStatus: 'message_prepared' | 'whatsapp_opened' | 'sharing_attempted' | 'manually_confirmed_sent';
+    whatsappShareAttemptedAt: string;
+    whatsappShareAttemptedBy: string;
+  }> {
+    const res = await fetch('/api/v1/telemedicine/whatsapp-share-event', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify(input),
+    });
+    return readJsonOrThrow(res);
   },
 
   async testWhatsAppConfig(hospitalId: string): Promise<{

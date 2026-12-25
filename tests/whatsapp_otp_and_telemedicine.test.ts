@@ -25,6 +25,12 @@ import {
   isAllowedManualMeetingUrl,
 } from '../server/videoProviders';
 import {
+  buildVideoConsultWhatsAppMessage,
+  buildWhatsAppShareUrl,
+  normalizeWhatsAppDigits,
+  normalizeWhatsAppNumber,
+} from '../src/utils/whatsappLink';
+import {
   CANONICAL_TELEMEDICINE_LABEL,
   isTelemedicineDepartment,
   normalizeDepartmentLabel,
@@ -1206,7 +1212,151 @@ test('Integration: Full Patient WhatsApp OTP flow, Meta webhook HMAC, video meet
     });
     assert.equal(unauthWa.status, 401);
 
-    // 14. Staff regression & Founder demo-login lock
+    // 14. Zero-API Click-to-WhatsApp utilities & template validation (EN/HI/GU)
+    assert.equal(normalizeWhatsAppNumber('+91 98765 43210'), '919876543210');
+    assert.equal(normalizeWhatsAppNumber('09876543210'), '919876543210');
+    assert.equal(normalizeWhatsAppNumber('9876543210'), '919876543210');
+    assert.throws(() => normalizeWhatsAppNumber('123'));
+    assert.equal(normalizeWhatsAppDigits('123'), null);
+    assert.equal(normalizeWhatsAppDigits('not-a-number'), null);
+    assert.equal(normalizeWhatsAppDigits('98765 43210'), '919876543210');
+
+    const waShareUrl = buildWhatsAppShareUrl('+91 98765 43210', 'Hello Doctor & Patient\nhttps://example.com/teleconsult/patient/abc');
+    assert.ok(waShareUrl.startsWith('https://wa.me/919876543210?text='));
+    assert.ok(waShareUrl.includes(encodeURIComponent('https://example.com/teleconsult/patient/abc')));
+
+    for (const language of ['en', 'hi', 'gu'] as const) {
+      for (const event of ['confirmation', 'rescheduled', 'cancelled'] as const) {
+        const rendered = buildVideoConsultWhatsAppMessage({
+          hospitalName: 'ArogyaCare Hospital',
+          patientName: 'Rajesh Patel',
+          patientUhid: 'UHID-1001',
+          doctorName: 'Dr. Mehta',
+          departmentName: 'General Medicine',
+          appointmentDate: '2026-12-25',
+          slotTime: '11:30',
+          roomCode: 'TC-1001',
+          joinUrl: 'https://hospital.example/teleconsult/patient/tok123',
+          language,
+          event,
+        });
+        assert.ok(!rendered.includes('undefined'), `No undefined token in ${language}/${event}`);
+        assert.ok(!rendered.includes('null'), `No null token in ${language}/${event}`);
+        assert.ok(rendered.includes('Rajesh Patel'));
+        assert.ok(rendered.includes('Dr. Mehta'));
+        if (event !== 'cancelled') {
+          assert.ok(rendered.includes('https://hospital.example/teleconsult/patient/tok123'));
+        }
+      }
+    }
+
+    // 15. webrtc_ready mode falls back to genuine Jitsi Meet opaque room (never Google Calendar API)
+    const setWebrtcMode = await jsonPost(
+      '/api/v1/integrations/google',
+      {
+        hospitalId: 'hosp-arogya-1',
+        videoProviderMode: 'webrtc_ready',
+        jitsiEnabled: true,
+        jitsiBaseUrl: 'https://meet.jit.si',
+      },
+      { Authorization: `Bearer ${ownerToken}` }
+    );
+    assert.equal(setWebrtcMode.status, 200);
+
+    // Create a teleconsult session scheduled 1 hour from now in IST so consult window is active
+    const istSoon = new Date(Date.now() + 60 * 60 * 1000 + 5.5 * 60 * 60 * 1000);
+    const todayIso = istSoon.toISOString().slice(0, 10);
+    const slotTimeIst = istSoon.toISOString().slice(11, 16);
+    const liveTcId = 'tc-zero-api-001';
+    const recSnapLive = await jsonGet('/api/v1/state/snapshot', { Authorization: `Bearer ${receptionToken}` });
+    assert.equal(recSnapLive.status, 200);
+    const liveDb = recSnapLive.data.db as { teleconsultSessions: Array<Record<string, unknown>> };
+    const templateTc = liveDb.teleconsultSessions[0];
+    liveDb.teleconsultSessions.push({
+      ...templateTc,
+      id: liveTcId,
+      roomCode: 'TC-ZERO1',
+      scheduledDate: todayIso,
+      slotTime: slotTimeIst,
+      status: 'booked',
+      meetingUrl: undefined,
+      meetingUrlEncrypted: undefined,
+      consultJoinUrl: undefined,
+      meetingProviderStatus: undefined,
+      updatedAt: new Date().toISOString(),
+      version: 1,
+    });
+    const liveSyncRes = await jsonPost(
+      '/api/v1/state/sync',
+      { db: liveDb, force: true },
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(liveSyncRes.status, 200);
+
+    const zeroApiRoom = await jsonPost(
+      '/api/v1/telemedicine/meeting/generate',
+      {
+        hospitalId: 'hosp-arogya-1',
+        teleconsultId: liveTcId,
+        appointmentId: 'apt-zero-api-001',
+        forceRegenerate: true,
+        summary: 'Zero-API Video Room Check',
+        startIso: new Date().toISOString(),
+      },
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(zeroApiRoom.status, 200);
+    assert.equal(zeroApiRoom.data.provider, 'jitsi');
+    assert.equal(zeroApiRoom.data.status, 'READY');
+    assert.ok(String(zeroApiRoom.data.patientJoinUrl || '').includes('/teleconsult/patient/'));
+    assert.equal(zeroApiRoom.data.doctorJoinPath, `/teleconsult/doctor/${liveTcId}`);
+
+    const patTokenMatch = String(zeroApiRoom.data.patientJoinUrl).match(/\/teleconsult\/patient\/([A-Za-z0-9_-]+)/);
+    assert.ok(patTokenMatch?.[1]);
+    const publicInfoRes = await jsonGet(`/api/v1/public/consult/join/${patTokenMatch![1]}`);
+    assert.equal(publicInfoRes.status, 200);
+    assert.equal(publicInfoRes.data.meetingUrl, undefined, 'Never leak raw meetingUrl before consent');
+    assert.ok('patientName' in publicInfoRes.data);
+    assert.ok('doctorJoined' in publicInfoRes.data);
+    assert.ok('consultationEnded' in publicInfoRes.data);
+
+    // 16. WhatsApp click-to-chat share event tracking (honest statuses + cross-hospital block)
+    const shareEventOk = await jsonPost(
+      '/api/v1/telemedicine/whatsapp-share-event',
+      {
+        hospitalId: 'hosp-arogya-1',
+        teleconsultId: liveTcId,
+        status: 'whatsapp_opened',
+      },
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(shareEventOk.status, 200);
+    assert.equal(shareEventOk.data.whatsappShareStatus, 'whatsapp_opened');
+
+    const shareEventManual = await jsonPost(
+      '/api/v1/telemedicine/whatsapp-share-event',
+      {
+        hospitalId: 'hosp-arogya-1',
+        teleconsultId: liveTcId,
+        status: 'manually_confirmed_sent',
+      },
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(shareEventManual.status, 200);
+    assert.equal(shareEventManual.data.whatsappShareStatus, 'manually_confirmed_sent');
+
+    const shareEventCrossHosp = await jsonPost(
+      '/api/v1/telemedicine/whatsapp-share-event',
+      {
+        hospitalId: 'hosp-other-999',
+        teleconsultId: liveTcId,
+        status: 'whatsapp_opened',
+      },
+      { Authorization: `Bearer ${receptionToken}` }
+    );
+    assert.equal(shareEventCrossHosp.status, 403);
+
+    // 17. Staff regression & Founder demo-login lock
     for (const email of ['owner@arogyacare.in', 'reception@arogyacare.in', 'nurse@arogyacare.in']) {
       const sr = await jsonPost('/api/v1/auth/demo-login', { email });
       assert.equal(sr.status, 200);

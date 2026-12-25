@@ -24,7 +24,13 @@ import type {
 } from '../../types/integrations';
 import type { LetterheadConfig } from '../../types/tenant';
 import { isSafeImageUrl } from '../../components/common/HospitalBrandMark';
-import { buildAppointmentWhatsAppMessage, buildWhatsAppShareUrl } from '../../utils/whatsappLink';
+import {
+  buildAppointmentWhatsAppMessage,
+  buildVideoConsultWhatsAppMessage,
+  buildWhatsAppShareUrl,
+  DEFAULT_WHATSAPP_TEMPLATES,
+  type SupportedMessageLang,
+} from '../../utils/whatsappLink';
 import { Button, EmptyState, Input, Select, StatusChip } from '../../components/ui';
 
 type SettingsTab = 'branding' | 'whatsapp' | 'google';
@@ -129,11 +135,21 @@ export function HospitalBrandingIntegrationsPage() {
   const [anyConsent, setAnyConsent] = useState(false);
   const [sendingAny, setSendingAny] = useState(false);
 
-  // Simple Manual WhatsApp Share (no API required)
+  // Zero-API Click-to-WhatsApp Sharing & Telemedicine Settings
   const [manualWaPhone, setManualWaPhone] = useState('');
   const [manualWaName, setManualWaName] = useState('');
   const [manualWaText, setManualWaText] = useState('Your appointment is confirmed. Please contact reception for any help.');
   const [showAdvancedWaApi, setShowAdvancedWaApi] = useState(false);
+  const [waShareEnabled, setWaShareEnabled] = useState(true);
+  const [videoConsultEnabled, setVideoConsultEnabled] = useState(true);
+  const [defaultCountryCode, setDefaultCountryCode] = useState('+91');
+  const [patientJoinBeforeMins, setPatientJoinBeforeMins] = useState('15');
+  const [doctorJoinBeforeMins, setDoctorJoinBeforeMins] = useState('30');
+  const [allowReceptionJoin, setAllowReceptionJoin] = useState(false);
+  const [allowRescheduling, setAllowRescheduling] = useState(true);
+  const [enableWaitingRoom, setEnableWaitingRoom] = useState(true);
+  const [templateEditLang, setTemplateEditLang] = useState<SupportedMessageLang>('en');
+  const [customShareTemplates, setCustomShareTemplates] = useState<{ en?: string; hi?: string; gu?: string }>({});
 
   // Video Provider & Google Meet state
   const [gEmail, setGEmail] = useState('');
@@ -198,6 +214,15 @@ export function HospitalBrandingIntegrationsPage() {
       setWaEnableCancelAlerts(cfg.whatsapp.enableCancellationAlerts !== false);
       setWaEnableRescheduleAlerts(cfg.whatsapp.enableRescheduleAlerts !== false);
       setWaAllowManualResend(cfg.whatsapp.allowManualResend !== false);
+      setWaShareEnabled(cfg.whatsapp.whatsappShareEnabled !== false);
+      setVideoConsultEnabled(cfg.whatsapp.videoConsultEnabled !== false);
+      setDefaultCountryCode(cfg.whatsapp.defaultCountryCode || '+91');
+      setPatientJoinBeforeMins(String(cfg.whatsapp.patientJoinBeforeMinutes ?? 15));
+      setDoctorJoinBeforeMins(String(cfg.whatsapp.doctorJoinBeforeMinutes ?? 30));
+      setAllowReceptionJoin(Boolean(cfg.whatsapp.allowReceptionJoin));
+      setAllowRescheduling(cfg.whatsapp.allowRescheduling !== false);
+      setEnableWaitingRoom(cfg.whatsapp.enableWaitingRoom !== false);
+      setCustomShareTemplates(cfg.whatsapp.customShareTemplates || {});
       setWaTemplates(cfg.whatsapp.templates);
       setGEmail(cfg.google.accountEmail);
       setGCalendarId(cfg.google.calendarId);
@@ -297,6 +322,15 @@ export function HospitalBrandingIntegrationsPage() {
         enableCancellationAlerts: waEnableCancelAlerts,
         enableRescheduleAlerts: waEnableRescheduleAlerts,
         allowManualResend: waAllowManualResend,
+        whatsappShareEnabled: waShareEnabled,
+        videoConsultEnabled,
+        defaultCountryCode: defaultCountryCode.trim() || '+91',
+        patientJoinBeforeMinutes: Math.max(0, Math.min(240, Number(patientJoinBeforeMins) || 15)),
+        doctorJoinBeforeMinutes: Math.max(0, Math.min(240, Number(doctorJoinBeforeMins) || 30)),
+        allowReceptionJoin,
+        allowRescheduling,
+        enableWaitingRoom,
+        customShareTemplates,
         templates: waTemplates,
       });
       setIntegrationCfg(cfg);
@@ -305,8 +339,8 @@ export function HospitalBrandingIntegrationsPage() {
       setWaLinkExpiryHours(String(cfg.whatsapp.consultLinkExpiryHours || 24));
       pushToast({
         variant: 'success',
-        title: 'WhatsApp Cloud API settings saved',
-        message: 'Tokens are stored securely on the backend server only.',
+        title: 'Telemedicine & WhatsApp sharing settings saved',
+        message: 'Zero-API Click-to-WhatsApp settings and templates updated for this hospital.',
       });
     } catch (err) {
       pushToast({ variant: 'error', title: 'Save failed', message: err instanceof Error ? err.message : '' });
@@ -515,8 +549,8 @@ export function HospitalBrandingIntegrationsPage() {
       <div className="inline-flex flex-wrap rounded-xl border border-slate-200 bg-white p-1 gap-1">
         {[
           { id: 'branding' as SettingsTab, label: 'Logo & Branding', icon: Building2 },
-          { id: 'whatsapp' as SettingsTab, label: 'WhatsApp Business API', icon: MessageSquare },
-          { id: 'google' as SettingsTab, label: 'Google Calendar & Meet', icon: Video },
+          { id: 'whatsapp' as SettingsTab, label: 'WhatsApp Sharing & Telemedicine', icon: MessageSquare },
+          { id: 'google' as SettingsTab, label: 'Video Providers (Jitsi / Meet)', icon: Video },
         ].map((t) => {
           const Icon = t.icon;
           return (
@@ -659,19 +693,142 @@ export function HospitalBrandingIntegrationsPage() {
         </div>
       )}
 
-      {/* WHATSAPP TAB */}
+      {/* WHATSAPP SHARING & TELEMEDICINE TAB (ZERO API REQUIRED) */}
       {tab === 'whatsapp' && (
         <div className="space-y-6">
-          {/* SIMPLE MANUAL WHATSAPP SHARE (NO API REQUIRED) */}
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-5 space-y-4">
+          {/* Primary Zero-API Settings Card */}
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 className="text-sm font-bold text-[#020B2D]">Simple Manual WhatsApp Share (No API Required)</h2>
+                <h2 className="text-sm font-bold text-[#020B2D]">WhatsApp Sharing &amp; Telemedicine Settings (Zero API Required)</h2>
                 <p className="text-xs text-slate-700">
-                  Opens WhatsApp / WhatsApp Web directly with your pre-filled message. No Meta Business API, tokens, or template approvals needed.
+                  Uses Click-to-WhatsApp (<code className="font-mono">wa.me</code>) and secure HMS video room links. No Meta Developer Account, Access Token, or Webhook required.
                 </p>
               </div>
-              <StatusChip tone="green" label="Ready to Use" />
+              <div className="flex flex-wrap items-center gap-2">
+                <StatusChip tone={waShareEnabled && videoConsultEnabled ? 'green' : 'amber'} label={waShareEnabled ? 'Ready to Use (No API)' : 'Sharing Disabled'} />
+                <Button variant="outline" size="sm" leftIcon={<Video className="h-3.5 w-3.5" />} isLoading={testingVideo} onClick={handleTestVideoConfig}>
+                  Test Consultation Room
+                </Button>
+                <Button variant="primary" size="sm" leftIcon={<Save className="h-3.5 w-3.5" />} isLoading={saving} onClick={handleSaveWhatsApp}>
+                  Save Settings
+                </Button>
+              </div>
+            </div>
+
+            {videoTestResult && (
+              <div className={`rounded-lg border px-3 py-2 text-xs ${videoTestResult.ok && videoTestResult.status === 'ready' ? 'border-emerald-200 bg-white text-emerald-950' : 'border-amber-200 bg-amber-50 text-amber-950'}`}>
+                <strong>Consultation Room Check:</strong> {videoTestResult.message}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <Input label="Default Country Code" value={defaultCountryCode} onChange={(e) => setDefaultCountryCode(e.target.value)} placeholder="+91" />
+              <Input label="Consultation Link Expiry (Hours)" type="number" min="1" max="168" value={waLinkExpiryHours} onChange={(e) => setWaLinkExpiryHours(e.target.value)} />
+              <Input label="Patient Join Before (Mins)" type="number" min="0" max="240" value={patientJoinBeforeMins} onChange={(e) => setPatientJoinBeforeMins(e.target.value)} />
+              <Input label="Doctor Join Before (Mins)" type="number" min="0" max="240" value={doctorJoinBeforeMins} onChange={(e) => setDoctorJoinBeforeMins(e.target.value)} />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 rounded-lg border border-emerald-200 bg-white p-3 text-xs">
+              <label className="inline-flex items-center gap-2 cursor-pointer text-slate-800">
+                <input type="checkbox" checked={videoConsultEnabled} onChange={(e) => setVideoConsultEnabled(e.target.checked)} className="accent-[#020B2D]" />
+                Video Consult Enabled
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer text-slate-800">
+                <input type="checkbox" checked={waShareEnabled} onChange={(e) => setWaShareEnabled(e.target.checked)} className="accent-[#020B2D]" />
+                WhatsApp Click-to-Share
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer text-slate-800">
+                <input type="checkbox" checked={enableWaitingRoom} onChange={(e) => setEnableWaitingRoom(e.target.checked)} className="accent-[#020B2D]" />
+                Enable Waiting Room
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer text-slate-800">
+                <input type="checkbox" checked={allowRescheduling} onChange={(e) => setAllowRescheduling(e.target.checked)} className="accent-[#020B2D]" />
+                Allow Rescheduling
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer text-slate-800">
+                <input type="checkbox" checked={allowReceptionJoin} onChange={(e) => setAllowReceptionJoin(e.target.checked)} className="accent-[#020B2D]" />
+                Allow Reception Join
+              </label>
+            </div>
+
+            {/* Editable EN / HI / GU WhatsApp Message Templates */}
+            <div className="rounded-lg border border-emerald-200 bg-white p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-bold text-[#020B2D]">Editable WhatsApp Message Template</div>
+                  <div className="text-[11px] text-slate-500">
+                    Placeholders: <code className="font-mono">{'{patient_name} {patient_uhid} {doctor_name} {department_name} {appointment_date} {appointment_time} {appointment_id} {secure_patient_consultation_link} {hospital_name}'}</code>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {(['en', 'hi', 'gu'] as SupportedMessageLang[]).map((lng) => (
+                    <button
+                      key={lng}
+                      type="button"
+                      onClick={() => setTemplateEditLang(lng)}
+                      className={`rounded px-2.5 py-1 text-[11px] font-bold uppercase cursor-pointer ${
+                        templateEditLang === lng ? 'bg-[#020B2D] text-white' : 'bg-slate-100 text-slate-700'
+                      }`}
+                    >
+                      {lng === 'en' ? 'English' : lng === 'hi' ? 'Hindi' : 'Gujarati'}
+                    </button>
+                  ))}
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() =>
+                      setCustomShareTemplates((prev) => ({
+                        ...prev,
+                        [templateEditLang]: '',
+                      }))
+                    }
+                  >
+                    Reset Default
+                  </Button>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                <textarea
+                  rows={8}
+                  value={customShareTemplates[templateEditLang] || DEFAULT_WHATSAPP_TEMPLATES[templateEditLang]}
+                  onChange={(e) =>
+                    setCustomShareTemplates((prev) => ({
+                      ...prev,
+                      [templateEditLang]: e.target.value,
+                    }))
+                  }
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-[11px] text-slate-900 focus:border-[#020B2D] focus:outline-none"
+                />
+                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-[11px] text-slate-800 whitespace-pre-wrap">
+                  <div className="text-[10px] font-bold uppercase text-slate-500 mb-1.5">Live WhatsApp Preview</div>
+                  {buildVideoConsultWhatsAppMessage({
+                    hospitalName: hospital.name,
+                    patientName: 'Rajesh Patel',
+                    patientUhid: 'UHID-1042',
+                    doctorName: 'Dr. Mehta',
+                    departmentName: 'General Medicine',
+                    appointmentDate: new Date().toISOString().slice(0, 10),
+                    slotTime: '11:30',
+                    roomCode: 'TC-9041',
+                    joinUrl: `${typeof window !== 'undefined' ? window.location.origin : 'https://hospital.example'}/teleconsult/patient/demo-token`,
+                    language: templateEditLang,
+                    customTemplate: customShareTemplates[templateEditLang] || undefined,
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Quick Manual Message Tester */}
+          <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-bold text-[#020B2D]">Quick Manual WhatsApp Test Share</h2>
+                <p className="text-xs text-slate-600">
+                  Opens WhatsApp / WhatsApp Web directly with your pre-filled message.
+                </p>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -709,11 +866,12 @@ export function HospitalBrandingIntegrationsPage() {
                     hospitalPhone: hospital.phone,
                     recipientName: manualWaName,
                     customText: manualWaText,
-                  })
+                  }),
+                  defaultCountryCode
                 )}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-4 py-2 text-xs font-semibold text-white transition-colors"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#25D366] hover:bg-[#1fb858] px-4 py-2 text-xs font-bold text-white transition-colors"
               >
                 <MessageSquare className="h-4 w-4" />
                 Open in WhatsApp
@@ -740,10 +898,10 @@ export function HospitalBrandingIntegrationsPage() {
 
           <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-5 py-3">
             <div className="text-xs text-slate-700">
-              <strong className="text-[#020B2D]">Optional: Automatic WhatsApp Business Cloud API</strong> — only needed if you want automatic server-side messages without clicking Send.
+              <strong className="text-[#020B2D]">Legacy / Optional: Automatic WhatsApp Business Cloud API</strong> — NOT required for Click-to-WhatsApp appointment sharing.
             </div>
             <Button variant="outline" size="sm" onClick={() => setShowAdvancedWaApi((v) => !v)}>
-              {showAdvancedWaApi ? 'Hide API Settings' : 'Show API Settings'}
+              {showAdvancedWaApi ? 'Hide Optional API Settings' : 'Show Optional API Settings'}
             </Button>
           </div>
 
