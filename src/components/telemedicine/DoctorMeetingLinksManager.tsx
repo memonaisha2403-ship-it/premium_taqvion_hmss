@@ -48,6 +48,17 @@ function statusChipProps(configStatus: DoctorVideoMeetingConfigPublic['configSta
   return { tone: 'neutral', label: 'Not Configured' };
 }
 
+function hostStatusChipProps(status?: DoctorVideoMeetingConfigPublic['hostPermissionStatus']): {
+  tone: 'green' | 'amber' | 'red' | 'blue' | 'neutral';
+  label: string;
+} {
+  if (status === 'verified') return { tone: 'green', label: 'Host Permission Verified' };
+  if (status === 'organizer_info_available') return { tone: 'blue', label: 'Organizer Info Available' };
+  if (status === 'requires_attention') return { tone: 'red', label: 'Requires Attention' };
+  if (status === 'not_verified') return { tone: 'amber', label: 'Host Not Verified' };
+  return { tone: 'neutral', label: 'Not Configured' };
+}
+
 export function DoctorMeetingLinksManager({
   hospitalId,
   hospitalName,
@@ -79,6 +90,8 @@ export function DoctorMeetingLinksManager({
   // Add/Edit Modal state
   const [editingDoctor, setEditingDoctor] = useState<DoctorVideoMeetingConfigPublic | null>(null);
   const [editUrl, setEditUrl] = useState('');
+  const [editDoctorEmail, setEditDoctorEmail] = useState('');
+  const [editOrganizerEmail, setEditOrganizerEmail] = useState('');
   const [editActive, setEditActive] = useState(true);
   const [editSaving, setEditSaving] = useState(false);
   const [editLoadingUrl, setEditLoadingUrl] = useState(false);
@@ -142,6 +155,8 @@ export function DoctorMeetingLinksManager({
   const openEditModal = async (doc: DoctorVideoMeetingConfigPublic) => {
     setEditingDoctor(doc);
     setEditUrl('');
+    setEditDoctorEmail(doc.doctorGoogleEmail || '');
+    setEditOrganizerEmail(doc.meetingOrganizerEmail || '');
     setEditActive(doc.configStatus === 'disabled' ? false : true);
     setEditError(null);
     if (Boolean(doc.maskedUrl) && doc.canReveal) {
@@ -162,6 +177,16 @@ export function DoctorMeetingLinksManager({
     }
   };
 
+  const liveHostWarning = useMemo(() => {
+    const docE = editDoctorEmail.trim().toLowerCase();
+    const orgE = editOrganizerEmail.trim().toLowerCase();
+    if (!docE || !orgE || docE === orgE) return null;
+    if (/@(gmail\.com|googlemail\.com)$/i.test(orgE)) {
+      return `Google Meet blocker: Personal Gmail (${orgE}) cannot add co-hosts. Only ${orgE} will receive "Ask to Join" requests — not ${docE}. Use a Meet link created inside ${docE} instead, or use a supported Google Workspace account with co-host permissions.`;
+    }
+    return `Note: Organizer (${orgE}) differs from doctor (${docE}). Co-host admission only works on supported Google Workspace editions after adding ${docE} as co-host in Google Meet.`;
+  }, [editDoctorEmail, editOrganizerEmail]);
+
   const handleSaveEdit = async () => {
     if (!editingDoctor) return;
     setEditError(null);
@@ -178,6 +203,8 @@ export function DoctorMeetingLinksManager({
         doctorId: editingDoctor.doctorId,
         meetingUrl: check.normalizedUrl,
         isActive: editActive,
+        doctorGoogleEmail: editDoctorEmail.trim(),
+        meetingOrganizerEmail: editOrganizerEmail.trim(),
       });
       pushToast({
         variant: 'success',
@@ -186,6 +213,8 @@ export function DoctorMeetingLinksManager({
       });
       setEditingDoctor(null);
       setEditUrl('');
+      setEditDoctorEmail('');
+      setEditOrganizerEmail('');
       await loadList();
       onUpdated?.();
     } catch (err) {
@@ -325,7 +354,7 @@ export function DoctorMeetingLinksManager({
         <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-[11px] text-amber-950 flex items-start gap-2">
           <ShieldCheck className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
           <div>
-            <strong>Security &amp; Google Meet Host Controls:</strong> Stored URLs are encrypted on the server and masked in list views. Patients only receive the doctor&apos;s room link after consenting inside the HMS Virtual Waiting Room and when the assigned doctor explicitly starts their consultation. Because external Google Meet links are reusable, enable <strong>Host Management / Knocking (Ask to join)</strong> inside Google Meet itself — the HMS cannot revoke an external Meet URL after it has been opened.
+            <strong>Google Meet Native Host Admission:</strong> The exact same Google Meet link is sent to the Doctor Panel, WhatsApp, Reception, and Patient Portal — no HMS waiting room is used. For a doctor to receive Google Meet&apos;s native <strong>&quot;Ask to Join&quot;</strong> request and click <strong>Admit</strong>, that doctor must either (1) create and own the Meet link in their own Google account, or (2) be added as a co-host under a supported Google Workspace edition. Personal <code className="font-mono">@gmail.com</code> accounts do not support co-hosts.
           </div>
         </div>
 
@@ -416,7 +445,7 @@ export function DoctorMeetingLinksManager({
                     <th className="px-3 py-3 font-semibold">Department</th>
                     <th className="px-3 py-3 font-semibold">Branch</th>
                     <th className="px-3 py-3 font-semibold">Google Meet Link</th>
-                    <th className="px-3 py-3 font-semibold">Provider</th>
+                    <th className="px-3 py-3 font-semibold">Host / Organizer</th>
                     <th className="px-3 py-3 font-semibold">Status</th>
                     <th className="px-3 py-3 font-semibold">Last Updated</th>
                     <th className="px-3 py-3 font-semibold">Updated By</th>
@@ -451,7 +480,26 @@ export function DoctorMeetingLinksManager({
                             <span className="text-slate-400 italic font-sans">Not set</span>
                           )}
                         </td>
-                        <td className="px-3 py-3 text-slate-700 whitespace-nowrap">Google Meet</td>
+                        <td className="px-3 py-3 text-slate-700">
+                          {(() => {
+                            const hostChip = hostStatusChipProps(doc.hostPermissionStatus);
+                            return (
+                              <div className="space-y-1">
+                                <StatusChip tone={hostChip.tone} label={hostChip.label} />
+                                {doc.meetingOrganizerEmail && (
+                                  <div className="text-[10px] font-mono text-slate-500">
+                                    Org: {doc.meetingOrganizerEmail}
+                                  </div>
+                                )}
+                                {doc.doctorGoogleEmail && (
+                                  <div className="text-[10px] font-mono text-slate-500">
+                                    Doc: {doc.doctorGoogleEmail}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
+                        </td>
                         <td className="px-3 py-3 whitespace-nowrap">
                           <StatusChip tone={chip.tone} label={chip.label} />
                         </td>
@@ -541,6 +589,25 @@ export function DoctorMeetingLinksManager({
                         <span className="text-slate-500">Provider</span>
                         <span className="font-medium text-slate-800">Google Meet</span>
                       </div>
+                      <div className="flex justify-between items-center gap-2">
+                        <span className="text-slate-500">Host Status</span>
+                        <StatusChip
+                          tone={hostStatusChipProps(doc.hostPermissionStatus).tone}
+                          label={hostStatusChipProps(doc.hostPermissionStatus).label}
+                        />
+                      </div>
+                      {doc.meetingOrganizerEmail && (
+                        <div className="flex justify-between gap-2">
+                          <span className="text-slate-500">Organizer</span>
+                          <span className="font-mono text-slate-800 truncate">{doc.meetingOrganizerEmail}</span>
+                        </div>
+                      )}
+                      {doc.doctorGoogleEmail && (
+                        <div className="flex justify-between gap-2">
+                          <span className="text-slate-500">Doctor Email</span>
+                          <span className="font-mono text-slate-800 truncate">{doc.doctorGoogleEmail}</span>
+                        </div>
+                      )}
                       <div className="flex justify-between gap-2">
                         <span className="text-slate-500">Link (masked)</span>
                         <span className="font-mono text-slate-800 truncate">{doc.maskedUrl || 'Not set'}</span>
@@ -637,7 +704,7 @@ export function DoctorMeetingLinksManager({
       >
         <div className="space-y-4">
           <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-700">
-            Generate a personal Google Meet room in Google Meet (&quot;Create a meeting for later&quot;), paste the exact room link below, and enable Host Management / &quot;Ask to join&quot; inside Google Meet. No Google API credentials are needed.
+            For the doctor to receive Google Meet&apos;s native <strong>&quot;Ask to Join&quot;</strong> request and click <strong>Admit</strong>, create the link inside the <strong>doctor&apos;s own Google account</strong> (<em>meet.google.com → New meeting → Create a meeting for later</em>). Never enter or store Google passwords here.
           </div>
 
           <Input
@@ -657,6 +724,38 @@ export function DoctorMeetingLinksManager({
               <CheckCircle2 className="h-3.5 w-3.5" />
               Valid Google Meet room format. It will be encrypted at rest on the server.
             </p>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Input
+              label="Doctor Google Email (optional)"
+              type="email"
+              value={editDoctorEmail}
+              onChange={(e) => {
+                setEditDoctorEmail(e.target.value);
+                setEditError(null);
+              }}
+              placeholder="doctor@example.com"
+              disabled={editSaving}
+            />
+            <Input
+              label="Meeting Organizer Email (optional)"
+              type="email"
+              value={editOrganizerEmail}
+              onChange={(e) => {
+                setEditOrganizerEmail(e.target.value);
+                setEditError(null);
+              }}
+              placeholder="organizer@gmail.com"
+              disabled={editSaving}
+            />
+          </div>
+
+          {liveHostWarning && (
+            <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950 flex items-start gap-2">
+              <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+              <span>{liveHostWarning}</span>
+            </div>
           )}
 
           <label className="flex items-center gap-2 text-xs font-medium text-[#020B2D] cursor-pointer">

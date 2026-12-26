@@ -12653,29 +12653,76 @@ async function createApiApp() {
       }
       return configs.find((c) => c.isActive) || configs[0];
     };
-    const toPublicDoctorConfig = (doc, tenantId, hospitalId, cfg, opts) => ({
-      id: cfg?.id ?? null,
-      tenantId,
-      hospitalId,
-      branchId: doc.branchId,
-      branchName: doc.branchName,
-      doctorId: doc.doctorId,
-      doctorName: doc.doctorName,
-      departmentName: doc.departmentName,
-      provider: "google_meet_manual",
-      maskedUrl: cfg ? cfg.maskedUrl : "",
-      isActive: cfg ? cfg.isActive : false,
-      configStatus: !cfg ? "not_configured" : cfg.isActive ? "configured" : "disabled",
-      createdAt: cfg?.createdAt,
-      updatedAt: cfg?.updatedAt,
-      createdBy: cfg?.createdBy,
-      createdByName: cfg?.createdByName,
-      updatedBy: cfg?.updatedBy,
-      updatedByName: cfg?.updatedByName,
-      canEdit: opts.canEdit,
-      canReveal: opts.canReveal && Boolean(cfg),
-      canRemove: opts.canRemove && Boolean(cfg)
-    });
+    const evaluateDoctorMeetHostStatus = (cfg) => {
+      if (!cfg || !cfg.isActive) {
+        return {
+          organizerAccountType: "unknown",
+          hostPermissionStatus: "not_configured",
+          hostPermissionMessage: cfg ? "Google Meet link is disabled." : "Google Meet link is not configured for this doctor."
+        };
+      }
+      const docEmail = (cfg.doctorGoogleEmail || "").trim().toLowerCase();
+      const orgEmail = (cfg.meetingOrganizerEmail || "").trim().toLowerCase();
+      const isPersonalGmail = (email) => /@(gmail\.com|googlemail\.com)$/i.test(email);
+      const organizerAccountType = !orgEmail ? "unknown" : isPersonalGmail(orgEmail) ? "personal_gmail" : "google_workspace";
+      if (orgEmail && docEmail && orgEmail !== docEmail && isPersonalGmail(orgEmail)) {
+        return {
+          organizerAccountType: "personal_gmail",
+          hostPermissionStatus: "requires_attention",
+          hostPermissionMessage: `Blocker: Meeting is owned by personal Gmail (${orgEmail}), not this doctor (${docEmail}). Google does not allow co-hosts on personal Gmail, so only ${orgEmail} receives "Ask to Join" requests. Assign a Meet link created by ${docEmail}, or use a supported Google Workspace account with co-hosts.`
+        };
+      }
+      if (orgEmail && docEmail && orgEmail === docEmail) {
+        return {
+          organizerAccountType,
+          hostPermissionStatus: "organizer_info_available",
+          hostPermissionMessage: `Organizer email matches doctor (${orgEmail}). Host permission is not API-verified; doctor must sign into Google Meet with ${orgEmail} to receive and admit "Ask to Join" requests.`
+        };
+      }
+      if (orgEmail && docEmail && orgEmail !== docEmail && organizerAccountType === "google_workspace") {
+        return {
+          organizerAccountType: "google_workspace",
+          hostPermissionStatus: "not_verified",
+          hostPermissionMessage: `Organizer (${orgEmail}) differs from doctor (${docEmail}). Co-host admission requires a supported Google Workspace edition with this doctor added as a co-host in Google Meet. Not API-verified by HMS.`
+        };
+      }
+      return {
+        organizerAccountType,
+        hostPermissionStatus: "not_verified",
+        hostPermissionMessage: "Google Meet link configured, but host/co-host admission is not verified. Enter both Doctor Google Email and Meeting Organizer Email so HMS can flag personal Gmail ownership mismatches."
+      };
+    };
+    const toPublicDoctorConfig = (doc, tenantId, hospitalId, cfg, opts) => {
+      const hostInfo = evaluateDoctorMeetHostStatus(cfg);
+      return {
+        id: cfg?.id ?? null,
+        tenantId,
+        hospitalId,
+        branchId: doc.branchId,
+        branchName: doc.branchName,
+        doctorId: doc.doctorId,
+        doctorName: doc.doctorName,
+        departmentName: doc.departmentName,
+        provider: "google_meet_manual",
+        maskedUrl: cfg ? cfg.maskedUrl : "",
+        isActive: cfg ? cfg.isActive : false,
+        configStatus: !cfg ? "not_configured" : cfg.isActive ? "configured" : "disabled",
+        doctorGoogleEmail: cfg?.doctorGoogleEmail || void 0,
+        meetingOrganizerEmail: cfg?.meetingOrganizerEmail || void 0,
+        organizerAccountType: hostInfo.organizerAccountType,
+        hostPermissionStatus: hostInfo.hostPermissionStatus,
+        hostPermissionMessage: hostInfo.hostPermissionMessage,
+        createdAt: cfg?.createdAt,
+        updatedAt: cfg?.updatedAt,
+        createdBy: cfg?.createdBy,
+        createdByName: cfg?.createdByName,
+        updatedBy: cfg?.updatedBy,
+        updatedByName: cfg?.updatedByName,
+        canEdit: opts.canEdit,
+        canReveal: opts.canReveal && Boolean(cfg),
+        canRemove: opts.canRemove && Boolean(cfg)
+      };
+    };
     const hasOtherActiveConsultationForDoctor = (tenantId, hospitalId, doctorId, excludeTeleconsultId) => {
       return (serverDb.teleconsultSessions || []).some(
         (s) => s.deletedAt === null && s.tenantId === tenantId && s.hospitalId === hospitalId && s.doctorId === doctorId && s.id !== excludeTeleconsultId && s.status === "in_consultation"
@@ -13266,7 +13313,7 @@ async function createApiApp() {
       const isActive = Boolean(cfg?.isActive);
       const configStatus = !cfg ? "not_configured" : cfg.isActive ? "configured" : "disabled";
       const roomStatus = !cfg ? "not_configured" : cfg.isActive ? "ready" : "disabled";
-      const message = !cfg ? "Google Meet link is not configured for this doctor." : !cfg.isActive ? "Google Meet link for this doctor is currently disabled." : "Google Meet link is configured and ready for HMS waiting-room admission.";
+      const message = !cfg ? "Google Meet link is not configured for this doctor." : !cfg.isActive ? "Google Meet link for this doctor is currently disabled." : evaluateDoctorMeetHostStatus(cfg).hostPermissionMessage;
       res.json({
         doctorId: docInfo.doctorId,
         doctorName: docInfo.doctorName,
@@ -13342,6 +13389,17 @@ async function createApiApp() {
       const rawUrl = String(req.body?.meetingUrl || "").trim();
       const requestedBranchId = String(req.body?.branchId || "").trim();
       const isActive = req.body?.isActive !== void 0 ? Boolean(req.body.isActive) : true;
+      const doctorGoogleEmailRaw = req.body?.doctorGoogleEmail !== void 0 ? String(req.body.doctorGoogleEmail || "").trim().toLowerCase() : void 0;
+      const meetingOrganizerEmailRaw = req.body?.meetingOrganizerEmail !== void 0 ? String(req.body.meetingOrganizerEmail || "").trim().toLowerCase() : void 0;
+      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+      if (doctorGoogleEmailRaw && !emailRegex.test(doctorGoogleEmailRaw)) {
+        res.status(400).json({ code: "INVALID_DOCTOR_EMAIL", message: "Enter a valid Doctor Google Email address." });
+        return;
+      }
+      if (meetingOrganizerEmailRaw && !emailRegex.test(meetingOrganizerEmailRaw)) {
+        res.status(400).json({ code: "INVALID_ORGANIZER_EMAIL", message: "Enter a valid Meeting Organizer Email address." });
+        return;
+      }
       if (!doctorId) {
         res.status(400).json({ code: "DOCTOR_ID_REQUIRED", message: "Select a doctor." });
         return;
@@ -13391,6 +13449,8 @@ async function createApiApp() {
         existing.urlHash = urlHash;
         existing.maskedUrl = validation.maskedUrl;
         existing.isActive = isActive;
+        if (doctorGoogleEmailRaw !== void 0) existing.doctorGoogleEmail = doctorGoogleEmailRaw || void 0;
+        if (meetingOrganizerEmailRaw !== void 0) existing.meetingOrganizerEmail = meetingOrganizerEmailRaw || void 0;
         existing.updatedAt = ts;
         existing.updatedBy = claims.sub;
         existing.updatedByName = actorName;
@@ -13416,6 +13476,8 @@ async function createApiApp() {
           urlHash,
           maskedUrl: validation.maskedUrl,
           isActive,
+          doctorGoogleEmail: doctorGoogleEmailRaw || void 0,
+          meetingOrganizerEmail: meetingOrganizerEmailRaw || void 0,
           createdAt: ts,
           createdBy: claims.sub,
           createdByName: actorName,

@@ -102,6 +102,8 @@ export const doctorMeetingLinksClient = {
     doctorId: string;
     meetingUrl: string;
     isActive?: boolean;
+    doctorGoogleEmail?: string;
+    meetingOrganizerEmail?: string;
   }): Promise<{ ok: boolean; config: DoctorVideoMeetingConfigPublic }> {
     const res = await fetch('/api/v1/telemedicine/doctor-meeting-links', {
       method: 'POST',

@@ -28,26 +28,23 @@ export type SupportedMessageLang = 'en' | 'hi' | 'gu';
 export const DEFAULT_WHATSAPP_TEMPLATES: Record<SupportedMessageLang, string> = {
   en: `Hello {patient_name},
 
-Your online video consultation appointment has been successfully confirmed.
+Your online video consultation appointment is confirmed.
 
-*Appointment Details*
-Patient Name: {patient_name}
-Patient ID: {patient_uhid}
 Doctor: {doctor_name}
 Department: {department_name}
-Appointment Date: {appointment_date}
-Appointment Time: {appointment_time}
-Consultation Type: Online Video Consultation
+Date: {appointment_date}
+Time: {appointment_time} IST
 Appointment ID: {appointment_id}
 
-*Join Google Meet Consultation*
+Join your Google Meet consultation:
 {secure_patient_consultation_link}
 
-Please join the consultation a few minutes before your scheduled appointment.
+Please join using your own Google account.
+If Google Meet shows "Ask to Join", tap it and wait for the authorized meeting host to admit you.
 Please keep your camera and microphone ready.
-If you need assistance, please contact our hospital reception.
 
-Thank you for choosing {hospital_name}.`,
+Thank you,
+{hospital_name}`,
 
   hi: `*{hospital_name}*
 

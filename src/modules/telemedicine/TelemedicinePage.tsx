@@ -92,6 +92,12 @@ export function TelemedicinePage() {
     roomCode?: string;
   } | null>(null);
   const [myDoctorMeetUrl, setMyDoctorMeetUrl] = useState<string | null>(null);
+  const [myDoctorHostInfo, setMyDoctorHostInfo] = useState<{
+    status?: string;
+    message?: string;
+    doctorGoogleEmail?: string;
+    meetingOrganizerEmail?: string;
+  } | null>(null);
   const [activeBuiltInVideo, setActiveBuiltInVideo] = useState<{
     teleconsultId: string;
     appointmentId: string;
@@ -126,6 +132,25 @@ export function TelemedicinePage() {
       })
       .catch(() => {
         if (active) setMyDoctorMeetUrl(null);
+      });
+    doctorMeetingLinksClient
+      .list({ hospitalId: session.hospitalId, branchId: session.branchId })
+      .then((res) => {
+        if (!active) return;
+        const own = (res.doctors || []).find((d) => d.doctorId === session.userId);
+        if (own) {
+          setMyDoctorHostInfo({
+            status: own.hostPermissionStatus,
+            message: own.hostPermissionMessage,
+            doctorGoogleEmail: own.doctorGoogleEmail,
+            meetingOrganizerEmail: own.meetingOrganizerEmail,
+          });
+        } else {
+          setMyDoctorHostInfo(null);
+        }
+      })
+      .catch(() => {
+        if (active) setMyDoctorHostInfo(null);
       });
     return () => {
       active = false;
@@ -1671,6 +1696,26 @@ export function TelemedicinePage() {
                                 Copy Link
                               </Button>
                             )}
+                          {isAssignedDoctor && isManualDoctorMeet && myDoctorHostInfo && (
+                            <div
+                              className={`w-full mt-1 rounded-md border px-2.5 py-1 text-[11px] ${
+                                myDoctorHostInfo.status === 'requires_attention'
+                                  ? 'border-red-200 bg-red-50 text-red-900'
+                                  : myDoctorHostInfo.status === 'organizer_info_available'
+                                    ? 'border-blue-200 bg-blue-50 text-blue-900'
+                                    : 'border-amber-200 bg-amber-50 text-amber-950'
+                              }`}
+                            >
+                              <strong className="mr-1">
+                                {myDoctorHostInfo.status === 'requires_attention'
+                                  ? 'Meeting configuration requires attention:'
+                                  : myDoctorHostInfo.status === 'organizer_info_available'
+                                    ? 'Organizer info available:'
+                                    : 'Host permission not verified:'}
+                              </strong>
+                              {myDoctorHostInfo.message || 'Sign in with your own Google account inside Google Meet.'}
+                            </div>
+                          )}
                           <Link to={`/patients/${tc.patientId}`}>
                             <Button variant="outline" size="sm">
                               View Patient
@@ -1956,19 +2001,15 @@ export function TelemedicinePage() {
                     </div>
                   </div>
                   <div>
-                    <div className="text-[11px] text-slate-500">Consultation Type</div>
+                    <div className="text-[11px] text-slate-500">Video Provider</div>
                     <div className="font-semibold text-[#020B2D]">
-                      Online Video Consultation (
-                      {confirmedBooking.provider === 'google_meet_manual'
-                        ? 'Google Meet — Doctor-Wise'
-                        : confirmedBooking.provider === 'google_meet'
-                          ? 'Google Meet'
-                          : confirmedBooking.provider === 'manual'
-                            ? 'Verified Link'
-                            : confirmedBooking.provider === 'jitsi'
-                              ? 'Jitsi Meet'
-                              : 'Not Configured'}
-                      )
+                      {confirmedBooking.provider === 'google_meet_manual' || confirmedBooking.provider === 'google_meet'
+                        ? 'Google Meet'
+                        : confirmedBooking.provider === 'manual'
+                          ? 'Verified Link'
+                          : confirmedBooking.provider === 'jitsi'
+                            ? 'Jitsi Meet'
+                            : 'Not Configured'}
                     </div>
                   </div>
                   <div>

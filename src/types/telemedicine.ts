@@ -183,6 +183,15 @@ export interface TeleconsultReportSummary {
 
 export type DoctorMeetingConfigStatus = 'configured' | 'disabled' | 'not_configured';
 
+export type OrganizerAccountType = 'personal_gmail' | 'google_workspace' | 'unknown';
+
+export type HostPermissionStatus =
+  | 'not_configured'
+  | 'verified'
+  | 'organizer_info_available'
+  | 'not_verified'
+  | 'requires_attention';
+
 export interface DoctorVideoMeetingConfigPublic {
   id: string | null;
   tenantId: string;
@@ -196,6 +205,11 @@ export interface DoctorVideoMeetingConfigPublic {
   maskedUrl: string;
   isActive: boolean;
   configStatus: DoctorMeetingConfigStatus;
+  doctorGoogleEmail?: string;
+  meetingOrganizerEmail?: string;
+  organizerAccountType?: OrganizerAccountType;
+  hostPermissionStatus?: HostPermissionStatus;
+  hostPermissionMessage?: string;
   createdAt?: string;
   updatedAt?: string;
   createdBy?: string;

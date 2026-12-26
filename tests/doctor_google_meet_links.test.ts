@@ -1566,3 +1566,115 @@ test('3-Doctor E2E: Doctor Start/Rejoin & Patient WhatsApp Join resolve identica
   }
 });
 
+test('Host/Organizer metadata: detects personal Gmail ownership blocker honestly, avoids fake verified status, and formats Ask to Join WhatsApp copy', async () => {
+  const origCwd = process.cwd();
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hms-meet-host-'));
+  const savedEnv: Record<string, string | undefined> = {
+    OTP_HASH_SECRET: process.env.OTP_HASH_SECRET,
+    DATABASE_URL: process.env.DATABASE_URL,
+  };
+  process.chdir(tempDir);
+  process.env.OTP_HASH_SECRET = 'meet-host-test-secret-32-bytes!!';
+  delete process.env.DATABASE_URL;
+
+  const { createApiApp } = await import(`../server-api.ts?host=${Date.now()}-${Math.random()}`);
+  const app = await createApiApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    const reqJson = async (urlPath: string, method: string, body?: unknown, token?: string) => {
+      const headers: Record<string, string> = {};
+      if (body !== undefined) headers['Content-Type'] = 'application/json';
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(`${baseUrl}${urlPath}`, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      return { status: res.status, data };
+    };
+
+    const loginRes = await reqJson('/api/v1/auth/demo-login', 'POST', { email: 'owner@arogyacare.in' });
+    assert.equal(loginRes.status, 200);
+    const ownerToken = String(loginRes.data.accessToken || loginRes.data.token || '');
+    const hospitalId = String((loginRes.data.session as { hospitalId?: string })?.hospitalId || 'hosp-arogya-1');
+
+    const listInit = await reqJson(`/api/v1/telemedicine/doctor-meeting-links?hospitalId=${hospitalId}`, 'GET', undefined, ownerToken);
+    assert.equal(listInit.status, 200);
+    const docs = listInit.data.doctors as Array<{ doctorId: string; branchId: string }>;
+    assert.ok(docs.length >= 2, 'Expected at least 2 seeded doctors');
+
+    // 1. Personal Gmail organizer mismatch -> MUST flag requires_attention (cannot add co-hosts on personal Gmail)
+    const saveMismatch = await reqJson('/api/v1/telemedicine/doctor-meeting-links', 'POST', {
+      hospitalId,
+      branchId: docs[0].branchId,
+      doctorId: docs[0].doctorId,
+      meetingUrl: 'https://meet.google.com/abc-defg-hij',
+      doctorGoogleEmail: 'dr.other@gmail.com',
+      meetingOrganizerEmail: 'memonaisha2403@gmail.com',
+      isActive: true,
+    }, ownerToken);
+    assert.equal(saveMismatch.status, 200);
+    assert.equal((saveMismatch.data.config as Record<string, unknown>).organizerAccountType, 'personal_gmail');
+    assert.equal((saveMismatch.data.config as Record<string, unknown>).hostPermissionStatus, 'requires_attention');
+    assert.ok(String((saveMismatch.data.config as Record<string, unknown>).hostPermissionMessage).includes('Ask to Join'));
+
+    // 2. Doctor owns their own Meet link -> organizer_info_available (NOT falsely API-verified!)
+    const saveOwned = await reqJson('/api/v1/telemedicine/doctor-meeting-links', 'POST', {
+      hospitalId,
+      branchId: docs[1].branchId,
+      doctorId: docs[1].doctorId,
+      meetingUrl: 'https://meet.google.com/xyz-pqrs-tuv',
+      doctorGoogleEmail: 'dr.second@gmail.com',
+      meetingOrganizerEmail: 'dr.second@gmail.com',
+      isActive: true,
+    }, ownerToken);
+    assert.equal(saveOwned.status, 200);
+    assert.equal((saveOwned.data.config as Record<string, unknown>).organizerAccountType, 'personal_gmail');
+    assert.equal((saveOwned.data.config as Record<string, unknown>).hostPermissionStatus, 'organizer_info_available');
+    assert.notEqual((saveOwned.data.config as Record<string, unknown>).hostPermissionStatus, 'verified');
+
+    // 3. Google Workspace organizer mismatch -> google_workspace + not_verified (never falsely verified without API)
+    const saveWs = await reqJson('/api/v1/telemedicine/doctor-meeting-links', 'POST', {
+      hospitalId,
+      branchId: docs[1].branchId,
+      doctorId: docs[1].doctorId,
+      meetingUrl: 'https://meet.google.com/xyz-pqrs-tuv',
+      doctorGoogleEmail: 'dr.second@hospital.org',
+      meetingOrganizerEmail: 'admin@hospital.org',
+      isActive: true,
+    }, ownerToken);
+    assert.equal(saveWs.status, 200);
+    assert.equal((saveWs.data.config as Record<string, unknown>).organizerAccountType, 'google_workspace');
+    assert.equal((saveWs.data.config as Record<string, unknown>).hostPermissionStatus, 'not_verified');
+
+    // 4. WhatsApp message includes exact Google Meet link + own account + Ask to Join guidance
+    const waMsg = buildVideoConsultWhatsAppMessage({
+      hospitalName: 'Arogya Care Hospital',
+      patientName: 'Ramesh Patel',
+      doctorName: 'Dr. Ahmed Khan',
+      departmentName: 'Cardiology',
+      appointmentDate: '2026-12-28',
+      slotTime: '10:30',
+      roomCode: 'APT-9001',
+      joinUrl: 'https://meet.google.com/xyz-pqrs-tuv',
+      language: 'en',
+    });
+    assert.ok(waMsg.includes('https://meet.google.com/xyz-pqrs-tuv'));
+    assert.ok(waMsg.includes('Please join using your own Google account.'));
+    assert.ok(waMsg.includes('Ask to Join'));
+    assert.ok(waMsg.includes('IST'));
+    assert.ok(!waMsg.includes('/teleconsult/patient/'));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    process.chdir(origCwd);
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
