@@ -172,4 +172,125 @@ export const doctorMeetingLinksClient = {
     });
     return readJsonOrThrow(res);
   },
+
+  async bookPatientTeleconsultation(input: {
+    patientId: string;
+    doctorId: string;
+    scheduledDate: string;
+    slotTime: string;
+    chiefComplaint?: string;
+  }): Promise<{
+    ok: boolean;
+    teleconsult: { id: string; appointmentId: string; roomCode: string; feePaise: number; doctorName: string; hospitalId: string; branchId: string };
+    appointment: { id: string };
+  }> {
+    const res = await fetch('/api/v1/patient/teleconsultations/book', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify(input),
+    });
+    return readJsonOrThrow(res);
+  },
+
+  async rtcJoin(input: {
+    teleconsultId?: string;
+    hospitalId?: string;
+    publicToken?: string;
+    displayName?: string;
+  }): Promise<{
+    ok: boolean;
+    peerId: string;
+    peerSecret: string;
+    role: 'doctor' | 'patient';
+    displayName: string;
+    iceServers: RTCIceServer[];
+    peers: { peerId: string; role: 'doctor' | 'patient'; displayName: string }[];
+    lastSeq: number;
+    sessionStatus?: string;
+  }> {
+    const url = input.publicToken
+      ? `/api/v1/public/consult/join/${encodeURIComponent(input.publicToken)}/rtc/join`
+      : `/api/v1/telemedicine/rtc/${encodeURIComponent(input.teleconsultId || '')}/join`;
+    const headers = input.publicToken ? { 'Content-Type': 'application/json' } : authHeaders();
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(
+        input.publicToken
+          ? { displayName: input.displayName }
+          : { hospitalId: input.hospitalId }
+      ),
+    });
+    return readJsonOrThrow(res);
+  },
+
+  async rtcSignal(input: {
+    teleconsultId?: string;
+    hospitalId?: string;
+    publicToken?: string;
+    peerId: string;
+    peerSecret: string;
+    toPeerId?: string;
+    type: 'offer' | 'answer' | 'ice' | 'leave' | 'heartbeat';
+    payload?: unknown;
+  }): Promise<{ ok: boolean; seq: number }> {
+    const url = input.publicToken
+      ? `/api/v1/public/consult/join/${encodeURIComponent(input.publicToken)}/rtc/signal`
+      : `/api/v1/telemedicine/rtc/${encodeURIComponent(input.teleconsultId || '')}/signal`;
+    const headers = input.publicToken ? { 'Content-Type': 'application/json' } : authHeaders();
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        hospitalId: input.hospitalId,
+        peerId: input.peerId,
+        peerSecret: input.peerSecret,
+        toPeerId: input.toPeerId,
+        type: input.type,
+        payload: input.payload,
+      }),
+    });
+    return readJsonOrThrow(res);
+  },
+
+  async rtcPoll(input: {
+    teleconsultId?: string;
+    hospitalId?: string;
+    publicToken?: string;
+    peerId: string;
+    peerSecret: string;
+    since: number;
+  }): Promise<{
+    ok: boolean;
+    events: {
+      seq: number;
+      fromPeerId: string;
+      fromRole: 'doctor' | 'patient';
+      toPeerId?: string;
+      type: 'offer' | 'answer' | 'ice' | 'leave' | 'heartbeat';
+      payload: unknown;
+      atMs: number;
+    }[];
+    peers: { peerId: string; role: 'doctor' | 'patient'; displayName: string }[];
+    doctorOnline: boolean;
+    patientOnline: boolean;
+    lastSeq: number;
+    sessionStatus?: string;
+  }> {
+    const qs = new URLSearchParams({
+      peerId: input.peerId,
+      since: String(input.since),
+    });
+    if (!input.publicToken && input.hospitalId) {
+      qs.set('hospitalId', input.hospitalId);
+    }
+    const url = input.publicToken
+      ? `/api/v1/public/consult/join/${encodeURIComponent(input.publicToken)}/rtc/poll?${qs.toString()}`
+      : `/api/v1/telemedicine/rtc/${encodeURIComponent(input.teleconsultId || '')}/poll?${qs.toString()}`;
+    const headers = input.publicToken
+      ? { 'X-Rtc-Peer-Secret': input.peerSecret }
+      : authHeaders({ 'X-Rtc-Peer-Secret': input.peerSecret });
+    const res = await fetch(url, { headers, cache: 'no-store' });
+    return readJsonOrThrow(res);
+  },
 };

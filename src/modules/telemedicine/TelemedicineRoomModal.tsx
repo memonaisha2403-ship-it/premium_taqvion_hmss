@@ -39,6 +39,7 @@ import { HospitalBrandMark } from '../../components/common/HospitalBrandMark';
 import { PatientBanner } from '../../components/clinical/PatientBanner';
 import { SoapNotesSection } from '../emr/SoapNotesSection';
 import { EPrescriptionPanel } from '../emr/EPrescriptionPanel';
+import { VideoConsultModal } from '../../components/telemedicine/VideoConsultModal';
 
 interface Props {
   teleconsultId: string | null;
@@ -58,6 +59,7 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
   const [consentChecked, setConsentChecked] = useState(false);
   const [doctorManualUrl, setDoctorManualUrl] = useState<string | null>(null);
   const [manualResolveBusy, setManualResolveBusy] = useState(false);
+  const [liveVideoOpen, setLiveVideoOpen] = useState(false);
 
   // Doctor identity confirmation inputs
   const [idName, setIdName] = useState('');
@@ -729,15 +731,26 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 {participantRole === 'doctor' || tc.preConsultConsent ? (
-                  <a
-                    href={participantRole === 'patient' ? (tc.consultJoinUrl || tc.meetingUrl) : tc.meetingUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#020B2D] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0F1D4A]"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                    Join Video Call
-                  </a>
+                  tc.videoProvider === 'google_meet' || tc.videoProvider === 'manual' ? (
+                    <a
+                      href={participantRole === 'patient' ? (tc.consultJoinUrl || tc.meetingUrl) : tc.meetingUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#020B2D] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0F1D4A]"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      Join Video Call
+                    </a>
+                  ) : (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      leftIcon={<Video className="h-3.5 w-3.5" />}
+                      onClick={() => setLiveVideoOpen(true)}
+                    >
+                      Join Video Consultation
+                    </Button>
+                  )
                 ) : (
                   <span className="text-[11px] font-semibold text-amber-800">
                     Accept informed consent below to unlock Join Video Call.
@@ -1474,6 +1487,32 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
           </div>
         )}
       </div>
+
+      <VideoConsultModal
+        open={liveVideoOpen}
+        onClose={() => setLiveVideoOpen(false)}
+        role={participantRole}
+        provider={tc.videoProvider || 'jitsi'}
+        meetingUrl={tc.meetingUrl || ''}
+        participantName={session.userName}
+        counterpartyName={participantRole === 'doctor' ? tc.patientName : tc.doctorName}
+        departmentName={tc.departmentName}
+        appointmentId={tc.appointmentId}
+        teleconsultId={tc.id}
+        hospitalId={tc.hospitalId}
+        roomCode={tc.roomCode}
+        scheduledDate={tc.scheduledDate}
+        slotTime={tc.slotTime}
+        sessionStatus={tc.status}
+        onEndConsultation={
+          participantRole === 'doctor' && tc.status !== 'completed' && tc.status !== 'cancelled'
+            ? () => {
+                handleOutcome('completed');
+                setLiveVideoOpen(false);
+              }
+            : undefined
+        }
+      />
     </Modal>
   );
 }

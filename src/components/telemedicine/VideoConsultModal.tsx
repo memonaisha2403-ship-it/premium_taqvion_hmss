@@ -1,16 +1,8 @@
 import { useRef, useState } from 'react';
-import {
-  CheckCircle2,
-  Clock,
-  ExternalLink,
-  Maximize2,
-  Minimize2,
-  PhoneOff,
-  RefreshCw,
-  Video,
-} from 'lucide-react';
-import { Button, Modal, StatusChip } from '../ui';
+import { ExternalLink, Video } from 'lucide-react';
+import { Modal } from '../ui';
 import { formatISTDateLabel, formatISTSlotTime } from '../../utils/format';
+import { BuiltInVideoRoom } from './BuiltInVideoRoom';
 
 export interface VideoConsultModalProps {
   open: boolean;
@@ -22,6 +14,9 @@ export interface VideoConsultModalProps {
   counterpartyName: string;
   departmentName?: string;
   appointmentId: string;
+  teleconsultId?: string;
+  hospitalId?: string;
+  publicToken?: string;
   roomCode?: string;
   scheduledDate?: string;
   slotTime?: string;
@@ -31,11 +26,11 @@ export interface VideoConsultModalProps {
   onRejoin?: () => void;
 }
 
-function isEmbeddableJitsiUrl(url: string, provider: string): boolean {
-  if (provider === 'jitsi' || provider === 'webrtc_ready') return true;
+function isGoogleMeetProvider(url: string, provider: string): boolean {
+  if (provider === 'google_meet_manual' || provider === 'google_meet') return true;
   try {
     const u = new URL(url);
-    return u.protocol === 'https:' && (u.hostname.includes('jit.si') || u.hostname.includes('8x8.vc'));
+    return u.protocol === 'https:' && u.hostname.includes('meet.google.com');
   } catch {
     return false;
   }
@@ -51,24 +46,21 @@ export function VideoConsultModal({
   counterpartyName,
   departmentName,
   appointmentId,
+  teleconsultId,
+  hospitalId,
+  publicToken,
   roomCode,
   scheduledDate,
   slotTime,
-  sessionStatus,
-  waitingMessage,
   onEndConsultation,
-  onRejoin,
 }: VideoConsultModalProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
 
   if (!open) return null;
 
-  const isJitsi = isEmbeddableJitsiUrl(meetingUrl, provider);
-  const isWaitingForOther =
-    sessionStatus !== 'in_consultation' &&
-    sessionStatus !== 'completed';
-
+  const isGoogleMeet = isGoogleMeetProvider(meetingUrl, provider);
+  const canUseBuiltInRoom = !isGoogleMeet && Boolean(publicToken || teleconsultId || appointmentId);
   const safeExternalUrl = /^https:\/\//i.test(meetingUrl) ? meetingUrl : '#';
 
   const toggleFullscreen = async () => {
@@ -79,39 +71,23 @@ export function VideoConsultModal({
       } else if (document.fullscreenElement && document.exitFullscreen) {
         await document.exitFullscreen();
         setFullscreen(false);
+      } else {
+        setFullscreen((prev) => !prev);
       }
     } catch {
-      // Fallback to enlarged layout state
       setFullscreen((prev) => !prev);
     }
   };
-
-  // Pass participant display name safely via Jitsi URL hash fragment without altering room ID
-  const embedSrc = (() => {
-    if (!isJitsi || safeExternalUrl === '#') return '';
-    try {
-      const [base, hash = ''] = safeExternalUrl.split('#');
-      const params = new URLSearchParams(hash);
-      if (participantName.trim()) {
-        params.set('userInfo.displayName', JSON.stringify(participantName.trim().slice(0, 60)));
-      }
-      if (!params.has('config.prejoinPageEnabled')) {
-        params.set('config.prejoinPageEnabled', 'false');
-      }
-      return `${base}#${params.toString()}`;
-    } catch {
-      return safeExternalUrl;
-    }
-  })();
-
-  const defaultWaitingLabel =
-    role === 'doctor' ? 'Waiting for patient to join' : 'Waiting for doctor to join';
 
   return (
     <Modal
       open={open}
       onClose={onClose}
-      title={role === 'doctor' ? `Video Consultation — ${counterpartyName}` : `Online Consultation — ${counterpartyName}`}
+      title={
+        role === 'doctor'
+          ? `Video Consultation — ${counterpartyName}`
+          : `Online Consultation — ${counterpartyName}`
+      }
       subtitle={[
         departmentName,
         appointmentId ? `ID: ${appointmentId}` : '',
@@ -124,87 +100,20 @@ export function VideoConsultModal({
       maxWidthClass={fullscreen ? 'max-w-[98vw]' : 'max-w-5xl'}
     >
       <div ref={containerRef} className="space-y-3 bg-white">
-        {/* Status & Controls Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
-          <div className="flex flex-wrap items-center gap-2">
-            {isWaitingForOther ? (
-              <StatusChip
-                tone="amber"
-                label={waitingMessage || defaultWaitingLabel}
-              />
-            ) : (
-              <StatusChip tone="green" label="In Consultation" />
-            )}
-            <span className="inline-flex items-center gap-1 text-slate-600">
-              {isWaitingForOther ? (
-                <Clock className="h-3.5 w-3.5 text-amber-600" />
-              ) : (
-                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
-              )}
-              {isJitsi ? 'Secure Video Room (No Download Needed)' : 'Google Meet'}
-            </span>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            {isJitsi && (
-              <Button
-                variant="outline"
-                size="sm"
-                leftIcon={fullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-                onClick={() => void toggleFullscreen()}
-              >
-                {fullscreen ? 'Exit Full Screen' : 'Full Screen'}
-              </Button>
-            )}
-            {onRejoin && (
-              <Button
-                variant="outline"
-                size="sm"
-                leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
-                onClick={onRejoin}
-              >
-                Reconnect
-              </Button>
-            )}
-            {safeExternalUrl !== '#' && (
-              <a
-                href={safeExternalUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-[#020B2D] hover:bg-slate-100"
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-                Open in New Tab
-              </a>
-            )}
-            <Button
-              variant="outline"
-              size="sm"
-              leftIcon={<PhoneOff className="h-3.5 w-3.5" />}
-              onClick={onClose}
-            >
-              Leave
-            </Button>
-            {role === 'doctor' && onEndConsultation && sessionStatus !== 'completed' && (
-              <Button variant="primary" size="sm" onClick={onEndConsultation}>
-                End Consultation
-              </Button>
-            )}
-          </div>
-        </div>
-
-        {/* Embedded Video Stage (Jitsi) OR External Launch Card (Google Meet) */}
-        {isJitsi && embedSrc ? (
-          <div className="overflow-hidden rounded-xl border border-slate-300 bg-[#020B2D]">
-            <iframe
-              key={embedSrc}
-              src={embedSrc}
-              title={`Video consultation room ${roomCode || appointmentId}`}
-              allow="camera; microphone; fullscreen; display-capture; autoplay; clipboard-write"
-              allowFullScreen
-              className={`w-full border-0 ${fullscreen ? 'h-[80vh]' : 'h-[520px] sm:h-[580px]'}`}
-            />
-          </div>
+        {canUseBuiltInRoom ? (
+          <BuiltInVideoRoom
+            role={role}
+            participantName={participantName}
+            counterpartyName={counterpartyName}
+            teleconsultId={teleconsultId || appointmentId}
+            hospitalId={hospitalId}
+            publicToken={publicToken}
+            externalFallbackUrl={safeExternalUrl !== '#' ? safeExternalUrl : undefined}
+            fullscreen={fullscreen}
+            onToggleFullscreen={() => void toggleFullscreen()}
+            onLeave={onClose}
+            onEndConsultation={role === 'doctor' ? onEndConsultation : undefined}
+          />
         ) : (
           <div className="rounded-xl border border-blue-200 bg-blue-50 p-6 text-center space-y-4">
             <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[#020B2D] text-[#12D9FF]">
@@ -213,7 +122,7 @@ export function VideoConsultModal({
             <div className="space-y-1">
               <h3 className="text-base font-bold text-[#020B2D]">Your video room is ready</h3>
               <p className="text-xs text-slate-600 max-w-md mx-auto">
-                Click the button below to join your Google Meet consultation. Keep your camera and microphone ready.
+                Click the button below to join your {isGoogleMeet ? 'Google Meet' : 'video'} consultation. Keep your camera and microphone ready.
               </p>
             </div>
             <div className="flex justify-center">
@@ -232,8 +141,8 @@ export function VideoConsultModal({
         )}
 
         <p className="text-[11px] text-slate-500 text-center">
-          {isJitsi
-            ? 'Use the controls inside the video window for camera on/off and microphone mute/unmute. If disconnected, click Reconnect to rejoin the exact same room.'
+          {canUseBuiltInRoom
+            ? 'Direct peer-to-peer encrypted video inside HMS — no login or download required. Both doctor and patient connect in this same room.'
             : 'Both doctor and patient join this same appointment room. Return here after the call to complete or follow up.'}
         </p>
       </div>

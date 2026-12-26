@@ -20,6 +20,7 @@ import {
 import { integrationsClient } from '../../api/integrationsClient';
 import { isSafeImageUrl } from '../../components/common/HospitalBrandMark';
 import { Button, Input, StatusChip } from '../../components/ui';
+import { BuiltInVideoRoom } from '../../components/telemedicine/BuiltInVideoRoom';
 
 type GuestSessionData = Awaited<ReturnType<typeof integrationsClient.getGuestSession>>;
 type DirectConsultInfo = Awaited<ReturnType<typeof integrationsClient.getConsultJoinInfo>>;
@@ -705,6 +706,26 @@ export function GuestConsultRoomPage() {
                     onClick={() => refreshDirectInfo()}
                   >
                     Check Admission Status
+                  </Button>
+                </div>
+              </div>
+            ) : directInfo.provider !== 'google_meet_manual' && directInfo.provider !== 'google_meet' ? (
+              <div className="space-y-3">
+                <BuiltInVideoRoom
+                  role="patient"
+                  participantName={viewerName.trim() || directInfo.patientName || 'Patient'}
+                  counterpartyName={directInfo.doctorName}
+                  publicToken={inviteToken}
+                  externalFallbackUrl={unlockedUrl || undefined}
+                />
+                <div className="flex justify-end">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
+                    onClick={() => refreshDirectInfo()}
+                  >
+                    Refresh Status
                   </Button>
                 </div>
               </div>

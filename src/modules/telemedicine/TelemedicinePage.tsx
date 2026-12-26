@@ -1367,15 +1367,26 @@ export function TelemedicinePage() {
                             {((tc.meetingUrl && tc.meetingProviderStatus === 'created') || (isManualDoctorMeet && tc.consultJoinUrl)) && (
                               <>
                                 {!isManualDoctorMeet && tc.meetingUrl && (
-                                  <a
-                                    href={tc.meetingUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:underline"
-                                  >
-                                    <ExternalLink className="h-3 w-3" />
-                                    Join Video Call
-                                  </a>
+                                  isAssignedDoctor ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleDoctorStartConsultation(tc.id)}
+                                      className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:underline cursor-pointer"
+                                    >
+                                      <Video className="h-3 w-3" />
+                                      Join Video Call
+                                    </button>
+                                  ) : (
+                                    <a
+                                      href={tc.meetingUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:underline"
+                                    >
+                                      <ExternalLink className="h-3 w-3" />
+                                      External Link
+                                    </a>
+                                  )
                                 )}
                                 <WhatsAppShareButton
                                   variant="icon"
@@ -2722,6 +2733,8 @@ export function TelemedicinePage() {
         counterpartyName={doctorOpenMeetUrl?.patientName || 'Patient'}
         departmentName={doctorOpenMeetUrl?.departmentName}
         appointmentId={doctorOpenMeetUrl?.appointmentId || ''}
+        teleconsultId={doctorOpenMeetUrl?.teleconsultId}
+        hospitalId={session.hospitalId}
         roomCode={doctorOpenMeetUrl?.roomCode}
         scheduledDate={doctorOpenMeetUrl?.scheduledDate}
         slotTime={doctorOpenMeetUrl?.slotTime}

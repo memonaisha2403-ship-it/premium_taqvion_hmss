@@ -8811,7 +8811,7 @@ var CREDS_FILE = path.resolve(DATA_DIR, "taqvion_server_creds.json");
 var META_FILE = path.resolve(DATA_DIR, "taqvion_server_meta.json");
 var INTEGRATIONS_FILE = path.resolve(DATA_DIR, "taqvion_server_integrations.json");
 var OTP_STATE_FILE = path.resolve(DATA_DIR, "taqvion_server_otp_state.json");
-var OTP_SECRET = process.env.OTP_HASH_SECRET || "";
+var LOCAL_SECRET_FILE = path.resolve(DATA_DIR, ".local_signing_secret");
 var FOUNDER_USER_ID = "usr-founder-super";
 var FOUNDER_MEMBERSHIP_ID = "mem-founder-super";
 var FOUNDER_USERNAME = "taqvion.founder";
@@ -8917,10 +8917,7 @@ var pendingPgDirty = /* @__PURE__ */ new Set();
 function getOtpHashSecret() {
   const fromEnv = normalizeEnvValue(process.env.OTP_HASH_SECRET);
   if (fromEnv) return fromEnv;
-  if (!OTP_SECRET) {
-    OTP_SECRET = crypto4.createHash("sha256").update(`otp:${TOKEN_SECRET}`).digest("hex");
-  }
-  return OTP_SECRET;
+  return crypto4.createHash("sha256").update(`otp:${TOKEN_SECRET}`).digest("hex");
 }
 function persistOtpState() {
   pruneOtpState(serverOtpState);
@@ -9315,6 +9312,21 @@ function getBackupStatusSummary() {
 }
 function loadServerState() {
   ensureDataDirs();
+  if (!normalizeEnvValue(process.env.JWT_SECRET)) {
+    try {
+      if (fs.existsSync(LOCAL_SECRET_FILE)) {
+        const persisted = fs.readFileSync(LOCAL_SECRET_FILE, "utf8").trim();
+        if (persisted.length >= 32) {
+          TOKEN_SECRET = persisted;
+        } else {
+          writeFileAtomic(LOCAL_SECRET_FILE, TOKEN_SECRET);
+        }
+      } else {
+        writeFileAtomic(LOCAL_SECRET_FILE, TOKEN_SECRET);
+      }
+    } catch {
+    }
+  }
   if (fs.existsSync(CREDS_FILE)) {
     try {
       serverCreds = JSON.parse(fs.readFileSync(CREDS_FILE, "utf8"));
@@ -9656,6 +9668,9 @@ function filterDbForPatientSession(db, claims) {
       (g) => g.tenantId === tid && g.patientId && allowedPatientIds.has(g.patientId) && g.deletedAt === null
     ),
     patientPortalPrefs: (sanitized.patientPortalPrefs || []).filter((pr) => allowedPatientIds.has(pr.patientId)),
+    teleconsultSchedules: (sanitized.teleconsultSchedules || []).filter(
+      (sch) => sch.tenantId === tid && sch.deletedAt === null && sch.isActive
+    ),
     teleconsultSessions: (sanitized.teleconsultSessions || []).filter(
       (tc) => tc.tenantId === tid && allowedPatientIds.has(tc.patientId) && tc.deletedAt === null
     ),
@@ -12567,6 +12582,23 @@ async function createApiApp() {
           tc.version = (tc.version || 1) + 1;
           persistServerState("video-meeting-reuse", /* @__PURE__ */ new Set([tenantId]), false);
         } else {
+          const decryptedActive = decryptMeetingUrl(activeTok.encryptedMeetingUrl, getOtpHashSecret());
+          const decryptedTc = tc.meetingUrlEncrypted ? decryptMeetingUrl(tc.meetingUrlEncrypted, getOtpHashSecret()) : null;
+          if (!decryptedActive || !decryptedTc) {
+            const refreshedEncrypted = encryptMeetingUrl(existingUrl, getOtpHashSecret());
+            if (!decryptedActive) {
+              activeTok.encryptedMeetingUrl = refreshedEncrypted;
+              hospRec.consultJoinTokens = existingTokens.slice(-500);
+              serverIntegrations[hospitalId] = hospRec;
+              writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+            }
+            if (!decryptedTc) {
+              tc.meetingUrlEncrypted = refreshedEncrypted;
+              tc.updatedAt = ts;
+              tc.version = (tc.version || 1) + 1;
+              persistServerState("video-meeting-reencrypt", /* @__PURE__ */ new Set([tenantId]), false);
+            }
+          }
           const tokPart = consultJoinUrl2.split("/").pop() || "";
           patientJoinUrl2 = tokPart ? `${origin}/teleconsult/patient/${tokPart}` : "";
         }
@@ -13363,7 +13395,11 @@ async function createApiApp() {
         res.status(400).json({ code: "ID_REQUIRED", message: "teleconsultId or appointmentId is required." });
         return;
       }
-      const tc = teleconsultId ? (serverDb.teleconsultSessions || []).find((s) => s.id === teleconsultId && s.deletedAt === null) : (serverDb.teleconsultSessions || []).find((s) => s.appointmentId === appointmentId && s.deletedAt === null);
+      const tc = teleconsultId ? (serverDb.teleconsultSessions || []).find(
+        (s) => s.deletedAt === null && (s.id === teleconsultId || s.appointmentId === teleconsultId)
+      ) : (serverDb.teleconsultSessions || []).find(
+        (s) => s.appointmentId === appointmentId && s.deletedAt === null
+      );
       if (!tc) {
         res.status(404).json({ code: "NOT_FOUND", message: "Teleconsultation session not found." });
         return;
@@ -13584,6 +13620,435 @@ async function createApiApp() {
         meeting
       });
     });
+    const RTC_ICE_SERVERS = [
+      { urls: "stun:stun.l.google.com:19302" },
+      { urls: "stun:stun1.l.google.com:19302" }
+    ];
+    const rtcRooms = /* @__PURE__ */ new Map();
+    const pruneRtcRooms = (nowMs = Date.now()) => {
+      for (const [k, room] of rtcRooms.entries()) {
+        for (const [pid, p] of room.peers.entries()) {
+          if (nowMs - p.lastSeenMs > 45e3) room.peers.delete(pid);
+        }
+        room.events = room.events.filter((ev) => nowMs - ev.atMs < 9e4).slice(-250);
+        if (room.peers.size === 0 && nowMs - room.updatedMs > 10 * 6e4) {
+          rtcRooms.delete(k);
+        }
+      }
+    };
+    const getOrCreateRtcRoom = (roomKey) => {
+      let room = rtcRooms.get(roomKey);
+      if (!room) {
+        room = { roomKey, peers: /* @__PURE__ */ new Map(), events: [], seq: 0, updatedMs: Date.now() };
+        rtcRooms.set(roomKey, room);
+      }
+      return room;
+    };
+    const authorizeRtcParticipant = (claims, teleconsultId, hospitalIdHint) => {
+      const tc = (serverDb.teleconsultSessions || []).find(
+        (s) => s.deletedAt === null && (s.id === teleconsultId || s.appointmentId === teleconsultId)
+      );
+      if (!tc) {
+        return { ok: false, status: 404, code: "NOT_FOUND", message: "Teleconsultation session not found." };
+      }
+      if (hospitalIdHint && tc.hospitalId !== hospitalIdHint) {
+        return {
+          ok: false,
+          status: 403,
+          code: "CROSS_HOSPITAL_DENIED",
+          message: "You are not authorized to join this appointment. Please contact hospital reception if you believe this is an error."
+        };
+      }
+      if (tc.status === "cancelled" || tc.status === "completed" || tc.status === "no_show") {
+        return {
+          ok: false,
+          status: 410,
+          code: "SESSION_CLOSED",
+          message: `This consultation is ${tc.status.replace("_", " ")} and cannot be joined.`
+        };
+      }
+      if (claims.isPatientPortal) {
+        if (tc.tenantId !== claims.tenantId) {
+          return {
+            ok: false,
+            status: 403,
+            code: "FORBIDDEN",
+            message: "You are not authorized to join this appointment. Please contact hospital reception if you believe this is an error."
+          };
+        }
+        const primary = (serverDb.patients || []).find(
+          (p) => p.id === claims.patientId && p.tenantId === claims.tenantId && p.deletedAt === null && !p.mergedIntoPatientId
+        );
+        const mob10 = normalizeIndianMobile(primary?.mobile || claims.patientMobile || "").mobile10;
+        const targetPat = (serverDb.patients || []).find(
+          (p) => p.id === tc.patientId && p.tenantId === claims.tenantId && p.deletedAt === null && !p.mergedIntoPatientId
+        );
+        const matchesFamily = Boolean(
+          primary && targetPat && (targetPat.id === primary.id || mob10 && normalizeIndianMobile(targetPat.mobile || "").mobile10 === mob10)
+        );
+        if (!matchesFamily || !targetPat) {
+          return {
+            ok: false,
+            status: 403,
+            code: "FORBIDDEN",
+            message: "You are not authorized to join this appointment. Please contact hospital reception if you believe this is an error."
+          };
+        }
+        if (targetPat.ageYears < 18) {
+          const hasConsent = Boolean(targetPat.guardianName?.trim()) && (serverDb.consents || []).some(
+            (c) => c.tenantId === claims.tenantId && c.patientId === targetPat.id && (c.consentType === "treatment" || c.consentType === "data_sharing") && c.status === "active" && c.deletedAt === null
+          );
+          if (!hasConsent) {
+            return {
+              ok: false,
+              status: 403,
+              code: "GUARDIAN_CONSENT_REQUIRED",
+              message: "Active guardian consent is required before joining this minor patient consultation."
+            };
+          }
+        }
+        return {
+          ok: true,
+          roomKey: `${tc.tenantId}:${tc.id}`,
+          tc,
+          role: "patient",
+          displayName: targetPat.fullName || "Patient"
+        };
+      }
+      const ctx = getDoctorLinkAccessContext(claims, tc.hospitalId);
+      if (!ctx.ok || tc.tenantId !== ctx.tenantId) {
+        return {
+          ok: false,
+          status: 403,
+          code: "FORBIDDEN",
+          message: "You are not authorized to join this appointment. Please contact hospital reception if you believe this is an error."
+        };
+      }
+      const actorDoctorIds = /* @__PURE__ */ new Set([claims.sub]);
+      for (const emp of serverDb.hrEmployees || []) {
+        if (emp.tenantId !== ctx.tenantId || emp.deletedAt !== null) continue;
+        if (emp.linkedUserId === claims.sub) actorDoctorIds.add(emp.id);
+        else if (emp.id === claims.sub && emp.linkedUserId) actorDoctorIds.add(emp.linkedUserId);
+      }
+      const apptForRtc = (serverDb.appointments || []).find(
+        (a) => a.id === tc.appointmentId && a.tenantId === ctx.tenantId && a.deletedAt === null
+      );
+      const isDocMatch = ctx.isDoctor && (actorDoctorIds.has(tc.doctorId) || (apptForRtc?.doctorId ? actorDoctorIds.has(apptForRtc.doctorId) : false));
+      if (!isDocMatch) {
+        return {
+          ok: false,
+          status: 403,
+          code: "FORBIDDEN",
+          message: "You are not authorized to join this appointment. Please contact hospital reception if you believe this is an error."
+        };
+      }
+      return {
+        ok: true,
+        roomKey: `${tc.tenantId}:${tc.id}`,
+        tc,
+        role: "doctor",
+        displayName: getActorName(claims) || tc.doctorName || "Doctor"
+      };
+    };
+    const handleRtcJoin = (roomKey, role, displayName, res, tc) => {
+      const nowMs = Date.now();
+      pruneRtcRooms(nowMs);
+      const room = getOrCreateRtcRoom(roomKey);
+      for (const [existingId, p] of room.peers.entries()) {
+        if (p.role === role && nowMs - p.lastSeenMs > 12e3) {
+          room.peers.delete(existingId);
+        }
+      }
+      const peerId = `${role === "doctor" ? "doc" : "pat"}-${crypto4.randomBytes(6).toString("hex")}`;
+      const peerSecret = crypto4.randomBytes(18).toString("base64url");
+      room.peers.set(peerId, { peerId, peerSecret, role, displayName, lastSeenMs: nowMs });
+      room.updatedMs = nowMs;
+      if (tc) {
+        const ts = (/* @__PURE__ */ new Date()).toISOString();
+        if (role === "patient") {
+          tc.patientJoinedAt = tc.patientJoinedAt || ts;
+          if (tc.status === "booked") tc.status = "patient_waiting";
+          tc.updatedAt = ts;
+          tc.version = (tc.version || 1) + 1;
+          persistServerState("rtc-patient-join", /* @__PURE__ */ new Set([tc.tenantId]), false);
+        } else if (role === "doctor") {
+          tc.doctorJoinedAt = tc.doctorJoinedAt || ts;
+          if (tc.status === "booked" || tc.status === "patient_waiting") tc.status = "in_consultation";
+          tc.startedAt = tc.startedAt || ts;
+          tc.updatedAt = ts;
+          tc.version = (tc.version || 1) + 1;
+          persistServerState("rtc-doctor-join", /* @__PURE__ */ new Set([tc.tenantId]), false);
+        }
+      }
+      const otherPeers = [...room.peers.values()].filter((p) => p.peerId !== peerId).map((p) => ({ peerId: p.peerId, role: p.role, displayName: p.displayName }));
+      res.json({
+        ok: true,
+        peerId,
+        peerSecret,
+        role,
+        displayName,
+        iceServers: RTC_ICE_SERVERS,
+        peers: otherPeers,
+        lastSeq: room.seq,
+        sessionStatus: tc?.status || "in_consultation"
+      });
+    };
+    const handleRtcSignal = (roomKey, req, res) => {
+      const nowMs = Date.now();
+      pruneRtcRooms(nowMs);
+      const room = rtcRooms.get(roomKey);
+      if (!room) {
+        res.status(404).json({ code: "ROOM_NOT_FOUND", message: "Video room session expired. Please reconnect." });
+        return;
+      }
+      const peerId = String(req.body?.peerId || "").trim();
+      const peerSecret = String(req.body?.peerSecret || "").trim();
+      const peer = room.peers.get(peerId);
+      if (!peer || peer.peerSecret !== peerSecret) {
+        res.status(403).json({ code: "INVALID_PEER", message: "Video room peer session invalid. Please reconnect." });
+        return;
+      }
+      peer.lastSeenMs = nowMs;
+      room.updatedMs = nowMs;
+      const type = String(req.body?.type || "").trim();
+      if (!["offer", "answer", "ice", "leave", "heartbeat"].includes(type)) {
+        res.status(400).json({ code: "INVALID_SIGNAL", message: "Unsupported signal type." });
+        return;
+      }
+      if (type === "leave") {
+        room.peers.delete(peerId);
+      }
+      if (type !== "heartbeat") {
+        room.seq += 1;
+        const toPeerId = typeof req.body?.toPeerId === "string" && req.body.toPeerId.trim() ? req.body.toPeerId.trim() : void 0;
+        room.events.push({
+          seq: room.seq,
+          fromPeerId: peerId,
+          fromRole: peer.role,
+          toPeerId,
+          type,
+          payload: req.body?.payload ?? null,
+          atMs: nowMs
+        });
+        if (room.events.length > 300) room.events = room.events.slice(-250);
+      }
+      res.json({ ok: true, seq: room.seq });
+    };
+    const handleRtcPoll = (roomKey, req, res, sessionStatus) => {
+      const nowMs = Date.now();
+      pruneRtcRooms(nowMs);
+      const room = rtcRooms.get(roomKey);
+      if (!room) {
+        res.status(404).json({ code: "ROOM_NOT_FOUND", message: "Video room session expired. Please reconnect." });
+        return;
+      }
+      const peerId = String(req.query.peerId || "").trim();
+      const peerSecret = String(req.header("x-rtc-peer-secret") || req.query.peerSecret || "").trim();
+      const since = Math.max(0, Number(req.query.since) || 0);
+      const peer = room.peers.get(peerId);
+      if (!peer || peer.peerSecret !== peerSecret) {
+        res.status(403).json({ code: "INVALID_PEER", message: "Video room peer session invalid. Please reconnect." });
+        return;
+      }
+      peer.lastSeenMs = nowMs;
+      room.updatedMs = nowMs;
+      const events = room.events.filter(
+        (ev) => ev.seq > since && ev.fromPeerId !== peerId && (!ev.toPeerId || ev.toPeerId === peerId)
+      );
+      const peers = [...room.peers.values()].filter((p) => p.peerId !== peerId).map((p) => ({ peerId: p.peerId, role: p.role, displayName: p.displayName }));
+      const doctorOnline = [...room.peers.values()].some((p) => p.role === "doctor");
+      const patientOnline = [...room.peers.values()].some((p) => p.role === "patient");
+      res.json({
+        ok: true,
+        events,
+        peers,
+        doctorOnline,
+        patientOnline,
+        lastSeq: room.seq,
+        sessionStatus: sessionStatus || "in_consultation"
+      });
+    };
+    app.post("/api/v1/telemedicine/rtc/:teleconsultId/join", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const auth = authorizeRtcParticipant(
+        claims,
+        String(req.params.teleconsultId || "").trim(),
+        String(req.body?.hospitalId || "").trim() || void 0
+      );
+      if (!auth.ok) {
+        res.status(auth.status).json({ code: auth.code, message: auth.message });
+        return;
+      }
+      handleRtcJoin(auth.roomKey, auth.role, auth.displayName, res, auth.tc);
+    });
+    app.post("/api/v1/telemedicine/rtc/:teleconsultId/signal", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const auth = authorizeRtcParticipant(
+        claims,
+        String(req.params.teleconsultId || "").trim(),
+        String(req.body?.hospitalId || "").trim() || void 0
+      );
+      if (!auth.ok) {
+        res.status(auth.status).json({ code: auth.code, message: auth.message });
+        return;
+      }
+      handleRtcSignal(auth.roomKey, req, res);
+    });
+    app.get("/api/v1/telemedicine/rtc/:teleconsultId/poll", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const auth = authorizeRtcParticipant(
+        claims,
+        String(req.params.teleconsultId || "").trim(),
+        String(req.query.hospitalId || "").trim() || void 0
+      );
+      if (!auth.ok) {
+        res.status(auth.status).json({ code: auth.code, message: auth.message });
+        return;
+      }
+      handleRtcPoll(auth.roomKey, req, res, auth.tc.status);
+    });
+    app.post("/api/v1/patient/teleconsultations/book", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!claims.isPatientPortal) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Patient portal session required." });
+        return;
+      }
+      const patientId = String(req.body?.patientId || claims.patientId || "").trim();
+      const doctorId = String(req.body?.doctorId || "").trim();
+      const scheduledDate = String(req.body?.scheduledDate || "").trim();
+      const slotTime = String(req.body?.slotTime || "").trim();
+      const chiefComplaint = String(req.body?.chiefComplaint || "Video Teleconsultation from Portal").trim().slice(0, 300);
+      if (!patientId || !doctorId || !/^\d{4}-\d{2}-\d{2}$/.test(scheduledDate) || !/^\d{2}:\d{2}$/.test(slotTime)) {
+        res.status(400).json({ code: "INVALID_BOOKING", message: "Select a doctor, date, and valid time slot." });
+        return;
+      }
+      const selfPat = (serverDb.patients || []).find(
+        (p) => p.id === claims.patientId && p.tenantId === claims.tenantId && p.deletedAt === null && !p.mergedIntoPatientId
+      );
+      const targetPat = (serverDb.patients || []).find(
+        (p) => p.id === patientId && p.tenantId === claims.tenantId && p.deletedAt === null && !p.mergedIntoPatientId
+      );
+      const selfMob10 = normalizeIndianMobile(selfPat?.mobile || claims.patientMobile || "").mobile10;
+      if (!selfPat || !targetPat || targetPat.id !== selfPat.id && (!selfMob10 || normalizeIndianMobile(targetPat.mobile || "").mobile10 !== selfMob10)) {
+        res.status(403).json({ code: "FORBIDDEN", message: "You can only book appointments for your own linked family profiles." });
+        return;
+      }
+      if (targetPat.ageYears < 18) {
+        const hasConsent = Boolean(targetPat.guardianName?.trim()) && (serverDb.consents || []).some(
+          (c) => c.tenantId === claims.tenantId && c.patientId === targetPat.id && (c.consentType === "treatment" || c.consentType === "data_sharing") && c.status === "active" && c.deletedAt === null
+        );
+        if (!hasConsent) {
+          res.status(403).json({ code: "GUARDIAN_CONSENT_REQUIRED", message: "Active guardian consent is required for minor patients." });
+          return;
+        }
+      }
+      const sch = (serverDb.teleconsultSchedules || []).find(
+        (s) => s.tenantId === claims.tenantId && s.doctorId === doctorId && s.deletedAt === null && s.isActive
+      );
+      if (!sch) {
+        res.status(404).json({ code: "SCHEDULE_NOT_FOUND", message: "Selected doctor does not have an active online consultation schedule." });
+        return;
+      }
+      const existingConflict = (serverDb.teleconsultSessions || []).some(
+        (s) => s.tenantId === claims.tenantId && s.doctorId === doctorId && s.scheduledDate === scheduledDate && s.slotTime === slotTime && s.deletedAt === null && s.status !== "cancelled" && s.status !== "no_show"
+      );
+      if (existingConflict) {
+        res.status(409).json({ code: "SLOT_TAKEN", message: `Slot ${slotTime} on ${scheduledDate} is already booked. Please choose another slot.` });
+        return;
+      }
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const teleconsultId = `tele-${crypto4.randomBytes(6).toString("hex")}`;
+      const appointmentId = `apt-${crypto4.randomBytes(6).toString("hex")}`;
+      const roomCode = `TELE-${(sch.branchId || "HOSP").replace("br-", "").toUpperCase()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+      const appt = {
+        id: appointmentId,
+        tenantId: claims.tenantId,
+        hospitalId: sch.hospitalId,
+        branchId: sch.branchId,
+        patientId: targetPat.id,
+        patientName: targetPat.fullName,
+        patientUhid: targetPat.uhid,
+        doctorId: sch.doctorId,
+        doctorName: sch.doctorName,
+        departmentName: sch.departmentName,
+        appointmentDate: scheduledDate,
+        slotTime,
+        source: "portal",
+        visitType: "follow_up",
+        appointmentType: "teleconsultation",
+        status: "booked",
+        chiefComplaint,
+        bookedAt: ts,
+        createdAt: ts,
+        createdBy: claims.sub,
+        updatedAt: ts,
+        updatedBy: claims.sub,
+        version: 1,
+        deletedAt: null
+      };
+      const tc = {
+        id: teleconsultId,
+        tenantId: claims.tenantId,
+        hospitalId: sch.hospitalId,
+        branchId: sch.branchId,
+        appointmentId,
+        appointmentType: "teleconsultation",
+        roomCode,
+        patientId: targetPat.id,
+        patientName: targetPat.fullName,
+        patientUhid: targetPat.uhid,
+        patientAgeYears: targetPat.ageYears,
+        patientMobile: targetPat.mobile,
+        doctorId: sch.doctorId,
+        doctorName: sch.doctorName,
+        departmentName: sch.departmentName,
+        scheduledDate,
+        slotTime,
+        bookingSource: "portal",
+        chiefComplaint,
+        status: "booked",
+        serviceId: sch.teleconsultServiceId,
+        feePaise: sch.feePaise,
+        paymentStatus: sch.feePaise === 0 ? "paid" : "pending",
+        recordingEnabled: false,
+        patientRecordingConsent: false,
+        createdAt: ts,
+        createdBy: claims.sub,
+        updatedAt: ts,
+        updatedBy: claims.sub,
+        version: 1,
+        deletedAt: null
+      };
+      serverDb.appointments = [appt, ...serverDb.appointments || []];
+      serverDb.teleconsultSessions = [tc, ...serverDb.teleconsultSessions || []];
+      const doctorCfg = findDoctorMeetingConfig(sch.hospitalId, claims.tenantId, sch.doctorId, sch.branchId);
+      if (!doctorCfg) {
+        provisionUniqueJitsiRoomForSession({
+          hospitalId: sch.hospitalId,
+          tenantId: claims.tenantId,
+          tc,
+          appt,
+          origin: getOriginForLinks(req)
+        });
+      } else {
+        tc.videoProvider = "google_meet_manual";
+        tc.doctorMeetingConfigId = doctorCfg.id;
+        tc.meetingRoomStatus = doctorCfg.isActive ? "waiting_for_doctor" : "disabled";
+        persistServerState("patient-teleconsult-book", /* @__PURE__ */ new Set([claims.tenantId]), false);
+      }
+      appendServerAudit(
+        { userId: claims.sub, userName: targetPat.fullName, actorRole: "patient", tenantId: claims.tenantId, hospitalId: sch.hospitalId, branchId: sch.branchId },
+        "create",
+        "telemedicine",
+        tc.id,
+        `Patient booked teleconsultation ${tc.roomCode} with ${sch.doctorName} (${scheduledDate} ${slotTime})`
+      );
+      res.status(201).json({ ok: true, teleconsult: tc, appointment: appt });
+    });
     app.post("/api/v1/integrations/google/create-meet", async (req, res) => {
       const claims = requireAuth(req, res);
       if (!claims) return;
@@ -13733,7 +14198,7 @@ async function createApiApp() {
       const forceRegenerate = Boolean(req.body?.forceRegenerate);
       const rec = serverIntegrations[hospitalId]?.google;
       const tc = teleconsultId ? (serverDb.teleconsultSessions || []).find(
-        (t) => t.id === teleconsultId && t.tenantId === access.tenantId
+        (t) => t.tenantId === access.tenantId && t.deletedAt === null && (t.id === teleconsultId || t.appointmentId === teleconsultId)
       ) : void 0;
       if (tc && tc.hospitalId !== hospitalId) {
         res.status(403).json({
@@ -14326,7 +14791,19 @@ async function createApiApp() {
         });
         return;
       }
-      const meetingUrl = decryptMeetingUrl(tok.encryptedMeetingUrl, getOtpHashSecret());
+      let meetingUrl = decryptMeetingUrl(tok.encryptedMeetingUrl, getOtpHashSecret());
+      if (!meetingUrl && access.tc?.meetingUrl && /^https:\/\//i.test(access.tc.meetingUrl)) {
+        const candidateUrl = access.tc.meetingUrl.trim();
+        const isGoogleMeetUrl = /^https:\/\/meet\.google\.com\//i.test(candidateUrl);
+        if (!isGoogleMeetUrl || tok.provider !== "google_meet_manual") {
+          meetingUrl = candidateUrl;
+          const reencrypted = encryptMeetingUrl(candidateUrl, getOtpHashSecret());
+          tok.encryptedMeetingUrl = reencrypted;
+          access.tc.meetingUrlEncrypted = reencrypted;
+          console.warn("[teleconsult-consent] Recovered non-manual room URL encryption after key rotation");
+          persistServerState("video-meeting-reencrypt", /* @__PURE__ */ new Set([tok.tenantId]), false);
+        }
+      }
       if (!meetingUrl) {
         res.status(500).json({ code: "MEETING_UNAVAILABLE", message: "Unable to unlock the consultation room. Please ask the doctor to regenerate the link." });
         return;
@@ -14346,6 +14823,56 @@ async function createApiApp() {
         meetingUrl,
         recordingDisabledByDefault: true
       });
+    });
+    const authorizePublicRtcToken = (rawToken) => {
+      const found = resolveConsultJoinToken(rawToken);
+      if (!found) {
+        return { ok: false, status: 404, code: "INVALID_JOIN_TOKEN", message: "Consultation join link is invalid or not found." };
+      }
+      const { tok } = found;
+      const access = evaluateConsultJoinAccess(tok);
+      if (!access.ok) {
+        return { ok: false, status: access.status, code: access.code, message: access.message };
+      }
+      if (!tok.consentAcceptedAt) {
+        return {
+          ok: false,
+          status: 403,
+          code: "CONSENT_REQUIRED",
+          message: "Please accept the informed consent before joining the video consultation."
+        };
+      }
+      return {
+        ok: true,
+        roomKey: `${tok.tenantId}:${tok.teleconsultId}`,
+        tok,
+        tc: access.tc
+      };
+    };
+    app.post("/api/v1/public/consult/join/:token/rtc/join", (req, res) => {
+      const auth = authorizePublicRtcToken(String(req.params.token || ""));
+      if (!auth.ok) {
+        res.status(auth.status).json({ code: auth.code, message: auth.message });
+        return;
+      }
+      const displayName = String(req.body?.displayName || auth.tok.patientName || "Patient").trim().slice(0, 60) || "Patient";
+      handleRtcJoin(auth.roomKey, "patient", displayName, res, auth.tc);
+    });
+    app.post("/api/v1/public/consult/join/:token/rtc/signal", (req, res) => {
+      const auth = authorizePublicRtcToken(String(req.params.token || ""));
+      if (!auth.ok) {
+        res.status(auth.status).json({ code: auth.code, message: auth.message });
+        return;
+      }
+      handleRtcSignal(auth.roomKey, req, res);
+    });
+    app.get("/api/v1/public/consult/join/:token/rtc/poll", (req, res) => {
+      const auth = authorizePublicRtcToken(String(req.params.token || ""));
+      if (!auth.ok) {
+        res.status(auth.status).json({ code: auth.code, message: auth.message });
+        return;
+      }
+      handleRtcPoll(auth.roomKey, req, res, auth.tc?.status);
     });
     app.post("/api/v1/telemedicine/whatsapp-share-event", (req, res) => {
       const claims = requireAuth(req, res);

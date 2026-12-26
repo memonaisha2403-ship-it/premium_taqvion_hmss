@@ -697,6 +697,8 @@ export function DoctorHomePage() {
         counterpartyName={meetModal?.patientName || 'Patient'}
         departmentName={meetModal?.departmentName}
         appointmentId={meetModal?.appointmentId || ''}
+        teleconsultId={meetModal?.teleconsultId}
+        hospitalId={session.hospitalId}
         roomCode={meetModal?.roomCode}
         scheduledDate={meetModal?.scheduledDate}
         slotTime={meetModal?.slotTime}

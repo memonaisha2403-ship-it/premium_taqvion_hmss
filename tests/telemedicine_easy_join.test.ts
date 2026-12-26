@@ -375,6 +375,95 @@ test('Integration: Default Jitsi auto-provisioning, same room for doctor & patie
     );
     assert.equal(completedRes.status, 410);
     assert.equal(completedRes.data.state, 'closed');
+
+    // 9. Regression: meetings/resolve accepts appointmentId passed as teleconsultId
+    const resolveByApt = await reqJson(
+      '/api/v1/telemedicine/meetings/resolve',
+      'POST',
+      { hospitalId, teleconsultId: 'appt-ej-1' },
+      docA.token
+    );
+    assert.equal(resolveByApt.status, 200, `Expected 200 resolving by appointmentId, got ${resolveByApt.status}: ${JSON.stringify(resolveByApt.data)}`);
+    assert.equal(String(resolveByApt.data.meetingUrl || ''), roomUrl1);
+
+    // 10. Built-in zero-login WebRTC signaling: consent gate, peer handshake, and peerSecret enforcement
+    const rtcUnconsented = await reqJson(`/api/v1/public/consult/join/${joinTok2}/rtc/join`, 'POST', {
+      displayName: 'Bharat Patient',
+    });
+    assert.equal(rtcUnconsented.status, 403);
+    assert.equal(rtcUnconsented.data.code, 'CONSENT_REQUIRED');
+
+    const patRtcJoin = await reqJson(`/api/v1/public/consult/join/${joinTok1}/rtc/join`, 'POST', {
+      displayName: 'Asha Patient',
+    });
+    assert.equal(patRtcJoin.status, 200, `Patient RTC join failed: ${JSON.stringify(patRtcJoin.data)}`);
+    const patPeerId = String(patRtcJoin.data.peerId);
+    const patPeerSecret = String(patRtcJoin.data.peerSecret);
+
+    const docRtcJoin = await reqJson(
+      '/api/v1/telemedicine/rtc/tc-ej-1/join',
+      'POST',
+      { hospitalId },
+      docA.token
+    );
+    assert.equal(docRtcJoin.status, 200, `Doctor RTC join failed: ${JSON.stringify(docRtcJoin.data)}`);
+    const docPeerId = String(docRtcJoin.data.peerId);
+    const docPeerSecret = String(docRtcJoin.data.peerSecret);
+    const docSees = (docRtcJoin.data.peers as { peerId: string; role: string }[]) || [];
+    assert.ok(docSees.some((p) => p.peerId === patPeerId && p.role === 'patient'), 'Doctor must see waiting patient in RTC room');
+
+    // Offer from doctor -> patient receives via poll
+    const offerRes = await reqJson(
+      '/api/v1/telemedicine/rtc/tc-ej-1/signal',
+      'POST',
+      { hospitalId, peerId: docPeerId, peerSecret: docPeerSecret, toPeerId: patPeerId, type: 'offer', payload: { sdp: 'v=0', type: 'offer' } },
+      docA.token
+    );
+    assert.equal(offerRes.status, 200);
+
+    const patPollRes = await fetch(
+      `${baseUrl}/api/v1/public/consult/join/${joinTok1}/rtc/poll?peerId=${encodeURIComponent(patPeerId)}&since=0`,
+      { headers: { 'X-Rtc-Peer-Secret': patPeerSecret } }
+    );
+    const patPollData = (await patPollRes.json()) as { events: { type: string; fromPeerId: string }[]; doctorOnline: boolean };
+    assert.equal(patPollRes.status, 200);
+    assert.equal(patPollData.doctorOnline, true);
+    assert.ok(patPollData.events.some((ev) => ev.type === 'offer' && ev.fromPeerId === docPeerId));
+
+    // Spoofed peerSecret MUST be rejected with 403
+    const spoofPollRes = await fetch(
+      `${baseUrl}/api/v1/public/consult/join/${joinTok1}/rtc/poll?peerId=${encodeURIComponent(patPeerId)}&since=0`,
+      { headers: { 'X-Rtc-Peer-Secret': 'wrong-secret' } }
+    );
+    assert.equal(spoofPollRes.status, 403);
+
+    // Closed session RTC join MUST be rejected with 410
+    const closedRtc = await reqJson(
+      '/api/v1/telemedicine/rtc/tc-ej-cancelled/join',
+      'POST',
+      { hospitalId },
+      docA.token
+    );
+    assert.equal(closedRtc.status, 410);
+
+    // 11. Regression: non-manual room consent unlock & reuse recover cleanly after key rotation (never 500 MEETING_UNAVAILABLE)
+    process.env.OTP_HASH_SECRET = 'rotated-secret-key-for-regression-test-32b!';
+    const consentAfterRotate = await reqJson(`/api/v1/public/consult/join/${joinTok1}/consent`, 'POST', {
+      consentAccepted: true,
+      viewerName: 'Asha Patient',
+    });
+    assert.equal(consentAfterRotate.status, 200, `Consent after key rotation failed: ${JSON.stringify(consentAfterRotate.data)}`);
+    assert.equal(String(consentAfterRotate.data.meetingUrl || ''), roomUrl1);
+
+    const resolveAfterRotate = await reqJson(
+      '/api/v1/telemedicine/meetings/resolve',
+      'POST',
+      { hospitalId, teleconsultId: 'tc-ej-1' },
+      docA.token
+    );
+    assert.equal(resolveAfterRotate.status, 200);
+    assert.equal(String(resolveAfterRotate.data.meetingUrl || ''), roomUrl1);
+    assert.equal(String(resolveAfterRotate.data.consultJoinUrl || '').split('/').pop(), joinTok1);
   } finally {
     if (activeServer) {
       await new Promise<void>((resolve) => activeServer!.close(() => resolve()));

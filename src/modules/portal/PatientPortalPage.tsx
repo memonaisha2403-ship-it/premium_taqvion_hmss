@@ -222,7 +222,7 @@ export function PatientPortalPage() {
     }
   };
 
-  const handleBook = () => {
+  const handleBook = async () => {
     if (!activeDocId) return;
     try {
       if (visitMode === 'teleconsultation') {
@@ -230,23 +230,55 @@ export function PatientPortalPage() {
           pushToast({ variant: 'error', title: 'No teleconsultation slot available on selected date.' });
           return;
         }
-        const tc = api.telemedicine.bookTeleconsultation(session, {
-          patientId: dash.activePatient.id,
-          doctorId: activeDocId,
-          scheduledDate: aptDate,
-          slotTime: activeTeleSlot,
-          chiefComplaint: complaint || 'Video Teleconsultation from Portal',
-        });
+        let bookedRoomCode = '';
+        let bookedFeePaise = 0;
+        let bookedApptId = '';
+        let bookedTcId = '';
+        let bookedHospitalId = session.hospitalId;
+        let bookedBranchId = session.branchId;
+        let bookedDoctorName = '';
+        if (session.sessionToken) {
+          const out = await doctorMeetingLinksClient.bookPatientTeleconsultation({
+            patientId: dash.activePatient.id,
+            doctorId: activeDocId,
+            scheduledDate: aptDate,
+            slotTime: activeTeleSlot,
+            chiefComplaint: complaint || 'Video Teleconsultation from Portal',
+          });
+          bookedTcId = out.teleconsult.id;
+          bookedApptId = out.teleconsult.appointmentId;
+          bookedRoomCode = out.teleconsult.roomCode;
+          bookedFeePaise = out.teleconsult.feePaise;
+          bookedHospitalId = out.teleconsult.hospitalId;
+          bookedBranchId = out.teleconsult.branchId;
+          bookedDoctorName = out.teleconsult.doctorName;
+          await pullServerSnapshot(true).catch(() => false);
+        } else {
+          const tc = api.telemedicine.bookTeleconsultation(session, {
+            patientId: dash.activePatient.id,
+            doctorId: activeDocId,
+            scheduledDate: aptDate,
+            slotTime: activeTeleSlot,
+            chiefComplaint: complaint || 'Video Teleconsultation from Portal',
+          });
+          bookedTcId = tc.id;
+          bookedApptId = tc.appointmentId;
+          bookedRoomCode = tc.roomCode;
+          bookedFeePaise = tc.feePaise;
+          bookedHospitalId = tc.hospitalId;
+          bookedBranchId = tc.branchId;
+          bookedDoctorName = tc.doctorName;
+        }
         setComplaint('');
         void integrationsClient.notifyAppointmentEvent(session, {
           templateKey: 'appointment_confirmation',
-          hospitalId: tc.hospitalId,
-          branchId: tc.branchId,
-          appointmentId: tc.appointmentId,
-          teleconsultId: tc.id,
+          hospitalId: bookedHospitalId,
+          branchId: bookedBranchId,
+          appointmentId: bookedApptId,
+          teleconsultId: bookedTcId,
           patientName: dash.activePatient.fullName,
           patientPhone: dash.activePatient.mobile,
-          doctorName: tc.doctorName,
+          doctorName: bookedDoctorName,
           appointmentDate: aptDate,
           slotTime: activeTeleSlot,
           appointmentType: 'teleconsultation',
@@ -254,8 +286,8 @@ export function PatientPortalPage() {
         });
         pushToast({
           variant: 'success',
-          title: `Video Teleconsult Booked (${tc.roomCode})`,
-          message: `Complete pre-visit UPI payment (${formatINR(tc.feePaise)}) & consent before joining.`,
+          title: `Video Teleconsult Booked (${bookedRoomCode})`,
+          message: `Your online appointment is confirmed and ready to join (${formatINR(bookedFeePaise)}).`,
         });
       } else {
         const apt = api.patientPortal.bookAppointment(session, {
@@ -835,7 +867,7 @@ export function PatientPortalPage() {
                 onChange={(e) => setComplaint(e.target.value)}
               />
             </div>
-            <Button variant="primary" leftIcon={<CalendarPlus className="h-4 w-4" />} onClick={handleBook}>
+            <Button variant="primary" leftIcon={<CalendarPlus className="h-4 w-4" />} onClick={() => void handleBook()}>
               {visitMode === 'teleconsultation' ? 'Confirm Video Teleconsultation Booking' : 'Confirm Appointment Booking'}
             </Button>
           </div>
@@ -1293,6 +1325,8 @@ export function PatientPortalPage() {
         counterpartyName={videoModal?.doctorName || 'Doctor'}
         departmentName={videoModal?.departmentName}
         appointmentId={videoModal?.appointmentId || ''}
+        teleconsultId={videoModal?.teleconsultId}
+        hospitalId={session.hospitalId}
         roomCode={videoModal?.roomCode}
         scheduledDate={videoModal?.scheduledDate}
         slotTime={videoModal?.slotTime}
