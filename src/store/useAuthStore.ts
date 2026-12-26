@@ -23,6 +23,16 @@ interface AuthState {
   setupFounderAsync: (email: string, password: string) => Promise<SessionContext>;
   changePasswordAsync: (currentPassword: string, newPassword: string) => Promise<void>;
   loginPatientOtp: (mobile: string, otpCode: string) => SessionContext;
+  loginPatientPortalAsync: (params: {
+    hospitalId: string;
+    countryCode: string;
+    mobile: string;
+    uhid?: string;
+    dob?: string;
+  }) => Promise<
+    | { ok: true; message: string; session: SessionContext }
+    | { ok: false; code: string; message: string }
+  >;
   sendPatientOtpAsync: (mobile: string) => Promise<PatientOtpSendResponse>;
   resendPatientOtpAsync: (mobile: string) => Promise<PatientOtpSendResponse>;
   verifyPatientOtpAsync: (params: {
@@ -189,6 +199,25 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const session = api.patientPortal.verifyDemoOtpLogin(mobile, otpCode);
     set({ session });
     return session;
+  },
+
+  loginPatientPortalAsync: async (params) => {
+    const res = await patientOtpClient.loginRegisteredPatient(params);
+    if (!res.ok) {
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+    const session: SessionContext = {
+      ...res.data.session,
+      sessionToken: res.data.accessToken,
+    };
+    saveStoredSession(session);
+    await startAuthenticatedCloudSync(session.sessionToken, { forceOverwrite: true });
+    set({ session });
+    return {
+      ok: true,
+      message: res.data.message,
+      session,
+    };
   },
 
   sendPatientOtpAsync: async (mobile) => {

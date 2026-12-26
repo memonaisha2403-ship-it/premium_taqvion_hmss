@@ -159,7 +159,16 @@ export default function App() {
 
           {/* Standard Workspace Shell Routes */}
           <Route element={<ShellLayout />}>
-            <Route path="/" element={<HomeDashboard />} />
+            <Route
+              path="/"
+              element={
+                session.activeRoleCode === 'patient_portal' ? (
+                  <Navigate to="/portal" replace />
+                ) : (
+                  <HomeDashboard />
+                )
+              }
+            />
 
             {/* Step 2: Patients & OPD */}
             <Route

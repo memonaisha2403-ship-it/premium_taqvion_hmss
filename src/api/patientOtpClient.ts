@@ -196,8 +196,98 @@ export async function checkRegisteredPatientPortalAccess(params: {
   };
 }
 
+export interface PatientPortalLoginResponse {
+  ok: true;
+  accessToken: string;
+  expiresAt?: number;
+  message: string;
+  session: SessionContext;
+}
+
+export async function loginRegisteredPatientPortal(params: {
+  hospitalId: string;
+  countryCode: string;
+  mobile: string;
+  uhid?: string;
+  dob?: string;
+}): Promise<
+  | { ok: true; data: PatientPortalLoginResponse }
+  | { ok: false; status: number; error: PortalAccessCheckError }
+> {
+  const cleanCode = params.countryCode.replace(/\D+/g, '') || '91';
+  const cleanMobile = params.mobile.trim();
+  const payload: Record<string, string> = {
+    hospitalId: params.hospitalId.trim(),
+    countryCode: `+${cleanCode}`,
+    mobile: cleanMobile,
+  };
+  if (params.uhid?.trim()) payload.uhid = params.uhid.trim();
+  if (params.dob?.trim()) payload.dob = params.dob.trim();
+
+  let res: Response;
+  try {
+    res = await fetch('/api/v1/auth/patient/portal-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      error: {
+        code: 'NETWORK_ERROR',
+        message: 'Unable to reach the hospital server right now. Please try again or contact hospital reception.',
+      },
+    };
+  }
+
+  const parsed = await safeParseJson<{
+    ok?: boolean;
+    code?: string;
+    message?: string;
+    accessToken?: string;
+    expiresAt?: number;
+    session?: SessionContext;
+  }>(res);
+
+  if (!parsed.ok || !parsed.data) {
+    return {
+      ok: false,
+      status: res.status,
+      error: {
+        code: 'SERVER_ERROR',
+        message: 'Unable to sign in right now. Please try again or contact hospital reception.',
+      },
+    };
+  }
+
+  if (!res.ok || parsed.data.ok !== true || !parsed.data.session || !parsed.data.accessToken) {
+    return {
+      ok: false,
+      status: res.status,
+      error: {
+        code: parsed.data.code || 'PATIENT_NOT_REGISTERED',
+        message: parsed.data.message || 'Patient not registered with this hospital. Please contact hospital reception.',
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    data: {
+      ok: true,
+      accessToken: parsed.data.accessToken,
+      expiresAt: parsed.data.expiresAt,
+      message: parsed.data.message || 'Welcome to your Patient & Family Health Portal.',
+      session: parsed.data.session,
+    },
+  };
+}
+
 export const patientOtpClient = {
   checkPortalAccess: checkRegisteredPatientPortalAccess,
+  loginRegisteredPatient: loginRegisteredPatientPortal,
 
   async sendOtp(mobileRaw: string): Promise<PatientOtpSendResponse> {
     const mobile = normalizeIndianMobileClient(mobileRaw);

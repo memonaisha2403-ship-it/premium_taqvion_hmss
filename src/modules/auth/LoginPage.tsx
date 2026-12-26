@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
@@ -10,24 +10,15 @@ import {
   Lock,
   Mail,
   MapPin,
-  MessageCircle,
   Phone,
   ShieldCheck,
 } from 'lucide-react';
 import { api } from '../../api';
 import { integrationsClient, type PublicHospitalSummary } from '../../api/integrationsClient';
-import {
-  checkRegisteredPatientPortalAccess,
-  isValidIndianMobileClient,
-  normalizeIndianMobileClient,
-  type LimitedPatientPortalAccessResponse,
-  type PatientOtpProfileOption,
-} from '../../api/patientOtpClient';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import { Button, Input } from '../../components/ui';
 import { PWAInstallButton } from '../../components/layout/PWAInstallButton';
-import { LimitedPatientPortalView } from '../portal/LimitedPatientPortalView';
 
 const loginSchema = z.object({
   identifier: z.string().trim().min(3, 'Enter your work email or username'),
@@ -64,40 +55,24 @@ export function LoginPage() {
   const loginAsync = useAuthStore((s) => s.loginAsync);
   const demoLoginAsync = useAuthStore((s) => s.demoLoginAsync);
   const setupFounderAsync = useAuthStore((s) => s.setupFounderAsync);
-  const sendPatientOtpAsync = useAuthStore((s) => s.sendPatientOtpAsync);
-  const resendPatientOtpAsync = useAuthStore((s) => s.resendPatientOtpAsync);
-  const verifyPatientOtpAsync = useAuthStore((s) => s.verifyPatientOtpAsync);
-  const selectPatientProfileAsync = useAuthStore((s) => s.selectPatientProfileAsync);
+  const loginPatientPortalAsync = useAuthStore((s) => s.loginPatientPortalAsync);
   const pushToast = useToastStore((s) => s.push);
 
-  const [authMode, setAuthMode] = useState<'staff' | 'patient_portal' | 'patient_otp' | 'founder_setup'>('staff');
+  const [authMode, setAuthMode] = useState<'staff' | 'patient_portal' | 'founder_setup'>('staff');
   const [authError, setAuthError] = useState<string | null>(null);
   const [demoLoadingEmail, setDemoLoadingEmail] = useState<string | null>(null);
 
-  // Registered-patient-only limited portal access state (in-memory only, NO auth token, NO OTP)
+  // Registered patient non-OTP sign-in state (requires hospital + registered mobile + UHID or Date of Birth)
   const [publicHospitals, setPublicHospitals] = useState<PublicHospitalSummary[]>([]);
   const [portalHospitalId, setPortalHospitalId] = useState('');
   const [portalCountryCode, setPortalCountryCode] = useState('+91');
   const [portalMobile, setPortalMobile] = useState('');
+  const [verifyMethod, setVerifyMethod] = useState<'uhid' | 'dob'>('uhid');
+  const [portalUhid, setPortalUhid] = useState('');
+  const [portalDob, setPortalDob] = useState('');
   const [portalChecking, setPortalChecking] = useState(false);
   const [portalDenied, setPortalDenied] = useState<{ title: string; message: string; detail: string } | null>(null);
   const [showReceptionContact, setShowReceptionContact] = useState(false);
-  const [limitedPortalData, setLimitedPortalData] = useState<LimitedPatientPortalAccessResponse | null>(null);
-
-  // Restored Full Patient Portal OTP login state
-  const [otpMobile, setOtpMobile] = useState('');
-  const [otpDigits, setOtpDigits] = useState<string[]>(['', '', '', '', '', '']);
-  const [otpChallengeId, setOtpChallengeId] = useState<string | null>(null);
-  const [otpStep, setOtpStep] = useState<'mobile' | 'verify' | 'select_profile'>('mobile');
-  const [otpInfoMessage, setOtpInfoMessage] = useState<string | null>(null);
-  const [otpSending, setOtpSending] = useState(false);
-  const [otpVerifying, setOtpVerifying] = useState(false);
-  const [otpResendSeconds, setOtpResendSeconds] = useState(0);
-  const [otpExpirySeconds, setOtpExpirySeconds] = useState(0);
-  const [otpSelectionToken, setOtpSelectionToken] = useState<string | null>(null);
-  const [otpProfiles, setOtpProfiles] = useState<PatientOtpProfileOption[]>([]);
-  const [otpSelectingPatientId, setOtpSelectingPatientId] = useState<string | null>(null);
-  const otpInputRefs = useRef<Array<HTMLInputElement | null>>([]);
 
   // First-run founder setup status
   const [founderStatus, setFounderStatus] = useState<FounderStatus | null>(null);
@@ -110,16 +85,6 @@ export function LoginPage() {
   const [founderLabelEmail, setFounderLabelEmail] = useState('taqvion91@gmail.com');
   const [backendOffline, setBackendOffline] = useState(false);
   const [backendDiagnostic, setBackendDiagnostic] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (otpStep !== 'verify') return;
-    if (otpResendSeconds <= 0 && otpExpirySeconds <= 0) return;
-    const timer = window.setInterval(() => {
-      setOtpResendSeconds((prev) => (prev > 0 ? prev - 1 : 0));
-      setOtpExpirySeconds((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [otpStep, otpResendSeconds > 0, otpExpirySeconds > 0]);
 
   useEffect(() => {
     let active = true;
@@ -315,257 +280,56 @@ export function LoginPage() {
       return;
     }
 
+    if (verifyMethod === 'uhid' && !portalUhid.trim()) {
+      setAuthError('Please enter your hospital UHID to verify your identity.');
+      return;
+    }
+    if (verifyMethod === 'dob' && !portalDob.trim()) {
+      setAuthError('Please enter your Date of Birth to verify your identity.');
+      return;
+    }
+
     setPortalChecking(true);
     try {
-      const result = await checkRegisteredPatientPortalAccess({
+      const result = await loginPatientPortalAsync({
         hospitalId: portalHospitalId,
         countryCode: portalCountryCode,
         mobile: portalMobile,
+        uhid: verifyMethod === 'uhid' ? portalUhid.trim() : undefined,
+        dob: verifyMethod === 'dob' ? portalDob.trim() : undefined,
       });
 
       if (!result.ok) {
-        if (result.error.code === 'PATIENT_NOT_REGISTERED') {
+        if (result.code === 'PATIENT_NOT_REGISTERED') {
           setPortalDenied({
             title: 'PATIENT NOT REGISTERED',
-            message: 'Patient Not Registered. Please contact your hospital reception.',
+            message: 'Patient not registered with this hospital. Please contact hospital reception.',
             detail:
-              'This mobile number is not eligible for Patient Portal access at this hospital. Please contact hospital reception for registration assistance.',
+              'This mobile number is not registered at this hospital. Please contact hospital reception for registration assistance.',
           });
           return;
         }
-        setAuthError(result.error.message);
+        if (result.code === 'UHID_REQUIRED') {
+          setVerifyMethod('uhid');
+        }
+        setAuthError(result.message);
         return;
       }
 
-      // Hold limited portal state strictly in memory — NO auth token or localStorage session created.
-      setLimitedPortalData(result.data);
+      pushToast({
+        variant: 'success',
+        title: 'Signed in to Patient Portal',
+        message: result.message,
+      });
     } finally {
       setPortalChecking(false);
     }
   };
 
-  // Restored OTP login handlers (for Full Patient Portal with records, queue, bills, Rx)
-  const resetPatientOtpFlow = () => {
-    setOtpStep('mobile');
-    setOtpDigits(['', '', '', '', '', '']);
-    setOtpChallengeId(null);
-    setOtpInfoMessage(null);
-    setOtpResendSeconds(0);
-    setOtpExpirySeconds(0);
-    setOtpSelectionToken(null);
-    setOtpProfiles([]);
-    setOtpSelectingPatientId(null);
-    setAuthError(null);
-  };
-
-  const handleRequestOtp = async () => {
-    if (otpSending) return;
-    setAuthError(null);
-    setOtpInfoMessage(null);
-    const mobile = normalizeIndianMobileClient(otpMobile);
-    if (!isValidIndianMobileClient(mobile)) {
-      setAuthError('Please enter a valid 10-digit Indian mobile number.');
-      return;
-    }
-    setOtpSending(true);
-    try {
-      const res = await sendPatientOtpAsync(mobile);
-      setOtpMobile(mobile);
-      setOtpChallengeId(res.challengeId ?? null);
-      setOtpDigits(['', '', '', '', '', '']);
-      setOtpInfoMessage(res.message || 'Your verification code has been sent to your registered WhatsApp number.');
-      setOtpResendSeconds(res.resendCooldownSeconds ?? 60);
-      setOtpExpirySeconds(res.expiresInSeconds ?? 300);
-      setOtpStep('verify');
-      window.setTimeout(() => otpInputRefs.current[0]?.focus(), 30);
-    } catch (err) {
-      setAuthError(
-        err instanceof Error
-          ? err.message
-          : 'Verification code service is not configured right now. You can use the Patient Portal tab with your registered mobile number instead.'
-      );
-    } finally {
-      setOtpSending(false);
-    }
-  };
-
-  const handleResendOtp = async () => {
-    if (otpSending || otpResendSeconds > 0) return;
-    setAuthError(null);
-    setOtpInfoMessage(null);
-    const mobile = normalizeIndianMobileClient(otpMobile);
-    if (!isValidIndianMobileClient(mobile)) {
-      setAuthError('Please enter a valid 10-digit Indian mobile number.');
-      return;
-    }
-    setOtpSending(true);
-    try {
-      const res = await resendPatientOtpAsync(mobile);
-      setOtpChallengeId(res.challengeId ?? null);
-      setOtpDigits(['', '', '', '', '', '']);
-      setOtpInfoMessage(res.message || 'Your verification code has been sent to your registered WhatsApp number.');
-      setOtpResendSeconds(res.resendCooldownSeconds ?? 60);
-      setOtpExpirySeconds(res.expiresInSeconds ?? 300);
-      window.setTimeout(() => otpInputRefs.current[0]?.focus(), 30);
-    } catch (err) {
-      setAuthError(
-        err instanceof Error
-          ? err.message
-          : 'Verification code service is not configured right now. You can use the Patient Portal tab with your registered mobile number instead.'
-      );
-    } finally {
-      setOtpSending(false);
-    }
-  };
-
-  const handleOtpDigitChange = (index: number, raw: string) => {
-    const digitsOnly = raw.replace(/\D/g, '');
-    if (!digitsOnly) {
-      setOtpDigits((prev) => {
-        const next = [...prev];
-        next[index] = '';
-        return next;
-      });
-      return;
-    }
-    setAuthError(null);
-    if (digitsOnly.length > 1) {
-      const pasted = digitsOnly.slice(0, 6).split('');
-      setOtpDigits((prev) => {
-        const next = [...prev];
-        for (let i = 0; i < 6; i += 1) next[i] = pasted[i] ?? '';
-        return next;
-      });
-      const focusIdx = Math.min(pasted.length, 5);
-      window.setTimeout(() => otpInputRefs.current[focusIdx]?.focus(), 0);
-      return;
-    }
-    setOtpDigits((prev) => {
-      const next = [...prev];
-      next[index] = digitsOnly;
-      return next;
-    });
-    if (index < 5) otpInputRefs.current[index + 1]?.focus();
-  };
-
-  const handleOtpKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Backspace' && !otpDigits[index] && index > 0) {
-      otpInputRefs.current[index - 1]?.focus();
-    } else if (e.key === 'ArrowLeft' && index > 0) {
-      e.preventDefault();
-      otpInputRefs.current[index - 1]?.focus();
-    } else if (e.key === 'ArrowRight' && index < 5) {
-      e.preventDefault();
-      otpInputRefs.current[index + 1]?.focus();
-    } else if (e.key === 'Enter' && otpDigits.join('').length === 6) {
-      e.preventDefault();
-      void handleVerifyOtp();
-    }
-  };
-
-  const handleOtpPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
-    const text = e.clipboardData.getData('text').replace(/\D/g, '').slice(0, 6);
-    if (!text) return;
-    e.preventDefault();
-    setAuthError(null);
-    setOtpDigits(Array.from({ length: 6 }, (_, i) => text[i] ?? ''));
-    const focusIdx = Math.min(text.length, 5);
-    window.setTimeout(() => otpInputRefs.current[focusIdx]?.focus(), 0);
-  };
-
-  const handleVerifyOtp = async () => {
-    if (otpVerifying) return;
-    setAuthError(null);
-    const code = otpDigits.join('');
-    if (!/^\d{6}$/.test(code)) {
-      setAuthError('The OTP entered is incorrect.');
-      return;
-    }
-    setOtpVerifying(true);
-    try {
-      const result = await verifyPatientOtpAsync({
-        mobile: normalizeIndianMobileClient(otpMobile),
-        otp: code,
-        challengeId: otpChallengeId ?? undefined,
-      });
-      if (result.requiresSelection) {
-        setOtpSelectionToken(result.selectionToken);
-        setOtpProfiles(result.profiles);
-        setOtpInfoMessage(result.message);
-        setOtpStep('select_profile');
-        return;
-      }
-      pushToast({
-        variant: 'success',
-        title: `Welcome, ${result.session.userName}`,
-        message: result.message || 'Verification successful. Opening your Patient Portal.',
-      });
-    } catch (err) {
-      setAuthError(
-        err instanceof Error ? err.message : 'The OTP entered is incorrect. Please try again.'
-      );
-    } finally {
-      setOtpVerifying(false);
-    }
-  };
-
-  const handleSelectPatientProfile = async (patientId: string) => {
-    if (!otpSelectionToken || otpSelectingPatientId) return;
-    setAuthError(null);
-    setOtpSelectingPatientId(patientId);
-    try {
-      const result = await selectPatientProfileAsync({
-        selectionToken: otpSelectionToken,
-        patientId,
-      });
-      pushToast({
-        variant: 'success',
-        title: `Welcome, ${result.session.userName}`,
-        message: result.message || 'Verification successful. Opening your Patient Portal.',
-      });
-    } catch (err) {
-      setAuthError(
-        err instanceof Error
-          ? err.message
-          : 'Your verification session has expired. Please request a new OTP.'
-      );
-      resetPatientOtpFlow();
-    } finally {
-      setOtpSelectingPatientId(null);
-    }
-  };
-
-  const formatMmSs = (seconds: number) => {
-    const mins = Math.floor(seconds / 60);
-    const secs = seconds % 60;
-    return `${mins}:${secs.toString().padStart(2, '0')}`;
-  };
-
-  if (limitedPortalData) {
-    return (
-      <LimitedPatientPortalView
-        portalData={limitedPortalData}
-        onExit={() => {
-          setLimitedPortalData(null);
-          setPortalDenied(null);
-          setShowReceptionContact(false);
-          setAuthError(null);
-        }}
-        onOpenOtpLogin={() => {
-          setLimitedPortalData(null);
-          setPortalDenied(null);
-          setShowReceptionContact(false);
-          setAuthError(null);
-          setAuthMode('patient_otp');
-        }}
-      />
-    );
-  }
-
   return (
     <div className="min-h-screen bg-[#F5F7FA] flex flex-col justify-center items-center py-8 px-4 sm:px-6 lg:px-8">
       <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left: Login / Registered Patient Portal / Full Patient OTP card */}
+        {/* Left: Staff / Doctor or Registered Patient Portal Sign-In card */}
         <div className="lg:col-span-5 w-full rounded-xl border border-slate-200 bg-white p-6 sm:p-8 shadow-sm">
           <div className="flex items-center gap-3 mb-6">
             <svg className="h-10 w-10 shrink-0" viewBox="0 0 64 64" fill="none" aria-hidden="true">
@@ -587,7 +351,7 @@ export function LoginPage() {
                 setPortalDenied(null);
                 setShowReceptionContact(false);
               }}
-              className={`flex-1 rounded-md py-1.5 text-[11px] font-bold cursor-pointer transition-colors ${
+              className={`flex-1 rounded-md py-1.5 text-xs font-bold cursor-pointer transition-colors ${
                 authMode === 'staff' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
               }`}
             >
@@ -601,25 +365,11 @@ export function LoginPage() {
                 setPortalDenied(null);
                 setShowReceptionContact(false);
               }}
-              className={`flex-1 rounded-md py-1.5 text-[11px] font-bold cursor-pointer transition-colors ${
+              className={`flex-1 rounded-md py-1.5 text-xs font-bold cursor-pointer transition-colors ${
                 authMode === 'patient_portal' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
               }`}
             >
               Patient Portal
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setAuthMode('patient_otp');
-                setAuthError(null);
-                setPortalDenied(null);
-                setShowReceptionContact(false);
-              }}
-              className={`flex-1 rounded-md py-1.5 text-[11px] font-bold cursor-pointer transition-colors ${
-                authMode === 'patient_otp' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
-              }`}
-            >
-              Full Portal (OTP)
             </button>
           </div>
 
@@ -635,18 +385,14 @@ export function LoginPage() {
               ? 'Sign in to your workspace'
               : authMode === 'founder_setup'
                 ? 'First-Time Founder Security Setup'
-                : authMode === 'patient_otp'
-                  ? 'Full Patient Portal (OTP Verification)'
-                  : 'Patient Portal'}
+                : 'Patient & Family Health Portal'}
           </h2>
           <p className="mt-1 text-xs text-slate-600">
             {authMode === 'staff'
               ? 'Enter your authorized email or username and password. Data syncs securely across all your devices.'
               : authMode === 'founder_setup'
                 ? `No initial founder password is configured on the server yet. Set a strong password (min 10 characters) for ${founderStatus?.founderEmail}. This setup locks immediately after completion.`
-                : authMode === 'patient_otp'
-                  ? 'Verify your registered mobile number with OTP to view Live Queue, Appointments, Reports, Prescriptions, Bills & Family Profiles.'
-                  : 'Enter the mobile number registered with the hospital.'}
+                : 'Registered patients can sign in with their hospital mobile number and UHID or Date of Birth. No OTP required.'}
           </p>
 
           {backendOffline && (
@@ -910,6 +656,70 @@ export function LoginPage() {
                     </div>
                   </div>
 
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <span className="block text-xs font-semibold text-slate-700">
+                        Verify Identity
+                      </span>
+                      <div className="flex rounded-md bg-slate-100 p-0.5 text-[11px] font-semibold">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAuthError(null);
+                            setVerifyMethod('uhid');
+                          }}
+                          className={`px-2 py-0.5 rounded cursor-pointer ${
+                            verifyMethod === 'uhid' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
+                          }`}
+                        >
+                          UHID
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAuthError(null);
+                            setVerifyMethod('dob');
+                          }}
+                          className={`px-2 py-0.5 rounded cursor-pointer ${
+                            verifyMethod === 'dob' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
+                          }`}
+                        >
+                          Date of Birth
+                        </button>
+                      </div>
+                    </div>
+
+                    {verifyMethod === 'uhid' ? (
+                      <input
+                        id="patient-portal-uhid"
+                        type="text"
+                        autoComplete="off"
+                        value={portalUhid}
+                        onChange={(e) => {
+                          setAuthError(null);
+                          setPortalUhid(e.target.value);
+                        }}
+                        placeholder="e.g. AHM/2026-27/00001"
+                        aria-label="Hospital UHID"
+                        className="hms-focus h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 placeholder:text-slate-400"
+                        required
+                      />
+                    ) : (
+                      <input
+                        id="patient-portal-dob"
+                        type="date"
+                        value={portalDob}
+                        onChange={(e) => {
+                          setAuthError(null);
+                          setPortalDob(e.target.value);
+                        }}
+                        aria-label="Date of Birth"
+                        className="hms-focus h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900"
+                        required
+                      />
+                    )}
+                  </div>
+
                   <Button
                     type="submit"
                     variant="primary"
@@ -917,203 +727,13 @@ export function LoginPage() {
                     isLoading={portalChecking}
                     disabled={portalChecking}
                   >
-                    {portalChecking ? 'Checking registration...' : 'OPEN PATIENT PORTAL'}
+                    {portalChecking ? 'Verifying patient record...' : 'OPEN PATIENT PORTAL'}
                   </Button>
 
                   <p className="text-[11px] text-slate-500 leading-relaxed">
-                    Only patients registered by the hospital, doctor or reception can access this portal. No OTP or password is required for this limited portal view.
+                    Only patients registered by the hospital, doctor, or reception can access the portal. Both your registered mobile number and UHID or Date of Birth are verified to protect your medical records.
                   </p>
                 </form>
-              )}
-            </div>
-          )}
-
-          {authMode === 'patient_otp' && (
-            <div className="mt-5 space-y-4">
-              {otpStep === 'mobile' && (
-                <form
-                  className="space-y-4"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void handleRequestOtp();
-                  }}
-                >
-                  <div>
-                    <label
-                      htmlFor="patient-otp-mobile"
-                      className="block text-xs font-semibold text-slate-700 mb-1.5"
-                    >
-                      10-Digit Registered Mobile Number
-                    </label>
-                    <div className="flex rounded-lg border border-slate-300 bg-white overflow-hidden focus-within:border-[#020B2D] focus-within:ring-2 focus-within:ring-[#12D9FF]/30 transition-shadow">
-                      <span
-                        className="inline-flex items-center px-3 bg-slate-50 border-r border-slate-200 text-xs font-semibold text-slate-700 select-none"
-                        aria-hidden="true"
-                      >
-                        +91
-                      </span>
-                      <input
-                        id="patient-otp-mobile"
-                        type="tel"
-                        inputMode="numeric"
-                        autoComplete="tel-national"
-                        maxLength={10}
-                        value={otpMobile}
-                        onChange={(e) => {
-                          setAuthError(null);
-                          setOtpMobile(normalizeIndianMobileClient(e.target.value));
-                        }}
-                        placeholder="Enter 10-digit mobile number"
-                        className="w-full px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none"
-                        aria-label="10-digit registered Indian mobile number"
-                        required
-                      />
-                    </div>
-                  </div>
-                  <Button
-                    type="submit"
-                    variant="primary"
-                    className="w-full"
-                    isLoading={otpSending}
-                    disabled={otpSending}
-                    leftIcon={!otpSending ? <MessageCircle className="h-4 w-4" /> : undefined}
-                  >
-                    {otpSending ? 'Sending OTP...' : 'Send OTP on WhatsApp'}
-                  </Button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAuthError(null);
-                      setAuthMode('patient_portal');
-                    }}
-                    className="w-full text-center text-[11px] font-semibold text-[#020B2D] underline hover:text-cyan-700 cursor-pointer"
-                  >
-                    No OTP configured? Open Patient Portal with registered mobile →
-                  </button>
-                </form>
-              )}
-
-              {otpStep === 'verify' && (
-                <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-4">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="text-xs text-slate-700">
-                      {otpInfoMessage && (
-                        <p className="font-semibold text-emerald-800">{otpInfoMessage}</p>
-                      )}
-                      <p className="mt-1 text-slate-600">
-                        Number: <span className="font-mono font-semibold text-slate-900">+91 {otpMobile}</span>
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={resetPatientOtpFlow}
-                      className="shrink-0 text-[11px] font-semibold text-[#020B2D] underline hover:text-cyan-700 cursor-pointer"
-                    >
-                      Edit mobile
-                    </button>
-                  </div>
-
-                  <div>
-                    <span className="block text-xs font-semibold text-slate-700 mb-2">
-                      Enter 6-Digit Verification Code
-                    </span>
-                    <div
-                      className="grid grid-cols-6 gap-2"
-                      role="group"
-                      aria-label="6-digit verification code"
-                    >
-                      {otpDigits.map((digit, index) => (
-                        <input
-                          key={index}
-                          ref={(el) => {
-                            otpInputRefs.current[index] = el;
-                          }}
-                          type="text"
-                          inputMode="numeric"
-                          pattern="\d*"
-                          maxLength={6}
-                          autoComplete={index === 0 ? 'one-time-code' : 'off'}
-                          aria-label={`Digit ${index + 1} of 6`}
-                          value={digit}
-                          onChange={(e) => handleOtpDigitChange(index, e.target.value)}
-                          onKeyDown={(e) => handleOtpKeyDown(index, e)}
-                          onPaste={handleOtpPaste}
-                          className="h-11 w-full rounded-lg border border-slate-300 bg-white text-center text-base font-bold font-mono text-[#020B2D] focus:border-[#020B2D] focus:outline-none focus:ring-2 focus:ring-[#12D9FF]/40"
-                        />
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="flex items-center justify-between text-[11px] text-slate-600">
-                    <span>
-                      {otpExpirySeconds > 0
-                        ? `OTP expires in ${formatMmSs(otpExpirySeconds)}`
-                        : 'Your OTP has expired. Please request a new OTP.'}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => void handleResendOtp()}
-                      disabled={otpResendSeconds > 0 || otpSending}
-                      className={`font-semibold ${
-                        otpResendSeconds > 0 || otpSending
-                          ? 'text-slate-400 cursor-not-allowed'
-                          : 'text-[#020B2D] underline hover:text-cyan-700 cursor-pointer'
-                      }`}
-                    >
-                      {otpResendSeconds > 0 ? `Resend OTP in ${otpResendSeconds}s` : 'Resend OTP'}
-                    </button>
-                  </div>
-
-                  <Button
-                    type="button"
-                    variant="primary"
-                    className="w-full"
-                    isLoading={otpVerifying}
-                    disabled={otpVerifying || otpDigits.join('').length !== 6}
-                    onClick={() => void handleVerifyOtp()}
-                  >
-                    {otpVerifying ? 'Verifying...' : 'Verify & Open Full Patient Portal'}
-                  </Button>
-                </div>
-              )}
-
-              {otpStep === 'select_profile' && (
-                <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-3">
-                  <div>
-                    <h3 className="text-xs font-bold text-[#020B2D]">Select Patient Profile</h3>
-                    <p className="mt-0.5 text-[11px] text-slate-600">
-                      {otpInfoMessage || 'Multiple patient profiles are registered with this mobile number.'}
-                    </p>
-                  </div>
-                  <div className="space-y-2">
-                    {otpProfiles.map((profile) => (
-                      <button
-                        key={profile.patientId}
-                        type="button"
-                        disabled={Boolean(otpSelectingPatientId)}
-                        onClick={() => void handleSelectPatientProfile(profile.patientId)}
-                        className="w-full text-left rounded-lg border border-slate-200 bg-white px-3 py-2.5 hover:border-[#020B2D] hover:bg-cyan-50/40 transition-colors cursor-pointer disabled:opacity-60"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-bold text-[#020B2D]">{profile.fullName}</span>
-                          <span className="text-[11px] font-medium text-slate-500">
-                            {profile.relationLabel} · {profile.ageYears}y
-                          </span>
-                        </div>
-                        <div className="mt-0.5 text-[11px] text-slate-600">
-                          UHID: <span className="font-mono">{profile.uhid}</span> · {profile.hospitalName}
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={resetPatientOtpFlow}
-                    className="w-full text-center text-[11px] font-semibold text-slate-600 underline hover:text-[#020B2D] cursor-pointer"
-                  >
-                    Use a different mobile number
-                  </button>
-                </div>
               )}
             </div>
           )}

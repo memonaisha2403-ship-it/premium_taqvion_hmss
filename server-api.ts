@@ -1147,8 +1147,8 @@ function extractAuthClaims(req: Request, allowQueryToken = false): AuthClaims | 
   if (!parsed || typeof parsed.sub !== 'string') return null;
   if (parsed.kind === 'guest_consult' || parsed.kind === 'patient_select') return null;
 
-  // Dedicated patient OTP sessions are validated against the live patient record (never elevated to staff/super_admin)
-  if (parsed.kind === 'patient_otp') {
+  // Dedicated patient portal sessions are validated against the live patient record (never elevated to staff/super_admin)
+  if (parsed.kind === 'patient_otp' || parsed.kind === 'patient_portal') {
     const patientId = typeof parsed.patientId === 'string' ? parsed.patientId : parsed.sub;
     const tenantId = String(parsed.tenantId || '');
     const hospitalId = String(parsed.hospitalId || '');
@@ -1158,7 +1158,10 @@ function extractAuthClaims(req: Request, allowQueryToken = false): AuthClaims | 
         p.tenantId === tenantId &&
         p.hospitalId === hospitalId &&
         p.deletedAt === null &&
-        !p.mergedIntoPatientId
+        !p.mergedIntoPatientId &&
+        (p as { isActive?: boolean }).isActive !== false &&
+        (p as { status?: string }).status !== 'blocked' &&
+        (p as { status?: string }).status !== 'inactive'
     );
     if (!livePatient) return null;
     return {
@@ -2512,7 +2515,7 @@ export async function createApiApp(): Promise<express.Express> {
         res.status(403).json({
           eligible: false,
           code: 'PATIENT_NOT_REGISTERED',
-          message: 'Patient Not Registered. Please contact your hospital reception.',
+          message: 'Patient not registered with this hospital. Please contact hospital reception.',
         });
         return;
       }
@@ -2587,7 +2590,10 @@ export async function createApiApp(): Promise<express.Express> {
       });
     });
 
-    const buildPatientPortalSessionPayload = (patient: HmsDatabase['patients'][number]) => {
+    const buildPatientPortalSessionPayload = (
+      patient: HmsDatabase['patients'][number],
+      kind: 'patient_portal' | 'patient_otp' = 'patient_otp'
+    ) => {
       const portalRole = (serverDb.roles || []).find(
         (r) => r.tenantId === patient.tenantId && r.code === 'patient_portal' && r.deletedAt === null
       );
@@ -2606,7 +2612,7 @@ export async function createApiApp(): Promise<express.Express> {
       const userEmail = linkedUser?.email ?? patient.email ?? `${patient.uhid}@portal.taqvion.in`;
       const subjectId = patient.id;
       const { token, exp } = signToken({
-        kind: 'patient_otp',
+        kind,
         sub: subjectId,
         patientId: patient.id,
         email: userEmail,
@@ -2648,6 +2654,191 @@ export async function createApiApp(): Promise<express.Express> {
       };
       return { token, exp, session };
     };
+
+    // Secure non-OTP registered patient login: requires hospitalId + exact registered mobile + verification factor (UHID or Date of Birth).
+    // Bare mobile numbers never unlock confidential patient records. Zero OTP, zero self-registration, zero PII leaked on failure.
+    app.post('/api/v1/auth/patient/portal-login', (req, res) => {
+      const nowMs = Date.now();
+      const ipKey = `portal-login-ip:${getClientIpKey(req)}`;
+      if (!checkPortalLookupRateLimit(ipKey, PORTAL_LOOKUP_IP_MAX, nowMs)) {
+        res.status(429).json({
+          ok: false,
+          code: 'TOO_MANY_ATTEMPTS',
+          message: 'Too many sign-in attempts. Please wait a minute and try again.',
+        });
+        return;
+      }
+
+      const hospitalId = String(req.body?.hospitalId || '').trim();
+      if (!hospitalId) {
+        res.status(400).json({
+          ok: false,
+          code: 'HOSPITAL_REQUIRED',
+          message: 'Please select your hospital to continue.',
+        });
+        return;
+      }
+
+      const normalized = normalizePortalMobileExact(req.body?.countryCode ?? '+91', req.body?.mobile);
+      if (!normalized.valid) {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_MOBILE',
+          message: normalized.message || 'Please enter a valid mobile number.',
+        });
+        return;
+      }
+
+      const mobileKey = `portal-login-mob:${hashIdentifier(`${hospitalId}:${normalized.e164}`, getOtpHashSecret())}`;
+      if (!checkPortalLookupRateLimit(mobileKey, PORTAL_LOOKUP_MOBILE_MAX, nowMs)) {
+        res.status(429).json({
+          ok: false,
+          code: 'TOO_MANY_ATTEMPTS',
+          message: 'Too many attempts for this mobile number. Please wait a minute and try again.',
+        });
+        return;
+      }
+
+      const rawUhid = String(req.body?.uhid || '').trim();
+      const rawDob = String(req.body?.dob || '').trim();
+      if (!rawUhid && !rawDob) {
+        res.status(400).json({
+          ok: false,
+          code: 'VERIFICATION_REQUIRED',
+          message: 'Please enter your hospital UHID or Date of Birth along with your registered mobile number.',
+        });
+        return;
+      }
+
+      const { hospital, matches } = lookupEligibleRegisteredPatientsByMobile({
+        hospitalId,
+        countryCode: normalized.countryCode,
+        nationalDigits: normalized.nationalDigits,
+        e164: normalized.e164,
+      });
+      const maskedMobile = `+${normalized.countryCode} ****${normalized.nationalDigits.slice(-4)}`;
+
+      if (!hospital || matches.length === 0) {
+        if (hospital) {
+          appendServerAudit(
+            {
+              userId: 'patient-portal-login',
+              userName: 'Patient Portal Sign-In',
+              actorRole: 'Public',
+              tenantId: hospital.tenantId,
+              hospitalId: hospital.id,
+            },
+            'access_denied',
+            'patient_portal_login',
+            'denied',
+            `Denied Patient Portal sign-in for unregistered/ineligible number ${maskedMobile}`
+          );
+        }
+        res.status(403).json({
+          ok: false,
+          code: 'PATIENT_NOT_REGISTERED',
+          message: 'Patient not registered with this hospital. Please contact hospital reception.',
+        });
+        return;
+      }
+
+      const normalizeUhid = (v: string) => v.replace(/\s+/g, '').toUpperCase();
+      const normalizeDob = (v: string) => {
+        const trimmed = v.trim();
+        if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+        return '';
+      };
+
+      const safeEqual = (a: string, b: string) => {
+        if (!a || !b) return false;
+        const ba = Buffer.from(a, 'utf8');
+        const bb = Buffer.from(b, 'utf8');
+        if (ba.length !== bb.length) return false;
+        return crypto.timingSafeEqual(ba, bb);
+      };
+
+      const uhidNorm = rawUhid ? normalizeUhid(rawUhid) : '';
+      const dobNorm = rawDob ? normalizeDob(rawDob) : '';
+      if (rawDob && !dobNorm && !uhidNorm) {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_DOB',
+          message: 'Please enter a valid Date of Birth (YYYY-MM-DD).',
+        });
+        return;
+      }
+
+      const verifiedMatches = matches.filter((p) => {
+        if (uhidNorm && safeEqual(normalizeUhid(String(p.uhid || '')), uhidNorm)) return true;
+        if (!uhidNorm && dobNorm && safeEqual(normalizeDob(String(p.dob || '')), dobNorm)) return true;
+        return false;
+      });
+
+      if (verifiedMatches.length === 0) {
+        appendServerAudit(
+          {
+            userId: 'patient-portal-login',
+            userName: 'Patient Portal Sign-In',
+            actorRole: 'Public',
+            tenantId: hospital.tenantId,
+            hospitalId: hospital.id,
+          },
+          'access_denied',
+          'patient_portal_login',
+          'verification_failed',
+          `Rejected Patient Portal sign-in verification mismatch for ${maskedMobile}`
+        );
+        res.status(401).json({
+          ok: false,
+          code: 'VERIFICATION_FAILED',
+          message: 'Verification details did not match a registered patient record. Please check your UHID or Date of Birth, or contact hospital reception.',
+        });
+        return;
+      }
+
+      if (verifiedMatches.length > 1) {
+        res.status(409).json({
+          ok: false,
+          code: 'UHID_REQUIRED',
+          message: 'Multiple family profiles share this mobile number and date of birth. Please enter your specific hospital UHID to sign in.',
+        });
+        return;
+      }
+
+      const matchedPatient = verifiedMatches[0];
+      const built = buildPatientPortalSessionPayload(matchedPatient, 'patient_portal');
+      if (!built) {
+        res.status(503).json({
+          ok: false,
+          code: 'PORTAL_ROLE_MISSING',
+          message: 'Patient Portal is not configured for this hospital yet. Please contact hospital reception.',
+        });
+        return;
+      }
+
+      appendServerAudit(
+        {
+          userId: matchedPatient.id,
+          userName: matchedPatient.fullName,
+          actorRole: 'Patient',
+          tenantId: matchedPatient.tenantId,
+          hospitalId: matchedPatient.hospitalId,
+          branchId: matchedPatient.branchId,
+        },
+        'login',
+        'patient_portal_login',
+        matchedPatient.id,
+        `Verified non-OTP Patient Portal sign-in for ${matchedPatient.uhid} (${maskedMobile})`
+      );
+
+      res.json({
+        ok: true,
+        accessToken: built.token,
+        expiresAt: built.exp,
+        message: 'Welcome to your Patient & Family Health Portal.',
+        session: built.session,
+      });
+    });
 
     const handlePatientSendOrResendOtp = async (req: Request, res: Response, isResend: boolean) => {
       const secret = getOtpHashSecret();
@@ -5084,10 +5275,19 @@ export async function createApiApp(): Promise<express.Express> {
       // always takes precedence over legacy/stale Jitsi or hospital-wide links (NO silent fallback).
       const cfg = findDoctorMeetingConfig(params.hospitalId, params.tenantId, effectiveDoctorId, effectiveBranchId);
 
+      const hospVideoMode =
+        serverIntegrations[params.hospitalId]?.google?.videoProviderMode ||
+        ((process.env.DEFAULT_VIDEO_PROVIDER || '').trim() as string) ||
+        '';
+      const prefersGoogleMeet =
+        hospVideoMode === 'google_meet_manual' ||
+        hospVideoMode === 'google_meet' ||
+        tc?.videoProvider === 'google_meet_manual' ||
+        tc?.videoProvider === 'google_meet';
+
       // Keep explicit non-manual providers (e.g., Jitsi) working when no doctor-wise Meet config exists
-      // and the session is not bound to google_meet_manual. Also auto-provision a unique Jitsi room
-      // if no room has been created yet so valid appointments are never blocked on missing Google OAuth.
-      if (!cfg && tc && tc.videoProvider !== 'google_meet_manual') {
+      // and neither the hospital nor session is configured for Google Meet (NO silent fallback from Google Meet).
+      if (!cfg && tc && !prefersGoogleMeet) {
         const provisioned = provisionUniqueJitsiRoomForSession({
           hospitalId: params.hospitalId,
           tenantId: params.tenantId,
@@ -6337,6 +6537,26 @@ export async function createApiApp(): Promise<express.Express> {
         res.status(404).json({ code: 'SCHEDULE_NOT_FOUND', message: 'Selected doctor does not have an active online consultation schedule.' });
         return;
       }
+      // Idempotency guard: if the same patient already has an active appointment with this doctor/date/slot, return it directly.
+      const existingSamePatient = (serverDb.teleconsultSessions || []).find(
+        (s) =>
+          s.tenantId === claims.tenantId &&
+          s.patientId === targetPat.id &&
+          s.doctorId === doctorId &&
+          s.scheduledDate === scheduledDate &&
+          s.slotTime === slotTime &&
+          s.deletedAt === null &&
+          s.status !== 'cancelled' &&
+          s.status !== 'no_show'
+      );
+      if (existingSamePatient) {
+        const existingAppt = (serverDb.appointments || []).find(
+          (a) => a.id === existingSamePatient.appointmentId && a.tenantId === claims.tenantId && a.deletedAt === null
+        );
+        res.status(200).json({ ok: true, reused: true, teleconsult: existingSamePatient, appointment: existingAppt });
+        return;
+      }
+
       const existingConflict = (serverDb.teleconsultSessions || []).some(
         (s) =>
           s.tenantId === claims.tenantId &&
@@ -6417,20 +6637,89 @@ export async function createApiApp(): Promise<express.Express> {
       serverDb.appointments = [appt, ...(serverDb.appointments || [])];
       serverDb.teleconsultSessions = [tc, ...(serverDb.teleconsultSessions || [])];
 
+      const hospVideoMode =
+        serverIntegrations[sch.hospitalId]?.google?.videoProviderMode ||
+        ((process.env.DEFAULT_VIDEO_PROVIDER || '').trim() as string) ||
+        '';
+      const prefersGoogleMeet = hospVideoMode === 'google_meet_manual' || hospVideoMode === 'google_meet';
       const doctorCfg = findDoctorMeetingConfig(sch.hospitalId, claims.tenantId, sch.doctorId, sch.branchId);
-      if (!doctorCfg) {
+      const origin = getOriginForLinks(req);
+
+      if (doctorCfg) {
+        tc.videoProvider = 'google_meet_manual';
+        tc.doctorMeetingConfigId = doctorCfg.id;
+        if (doctorCfg.isActive) {
+          const doctorUrl = decryptMeetingUrl(doctorCfg.meetingUrlEncrypted, getOtpHashSecret());
+          if (doctorUrl) {
+            const hospRec = serverIntegrations[sch.hospitalId] || { hospitalId: sch.hospitalId, tenantId: claims.tenantId };
+            const existingTokens = hospRec.consultJoinTokens || [];
+            const expiryHours = Math.max(1, Math.min(168, Number(hospRec.whatsapp?.consultLinkExpiryHours) || 24));
+            const expiresAt = new Date(Date.now() + expiryHours * 60 * 60 * 1000).toISOString();
+            const opaqueJoinToken = generateOpaqueConsultToken();
+            const tokenHash = crypto.createHash('sha256').update(opaqueJoinToken, 'utf8').digest('hex');
+            const encryptedUrl = encryptMeetingUrl(doctorUrl, getOtpHashSecret());
+            existingTokens.push({
+              id: `cjt-${crypto.randomUUID().slice(0, 12)}`,
+              tokenHash,
+              tenantId: claims.tenantId,
+              hospitalId: sch.hospitalId,
+              branchId: sch.branchId,
+              teleconsultId: tc.id,
+              appointmentId,
+              patientId: targetPat.id,
+              patientName: String(targetPat.fullName || 'Patient').trim().slice(0, 80),
+              doctorId: sch.doctorId,
+              doctorName: sch.doctorName,
+              departmentName: normalizeDepartmentLabel(sch.departmentName || CANONICAL_TELEMEDICINE_LABEL),
+              appointmentCode: roomCode,
+              appointmentDate: scheduledDate,
+              slotTime,
+              provider: 'google_meet_manual',
+              encryptedMeetingUrl: encryptedUrl,
+              doctorMeetingConfigId: doctorCfg.id,
+              recordingDisabledByDefault: true,
+              expiresAt,
+              createdAt: ts,
+              auditEvents: [],
+            });
+            hospRec.consultJoinTokens = existingTokens.slice(-500);
+            serverIntegrations[sch.hospitalId] = hospRec;
+            writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+
+            tc.meetingUrl = undefined;
+            tc.meetingUrlEncrypted = encryptedUrl;
+            tc.consultJoinUrl = `${origin}/consult/join/${opaqueJoinToken}`;
+            tc.linkVersion = 1;
+            tc.meetingExpiresAt = expiresAt;
+            tc.meetingProviderStatus = 'created';
+            tc.meetingRoomStatus = 'waiting_for_doctor';
+          } else {
+            tc.meetingRoomStatus = 'room_pending';
+            tc.meetingProviderStatus = 'not_configured';
+            tc.meetingProviderError = 'Doctor Google Meet link needs to be re-saved by hospital administration.';
+          }
+        } else {
+          tc.meetingRoomStatus = 'disabled';
+          tc.meetingProviderStatus = 'not_configured';
+          tc.meetingProviderError = 'This doctor Google Meet link is currently disabled by hospital administration.';
+        }
+        persistServerState('patient-teleconsult-book', new Set([claims.tenantId]), false);
+      } else if (prefersGoogleMeet) {
+        // Strict rule: NEVER silently fall back from Google Meet to Jitsi when hospital is configured for Google Meet.
+        tc.videoProvider = hospVideoMode === 'google_meet' ? 'google_meet' : 'google_meet_manual';
+        tc.meetingRoomStatus = 'room_pending';
+        tc.meetingProviderStatus = 'not_configured';
+        tc.meetingProviderError =
+          'Google Meet is not configured for this doctor yet. Please contact hospital reception to configure the meeting link.';
+        persistServerState('patient-teleconsult-book', new Set([claims.tenantId]), false);
+      } else {
         provisionUniqueJitsiRoomForSession({
           hospitalId: sch.hospitalId,
           tenantId: claims.tenantId,
           tc,
           appt,
-          origin: getOriginForLinks(req),
+          origin,
         });
-      } else {
-        tc.videoProvider = 'google_meet_manual';
-        tc.doctorMeetingConfigId = doctorCfg.id;
-        tc.meetingRoomStatus = doctorCfg.isActive ? 'waiting_for_doctor' : 'disabled';
-        persistServerState('patient-teleconsult-book', new Set([claims.tenantId]), false);
       }
 
       appendServerAudit(

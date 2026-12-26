@@ -243,7 +243,7 @@ test('Registered-Patient-Only Limited Patient Portal Access (Tests 1-18)', async
     assert.equal(test4.status, 403);
     assert.equal(test4.data.eligible, false);
     assert.equal(test4.data.code, 'PATIENT_NOT_REGISTERED');
-    assert.equal(test4.data.message, 'Patient Not Registered. Please contact your hospital reception.');
+    assert.equal(test4.data.message, 'Patient not registered with this hospital. Please contact hospital reception.');
     const snapAfterUnreg = await reqJson('/api/v1/state/snapshot', 'GET', undefined, admin.token);
     const countAfter = ((snapAfterUnreg.data.db as { patients: unknown[] }).patients || []).length;
     assert.equal(countAfter, countBefore, 'Denied lookup must NOT create any patient record');
@@ -559,6 +559,177 @@ test('Registered-Patient-Only Limited Patient Portal Access (Tests 1-18)', async
       'Duplicate Family Parent',
       'Duplicate Family Child',
     ]);
+
+    // Test 19: Secure non-OTP registered patient login (/api/v1/auth/patient/portal-login)
+    // 19a. Bare mobile without UHID/DOB must be rejected (400 VERIFICATION_REQUIRED)
+    const loginBareMobile = await reqJson('/api/v1/auth/patient/portal-login', 'POST', {
+      hospitalId: 'hosp-arogya-1',
+      countryCode: '+91',
+      mobile: '9825011101',
+    });
+    assert.equal(loginBareMobile.status, 400);
+    assert.equal(loginBareMobile.data.code, 'VERIFICATION_REQUIRED');
+    assert.equal(loginBareMobile.data.accessToken, undefined);
+
+    // 19b. Unregistered mobile returns exact hospital message
+    const loginUnreg = await reqJson('/api/v1/auth/patient/portal-login', 'POST', {
+      hospitalId: 'hosp-arogya-1',
+      countryCode: '+91',
+      mobile: '9999988877',
+      uhid: 'AHM/2026-27/99999',
+    });
+    assert.equal(loginUnreg.status, 403);
+    assert.equal(loginUnreg.data.code, 'PATIENT_NOT_REGISTERED');
+    assert.equal(
+      loginUnreg.data.message,
+      'Patient not registered with this hospital. Please contact hospital reception.'
+    );
+
+    // 19c. Registered mobile with wrong UHID fails (401) without leaking PII
+    const loginWrongUhid = await reqJson('/api/v1/auth/patient/portal-login', 'POST', {
+      hospitalId: 'hosp-arogya-1',
+      countryCode: '+91',
+      mobile: '9825011101',
+      uhid: 'AHM/2026-27/00000',
+    });
+    assert.equal(loginWrongUhid.status, 401);
+    assert.equal(loginWrongUhid.data.code, 'VERIFICATION_FAILED');
+    assert.ok(!JSON.stringify(loginWrongUhid.data).includes('Secret Patient Alpha'));
+    assert.ok(!JSON.stringify(loginWrongUhid.data).includes('AHM/2026-27/80001'));
+    assert.ok(!JSON.stringify(loginWrongUhid.data).includes('Penicillin'));
+
+    // 19d. Valid mobile + UHID signs into full original Patient Portal session without OTP
+    const loginOkUhid = await reqJson('/api/v1/auth/patient/portal-login', 'POST', {
+      hospitalId: 'hosp-arogya-1',
+      countryCode: '+91',
+      mobile: '9825011101',
+      uhid: 'ahm/2026-27/80001',
+    });
+    assert.equal(loginOkUhid.status, 200, `portal-login failed: ${JSON.stringify(loginOkUhid.data)}`);
+    const patToken = String(loginOkUhid.data.accessToken || '');
+    assert.ok(patToken.length > 20);
+    const patSessionCheck = await reqJson('/api/v1/auth/patient/session', 'GET', undefined, patToken);
+    assert.equal(patSessionCheck.status, 200);
+    // Patient sessions must never push raw DB sync mutations
+    const patSyncBlocked = await reqJson(
+      '/api/v1/state/sync',
+      'POST',
+      { clientMutationId: 'mut-pat-blocked', baseRevision: 1, db: {} },
+      patToken
+    );
+    assert.equal(patSyncBlocked.status, 403);
+
+    // 19e. Valid mobile + DOB works for unique match
+    const loginOkDob = await reqJson('/api/v1/auth/patient/portal-login', 'POST', {
+      hospitalId: 'hosp-arogya-1',
+      countryCode: '+91',
+      mobile: '9825011101',
+      dob: '1990-05-10',
+    });
+    assert.equal(loginOkDob.status, 200);
+
+    // 19f. Shared family mobile + shared DOB requires UHID (409) without leaking names
+    const loginDupDob = await reqJson('/api/v1/auth/patient/portal-login', 'POST', {
+      hospitalId: 'hosp-arogya-1',
+      countryCode: '+91',
+      mobile: '9825055511',
+      dob: '1990-05-10',
+    });
+    assert.equal(loginDupDob.status, 409);
+    assert.equal(loginDupDob.data.code, 'UHID_REQUIRED');
+    assert.ok(!JSON.stringify(loginDupDob.data).includes('Duplicate Family Parent'));
+    assert.ok(!JSON.stringify(loginDupDob.data).includes('Duplicate Family Child'));
+
+    // 19g. Shared family mobile + specific UHID signs into exact child profile
+    const loginDupUhid = await reqJson('/api/v1/auth/patient/portal-login', 'POST', {
+      hospitalId: 'hosp-arogya-1',
+      countryCode: '+91',
+      mobile: '9825055511',
+      uhid: 'AHM/2026-27/80011',
+    });
+    assert.equal(loginDupUhid.status, 200);
+    assert.equal((loginDupUhid.data.session as { userId?: string })?.userId, 'pat-portal-dup-2');
+
+    // 19h. Cross-hospital login with valid Hospital A credentials against Hospital B must fail
+    const loginCrossHosp = await reqJson('/api/v1/auth/patient/portal-login', 'POST', {
+      hospitalId: 'hosp-surya-1',
+      countryCode: '+91',
+      mobile: '9825011101',
+      uhid: 'AHM/2026-27/80001',
+    });
+    assert.equal(loginCrossHosp.status, 403);
+    assert.equal(loginCrossHosp.data.code, 'PATIENT_NOT_REGISTERED');
+
+    // 19i. Guest booking record & deleted/blocked/inactive records cannot sign in
+    const loginGuest = await reqJson('/api/v1/auth/patient/portal-login', 'POST', {
+      hospitalId: 'hosp-arogya-1',
+      countryCode: '+91',
+      mobile: '9825066600',
+      uhid: 'AHM/GST/00999',
+    });
+    assert.equal(loginGuest.status, 403);
+    assert.equal(loginGuest.data.code, 'PATIENT_NOT_REGISTERED');
+
+    // Test 20: Reception-booked teleconsult appears identically in Patient Portal snapshot with exact same consultJoinUrl
+    const patSnap = await reqJson('/api/v1/state/snapshot', 'GET', undefined, patToken);
+    assert.equal(patSnap.status, 200);
+    const patTcList = ((patSnap.data.db as { teleconsultSessions?: Array<Record<string, unknown>> }).teleconsultSessions) || [];
+    const receptionTcInPortal = patTcList.find((s) => s.id === 'tc-portal-1');
+    assert.ok(receptionTcInPortal, 'Reception-booked teleconsult must appear in Patient Portal snapshot');
+    assert.equal(receptionTcInPortal!.doctorId, doctor.userId);
+    assert.ok(
+      String(receptionTcInPortal!.consultJoinUrl || '').endsWith(`/${finalToken}`),
+      'Patient Portal must receive the exact same opaque Google Meet join URL created by Reception'
+    );
+
+    // Test 21: Patient-booked teleconsultation provisions ONE opaque Google Meet link & deduplicates repeat calls
+    const snapForSch = await reqJson('/api/v1/state/snapshot', 'GET', undefined, admin.token);
+    const dbForSch = snapForSch.data.db as { teleconsultSchedules?: Array<Record<string, unknown>> };
+    const activeSch = (dbForSch.teleconsultSchedules || []).find(
+      (s) => s.tenantId === 'ten-arogya' && s.doctorId === doctor.userId && s.isActive && s.deletedAt === null
+    );
+    if (activeSch) {
+      const bookDate = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+      const bookRes1 = await reqJson(
+        '/api/v1/patient/teleconsultations/book',
+        'POST',
+        {
+          patientId: 'pat-portal-a',
+          doctorId: doctor.userId,
+          scheduledDate: bookDate,
+          slotTime: '11:00',
+          chiefComplaint: 'Portal Google Meet test',
+        },
+        patToken
+      );
+      assert.equal(bookRes1.status, 201, `Patient booking failed: ${JSON.stringify(bookRes1.data)}`);
+      const tc1 = bookRes1.data.teleconsult as Record<string, unknown>;
+      assert.equal(tc1.videoProvider, 'google_meet_manual');
+      assert.ok(String(tc1.consultJoinUrl || '').includes('/consult/join/'), 'Expected immediate single opaque Google Meet join URL');
+      assert.equal(tc1.meetingUrl, undefined, 'Permanent doctor Meet URL must not leak in session object');
+
+      const bookRes2 = await reqJson(
+        '/api/v1/patient/teleconsultations/book',
+        'POST',
+        {
+          patientId: 'pat-portal-a',
+          doctorId: doctor.userId,
+          scheduledDate: bookDate,
+          slotTime: '11:00',
+          chiefComplaint: 'Portal Google Meet duplicate test',
+        },
+        patToken
+      );
+      assert.equal(bookRes2.status, 200);
+      assert.equal(bookRes2.data.reused, true);
+      const tc2 = bookRes2.data.teleconsult as Record<string, unknown>;
+      assert.equal(tc2.id, tc1.id, 'Duplicate booking must reuse the same appointment');
+      assert.equal(tc2.consultJoinUrl, tc1.consultJoinUrl, 'Duplicate booking must reuse the exact same meeting URL');
+    }
+
+    // Logout closes cleanly
+    const patLogout = await reqJson('/api/v1/auth/patient/logout', 'POST', {}, patToken);
+    assert.equal(patLogout.status, 200);
   } finally {
     if (server) {
       await new Promise<void>((resolve) => server!.close(() => resolve()));

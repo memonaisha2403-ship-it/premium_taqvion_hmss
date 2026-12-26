@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -23,6 +23,8 @@ import {
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../../api';
+import { pullServerSnapshot } from '../../api/cloudSync';
+import { doctorMeetingLinksClient } from '../../api/doctorMeetingLinksClient';
 import { integrationsClient } from '../../api/integrationsClient';
 import { DPDP_STANDALONE_NOTICES } from '../../api/seedStep10';
 import { useAuthStore } from '../../store/useAuthStore';
@@ -115,7 +117,7 @@ export function PatientPortalPage() {
 
   // UPI Modal
   const [upiBillId, setUpiBillId] = useState<string | null>(null);
-  const [upiId, setUpiId] = useState('aarav@okicici');
+  const [upiId, setUpiId] = useState('');
   const [upiAmountInr, setUpiAmountInr] = useState('');
 
   // Consent revoke modal
@@ -145,6 +147,24 @@ export function PatientPortalPage() {
   }, [session, selectedPatientId, tick]);
 
   const refresh = () => setTick((t) => t + 1);
+
+  useEffect(() => {
+    if (!session?.sessionToken) return;
+    let active = true;
+    const syncOnce = () => {
+      void pullServerSnapshot(false).then((updated) => {
+        if (active && updated) setTick((t) => t + 1);
+      });
+    };
+    const onFocus = () => syncOnce();
+    const timer = window.setInterval(syncOnce, 20000);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [session?.sessionToken]);
 
   if (!session) return null;
   if (data.error || !data.dash) {
@@ -190,12 +210,44 @@ export function PatientPortalPage() {
     }
   };
 
-  const handleBook = () => {
+  const handleBook = async () => {
     if (!activeDocId) return;
     try {
       if (visitMode === 'teleconsultation') {
         if (!activeTeleSlot) {
           pushToast({ variant: 'error', title: 'No teleconsultation slot available on selected date.' });
+          return;
+        }
+        if (session.sessionToken) {
+          const booked = await doctorMeetingLinksClient.bookPatientTeleconsultation({
+            patientId: dash.activePatient.id,
+            doctorId: activeDocId,
+            scheduledDate: aptDate,
+            slotTime: activeTeleSlot,
+            chiefComplaint: complaint || 'Video Teleconsultation from Portal',
+          });
+          setComplaint('');
+          await pullServerSnapshot(true);
+          void integrationsClient.notifyAppointmentEvent(session, {
+            templateKey: 'appointment_confirmation',
+            hospitalId: booked.teleconsult.hospitalId,
+            branchId: booked.teleconsult.branchId,
+            appointmentId: booked.teleconsult.appointmentId,
+            teleconsultId: booked.teleconsult.id,
+            patientName: dash.activePatient.fullName,
+            patientPhone: dash.activePatient.mobile,
+            doctorName: booked.teleconsult.doctorName,
+            appointmentDate: aptDate,
+            slotTime: activeTeleSlot,
+            appointmentType: 'teleconsultation',
+            notifyDoctor: true,
+          });
+          pushToast({
+            variant: 'success',
+            title: `Video Teleconsult Booked (${booked.teleconsult.roomCode})`,
+            message: `Complete pre-visit UPI payment (${formatINR(booked.teleconsult.feePaise)}) & consent before joining.`,
+          });
+          refresh();
           return;
         }
         const tc = api.telemedicine.bookTeleconsultation(session, {
@@ -596,19 +648,22 @@ export function PatientPortalPage() {
             ) : (
               <div className="space-y-2.5">
                 {myTeleSessions.map((tc) => {
+                  const isGoogleMeet =
+                    tc.videoProvider === 'google_meet_manual' || tc.videoProvider === 'google_meet';
                   const isManualDoctorMeet = tc.videoProvider === 'google_meet_manual';
-                  const providerLabel =
-                    tc.videoProvider === 'google_meet_manual' || tc.videoProvider === 'google_meet'
-                      ? 'Google Meet'
-                      : tc.videoProvider === 'jitsi'
-                        ? 'Jitsi Meet'
-                        : tc.videoProvider === 'manual'
-                          ? 'Verified Link'
-                          : 'Pending Setup';
+                  const providerLabel = isGoogleMeet
+                    ? 'Google Meet'
+                    : tc.videoProvider === 'jitsi'
+                      ? 'Jitsi Meet'
+                      : tc.videoProvider === 'manual'
+                        ? 'Verified Link'
+                        : 'Pending Setup';
                   const isReady = isManualDoctorMeet
                     ? Boolean(tc.consultJoinUrl && tc.status === 'in_consultation')
                     : Boolean(tc.meetingUrl && tc.meetingProviderStatus === 'created');
-                  const hasWaitingLink = isManualDoctorMeet && Boolean(tc.consultJoinUrl);
+                  const hasWaitingLink = isGoogleMeet && Boolean(tc.consultJoinUrl || tc.meetingUrl);
+                  const googleJoinHref = tc.consultJoinUrl || tc.meetingUrl || '';
+                  const missingGoogleConfig = isGoogleMeet && !googleJoinHref;
                   return (
                     <div key={tc.id} className="rounded-lg border border-slate-200 p-3 flex flex-wrap items-center justify-between gap-3">
                       <div>
@@ -616,17 +671,19 @@ export function PatientPortalPage() {
                           {tc.scheduledDate} · {tc.slotTime} — {tc.doctorName} ({tc.roomCode})
                         </div>
                         <div className="text-xs text-slate-600">
-                          {tc.departmentName} · {providerLabel} · Fee {formatINR(tc.feePaise)} ({tc.paymentStatus.toUpperCase()}) · {tc.chiefComplaint}
+                          Appt ID: {tc.appointmentId} · {tc.departmentName} · {providerLabel} · Fee {formatINR(tc.feePaise)} ({tc.paymentStatus.toUpperCase()}) · {tc.chiefComplaint}
                         </div>
                         {(tc.status === 'booked' || tc.status === 'patient_waiting' || tc.status === 'in_consultation') && (
                           <div className="text-[11px] text-amber-800 mt-0.5">
                             {isReady
-                              ? 'Your doctor is ready — click Join Online Consultation to enter.'
+                              ? 'Your doctor is ready — click Join Google Meet to enter.'
                               : hasWaitingLink
-                                ? 'In waiting queue — click Join Online Consultation to open the HMS Virtual Waiting Room.'
-                                : tc.meetingRoomStatus === 'room_pending'
-                                  ? 'Online room setup is pending. Please contact reception for assistance.'
-                                  : 'Waiting for doctor to prepare the video consultation room.'}
+                                ? 'In waiting queue — click Join Waiting Room to open your assigned Google Meet consultation.'
+                                : missingGoogleConfig
+                                  ? tc.meetingProviderError || 'Google Meet link is not configured for this doctor yet. Please contact hospital reception.'
+                                  : tc.meetingRoomStatus === 'room_pending'
+                                    ? 'Online room setup is pending. Please contact reception for assistance.'
+                                    : 'Waiting for doctor to prepare the video consultation room.'}
                           </div>
                         )}
                       </div>
@@ -646,7 +703,7 @@ export function PatientPortalPage() {
                               ? tc.status
                               : isReady
                                 ? 'Doctor Ready'
-                                : tc.meetingRoomStatus === 'room_pending'
+                                : missingGoogleConfig || tc.meetingRoomStatus === 'room_pending'
                                   ? 'Room Pending'
                                   : 'Waiting Room'
                           }
@@ -657,10 +714,10 @@ export function PatientPortalPage() {
                           </Button>
                         )}
                         {(tc.status === 'booked' || tc.status === 'patient_waiting' || tc.status === 'in_consultation') && (
-                          isManualDoctorMeet && tc.consultJoinUrl ? (
+                          isGoogleMeet && googleJoinHref ? (
                             <>
                               <a
-                                href={tc.consultJoinUrl}
+                                href={googleJoinHref}
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-white transition-colors ${
@@ -676,15 +733,23 @@ export function PatientPortalPage() {
                                 size="sm"
                                 leftIcon={<Copy className="h-3.5 w-3.5" />}
                                 onClick={() => {
-                                  if (tc.consultJoinUrl) {
-                                    void navigator.clipboard?.writeText(tc.consultJoinUrl);
-                                    pushToast({ variant: 'success', title: 'Consultation link copied' });
-                                  }
+                                  void navigator.clipboard?.writeText(googleJoinHref);
+                                  pushToast({ variant: 'success', title: 'Consultation link copied' });
                                 }}
                               >
                                 Copy Link
                               </Button>
                             </>
+                          ) : missingGoogleConfig ? (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => {
+                                void pullServerSnapshot(false).then(() => refresh());
+                              }}
+                            >
+                              Retry Link Check
+                            </Button>
                           ) : (
                             <Button
                               variant="primary"
@@ -692,7 +757,7 @@ export function PatientPortalPage() {
                               leftIcon={<Video className="h-3.5 w-3.5" />}
                               onClick={() => setActiveTeleRoomId(tc.id)}
                             >
-                              {tc.preConsultConsent ? 'Join Video Call' : 'Consent & Join'}
+                              {tc.preConsultConsent ? 'Join Video Room' : 'Consent & Join'}
                             </Button>
                           )
                         )}
