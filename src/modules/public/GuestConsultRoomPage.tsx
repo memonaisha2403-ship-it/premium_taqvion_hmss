@@ -6,6 +6,7 @@ import {
   CameraOff,
   CheckCircle2,
   Clock,
+  Copy,
   ExternalLink,
   FlipHorizontal2,
   Lock,
@@ -124,6 +125,8 @@ export function GuestConsultRoomPage() {
   const [unlockedUrl, setUnlockedUrl] = useState<string | null>(null);
   const [waitingGate, setWaitingGate] = useState<{ reason?: string; message?: string } | null>(null);
   const [callState, setCallState] = useState<'waiting' | 'connected' | 'ended'>('waiting');
+  const [copiedLink, setCopiedLink] = useState(false);
+  const localConsentAcceptedRef = useRef(false);
 
   // Pre-call Camera & Mic Preview state
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -274,7 +277,12 @@ export function GuestConsultRoomPage() {
           setCallState('ended');
           setUnlockedUrl(null);
           setWaitingGate(null);
-        } else if (info.meetingReadyToJoin && info.consentAccepted && !unlockedUrl && info.provider === 'google_meet_manual') {
+        } else if (
+          info.meetingReadyToJoin &&
+          (info.consentAccepted || localConsentAcceptedRef.current) &&
+          !unlockedUrl &&
+          info.provider === 'google_meet_manual'
+        ) {
           // Automatically unlock once the doctor starts this specific consultation
           void integrationsClient
             .acceptConsultJoinConsent({
@@ -361,6 +369,7 @@ export function GuestConsultRoomPage() {
     setUnlocking(true);
     setDirectError(null);
     try {
+      localConsentAcceptedRef.current = true;
       const res = await integrationsClient.acceptConsultJoinConsent({
         token: inviteToken,
         consentAccepted: true,
@@ -764,6 +773,20 @@ export function GuestConsultRoomPage() {
                       : `Join ${providerDisplayName(directInfo.provider)} Consultation`}
                     <ExternalLink className="h-4 w-4" />
                   </a>
+                  {unlockedUrl && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      leftIcon={<Copy className="h-3.5 w-3.5" />}
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(unlockedUrl);
+                        setCopiedLink(true);
+                        window.setTimeout(() => setCopiedLink(false), 2000);
+                      }}
+                    >
+                      {copiedLink ? 'Copied!' : 'Copy Link'}
+                    </Button>
+                  )}
                   <Button
                     variant="outline"
                     size="sm"
