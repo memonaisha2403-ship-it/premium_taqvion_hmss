@@ -212,14 +212,22 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
   };
 
   if (ctxResult.error || !ctxResult.ctx) {
+    const isStaffViewer = session.activeRoleCode !== 'patient_portal';
+    const isForbiddenError = /not authorized to join/i.test(ctxResult.error || '');
     return (
       <Modal open={open} onClose={onClose} title="Unable to Join Consultation" maxWidthClass="max-w-lg">
         <div className="space-y-4">
           <div className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950 flex items-start gap-2">
             <ShieldAlert className="h-5 w-5 shrink-0 text-amber-700" />
             <div>
-              <div className="font-bold">Access Restricted</div>
-              <p className="mt-1">{ctxResult.error}</p>
+              <div className="font-bold">
+                {isStaffViewer && isForbiddenError ? 'Assigned Doctor & Patient Only' : 'Access Restricted'}
+              </div>
+              <p className="mt-1">
+                {isStaffViewer && isForbiddenError
+                  ? 'Only the assigned doctor and the linked patient can enter the live consultation room. Use the queue controls to share the patient link, collect fees, or sign in as the assigned doctor.'
+                  : ctxResult.error}
+              </p>
             </div>
           </div>
           <div className="flex justify-end">

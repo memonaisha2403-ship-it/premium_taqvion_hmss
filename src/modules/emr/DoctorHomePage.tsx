@@ -22,6 +22,7 @@ import { useToastStore } from '../../store/useToastStore';
 import { formatISTDateTime } from '../../utils/format';
 import { Button, Modal, StatusChip } from '../../components/ui';
 import { HospitalBrandMark } from '../../components/common/HospitalBrandMark';
+import { VideoConsultModal } from '../../components/telemedicine/VideoConsultModal';
 
 export function DoctorHomePage() {
   const navigate = useNavigate();
@@ -34,6 +35,19 @@ export function DoctorHomePage() {
     roomCode: string;
     url: string;
     mode: 'start' | 'rejoin';
+  } | null>(null);
+  const [builtInVideo, setBuiltInVideo] = useState<{
+    teleconsultId: string;
+    appointmentId: string;
+    hospitalId: string;
+    patientName: string;
+    departmentName?: string;
+    roomCode?: string;
+    scheduledDate?: string;
+    slotTime?: string;
+    provider: string;
+    meetingUrl: string;
+    status: string;
   } | null>(null);
   const [myMeetUrl, setMyMeetUrl] = useState<string | null>(null);
   const [myMeetChecked, setMyMeetChecked] = useState(false);
@@ -95,7 +109,7 @@ export function DoctorHomePage() {
     if (!session) return [];
     try {
       const ws = api.telemedicine.getWorkspaceData(session);
-      return ws.sessions.filter((s) => s.doctorId === session.userId);
+      return ws.sessions.filter((s) => api.telemedicine.isAssignedDoctor(session, s));
     } catch {
       return [];
     }
@@ -174,16 +188,33 @@ export function DoctorHomePage() {
       });
       await pullServerSnapshot(false).catch(() => false);
       if (out.meeting?.meetingUrl && !openedDirectly) {
-        setMeetModal({
-          patientName,
-          roomCode,
-          url: out.meeting.meetingUrl,
-          mode: out.rejoined ? 'rejoin' : 'start',
-        });
+        if (out.meeting.provider === 'google_meet_manual') {
+          setMeetModal({
+            patientName,
+            roomCode,
+            url: out.meeting.meetingUrl,
+            mode: out.rejoined ? 'rejoin' : 'start',
+          });
+        } else {
+          const s = myOnlineAppointments.find((x) => x.id === teleconsultId);
+          setBuiltInVideo({
+            teleconsultId,
+            appointmentId: s?.appointmentId || teleconsultId,
+            hospitalId: s?.hospitalId || session.hospitalId,
+            patientName,
+            departmentName: s?.departmentName,
+            roomCode,
+            scheduledDate: s?.scheduledDate,
+            slotTime: s?.slotTime,
+            provider: out.meeting.provider || 'jitsi',
+            meetingUrl: out.meeting.meetingUrl,
+            status: 'in_consultation',
+          });
+        }
       }
       pushToast({
         variant: 'success',
-        title: out.rejoined ? 'Google Meet opened — ready to rejoin' : 'Consultation started — patient admitted',
+        title: out.rejoined ? 'Video room ready to rejoin' : 'Consultation started — patient admitted',
         message: 'Patient waiting room updated to: Your doctor is ready.',
       });
       setTick((x) => x + 1);
@@ -191,7 +222,7 @@ export function DoctorHomePage() {
       pushToast({
         variant: 'error',
         title: 'Cannot start consultation',
-        message: err instanceof Error ? err.message : 'Doctor Google Meet link is not configured or unavailable.',
+        message: err instanceof Error ? err.message : 'Doctor video room is not configured or unavailable.',
       });
     } finally {
       setTeleBusyId(null);
@@ -207,16 +238,33 @@ export function DoctorHomePage() {
         teleconsultId,
       });
       if (res.ok && res.meetingUrl) {
-        setMeetModal({
-          patientName,
-          roomCode,
-          url: res.meetingUrl,
-          mode: 'rejoin',
-        });
+        if (res.provider === 'google_meet_manual') {
+          setMeetModal({
+            patientName,
+            roomCode,
+            url: res.meetingUrl,
+            mode: 'rejoin',
+          });
+        } else {
+          const s = myOnlineAppointments.find((x) => x.id === teleconsultId);
+          setBuiltInVideo({
+            teleconsultId,
+            appointmentId: s?.appointmentId || teleconsultId,
+            hospitalId: s?.hospitalId || session.hospitalId,
+            patientName,
+            departmentName: s?.departmentName,
+            roomCode,
+            scheduledDate: s?.scheduledDate,
+            slotTime: s?.slotTime,
+            provider: res.provider || 'jitsi',
+            meetingUrl: res.meetingUrl,
+            status: s?.status || 'in_consultation',
+          });
+        }
       } else {
         pushToast({
           variant: 'warning',
-          title: 'Google Meet unavailable',
+          title: 'Video room unavailable',
           message: res.message || 'Meeting link is not configured for this doctor.',
         });
       }
@@ -742,6 +790,30 @@ export function DoctorHomePage() {
           </p>
         </div>
       </Modal>
+
+      {builtInVideo && (
+        <VideoConsultModal
+          open={Boolean(builtInVideo)}
+          onClose={() => setBuiltInVideo(null)}
+          role="doctor"
+          provider={builtInVideo.provider}
+          meetingUrl={builtInVideo.meetingUrl}
+          participantName={session.userName}
+          counterpartyName={builtInVideo.patientName}
+          departmentName={builtInVideo.departmentName}
+          appointmentId={builtInVideo.appointmentId}
+          teleconsultId={builtInVideo.teleconsultId}
+          hospitalId={builtInVideo.hospitalId}
+          roomCode={builtInVideo.roomCode}
+          scheduledDate={builtInVideo.scheduledDate}
+          slotTime={builtInVideo.slotTime}
+          sessionStatus={builtInVideo.status}
+          onEndConsultation={() => {
+            handleCompleteOnlineConsult(builtInVideo.teleconsultId);
+            setBuiltInVideo(null);
+          }}
+        />
+      )}
     </div>
   );
 }

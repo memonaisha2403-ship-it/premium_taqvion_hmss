@@ -604,14 +604,20 @@ export function DigitalWaitingRoomPage() {
                           )}
                           {entry.appointmentType === 'teleconsultation' && entry.teleconsultId && (
                             <>
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                leftIcon={<Video className="h-3.5 w-3.5" />}
-                                onClick={() => navigate(`/teleconsult/doctor/${entry.teleconsultId}`)}
-                              >
-                                Video
-                              </Button>
+                              {api.telemedicine.isAssignedDoctor(session, {
+                                tenantId: session.tenantId,
+                                doctorId: entry.doctorId,
+                                appointmentId: entry.appointmentId,
+                              }) && (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  leftIcon={<Video className="h-3.5 w-3.5" />}
+                                  onClick={() => navigate(`/teleconsult/doctor/${entry.teleconsultId}`)}
+                                >
+                                  Video
+                                </Button>
+                              )}
                               {(entry.consultJoinUrl || entry.meetingUrl) && (
                                 <>
                                   <WhatsAppShareButton
@@ -765,25 +771,32 @@ export function DigitalWaitingRoomPage() {
                     className="inline-flex items-center gap-1.5 rounded-lg border border-blue-400 bg-white px-3 py-2 text-xs font-semibold text-blue-800 hover:bg-blue-50"
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
-                    Join Google Meet
+                    {myDocCard.nowServing.meetingUrl.includes('meet.google.com')
+                      ? 'Join Google Meet'
+                      : 'Join Video Room'}
                   </a>
                 )}
-                {myDocCard.nowServing.appointmentType === 'teleconsultation' && (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    leftIcon={<Video className="h-3.5 w-3.5" />}
-                    onClick={() =>
-                      navigate(
-                        myDocCard.nowServing?.teleconsultId
-                          ? `/teleconsult/doctor/${myDocCard.nowServing.teleconsultId}`
-                          : '/telemedicine'
-                      )
-                    }
-                  >
-                    Open Video Room
-                  </Button>
-                )}
+                {myDocCard.nowServing.appointmentType === 'teleconsultation' &&
+                  api.telemedicine.isAssignedDoctor(session, {
+                    tenantId: session.tenantId,
+                    doctorId: myDocCard.nowServing.doctorId,
+                    appointmentId: myDocCard.nowServing.appointmentId,
+                  }) && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      leftIcon={<Video className="h-3.5 w-3.5" />}
+                      onClick={() =>
+                        navigate(
+                          myDocCard.nowServing?.teleconsultId
+                            ? `/teleconsult/doctor/${myDocCard.nowServing.teleconsultId}`
+                            : '/telemedicine'
+                        )
+                      }
+                    >
+                      Open Video Room
+                    </Button>
+                  )}
                 <Button
                   variant="outline"
                   size="sm"
