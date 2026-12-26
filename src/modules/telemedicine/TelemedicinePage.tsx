@@ -292,15 +292,15 @@ export function TelemedicinePage() {
 
   // Auto-open matching room when navigated via /teleconsult/doctor/:appointmentId
   useEffect(() => {
-    if (!routeAppointmentId || !workspace.ws?.sessions?.length) return;
+    if (!routeAppointmentId || !session || !workspace.ws?.sessions?.length) return;
     const match = workspace.ws.sessions.find(
       (s) => s.id === routeAppointmentId || s.appointmentId === routeAppointmentId
     );
-    if (match) {
+    if (match && api.telemedicine.isAssignedDoctor(session, match)) {
       setTab('queue');
       setActiveRoomId(match.id);
     }
-  }, [routeAppointmentId, workspace.ws?.sessions]);
+  }, [routeAppointmentId, session, workspace.ws?.sessions]);
 
   if (!session) return null;
   if (workspace.error || !workspace.ws) {
@@ -320,7 +320,7 @@ export function TelemedicinePage() {
 
   const myOrBranchSessions =
     session.activeRoleCode === 'doctor' || session.activeRoleCode === 'resident'
-      ? sessions.filter((s) => s.doctorId === session.userId)
+      ? sessions.filter((s) => api.telemedicine.isAssignedDoctor(session, s))
       : sessions;
 
   const waitingQueue = myOrBranchSessions.filter(
@@ -1274,9 +1274,7 @@ export function TelemedicinePage() {
               ) : (
                 <div className="divide-y divide-slate-100">
                   {displayedSessions.map((tc) => {
-                    const isAssignedDoctor =
-                      (session.activeRoleCode === 'doctor' || session.activeRoleCode === 'resident') &&
-                      session.userId === tc.doctorId;
+                    const isAssignedDoctor = api.telemedicine.isAssignedDoctor(session, tc);
                     const isManualDoctorMeet = tc.videoProvider === 'google_meet_manual';
                     const shareJoinUrl = toCanonicalJoinUrl(tc.consultJoinUrl) || (isManualDoctorMeet ? '' : tc.meetingUrl || '');
                     return (

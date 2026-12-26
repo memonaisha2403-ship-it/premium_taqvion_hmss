@@ -11,6 +11,16 @@ import {
   getTodayIST,
   istSlotToIso,
 } from '../src/utils/format';
+import {
+  api,
+  clearDbCache,
+  createMemoryStorageAdapter,
+  getDb,
+  resetDbToSeed,
+  setStorageAdapter,
+} from '../src/api';
+import { persistDb } from '../src/api/store';
+import { ForbiddenError, TenantIsolationError } from '../src/types/common';
 
 test('Unit: IST date and slot formatting helpers', () => {
   assert.equal(istSlotToIso('2026-12-26', '09:15'), '2026-12-26T09:15:00+05:30');
@@ -376,4 +386,168 @@ test('Integration: Default Jitsi auto-provisioning, same room for doctor & patie
     }
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test('Identity mapping: Multi-role doctors, HR staff-ID links, appointmentId lookup, guardian consent, and strict denial', () => {
+  setStorageAdapter(createMemoryStorageAdapter());
+  clearDbCache();
+  const db = resetDbToSeed();
+  const founder = db.users.find((u) => u.id === 'usr-founder-super');
+  if (founder) founder.passwordDemo = 'TestFounder#2026!';
+  const doc1 = api.auth.login('doctor@arogyacare.in', 'demo123');
+  const doc2 = api.auth.login('rohan.mehta@arogyacare.in', 'demo123');
+  const nurse = api.auth.login('nurse@arogyacare.in', 'demo123');
+  const suryaOwner = api.auth.login('owner@suryahealth.in', 'demo123');
+
+  // 1. Multi-role doctor switched to hospital_admin can still join her own assigned consultation
+  const adminRoleId = doc1.availableRoleIds.find((rid) => rid.includes('hospital_admin'))!;
+  assert.ok(adminRoleId, 'doc1 should have hospital_admin role in seed');
+  const doc1AsAdmin = api.auth.switchRole(doc1, adminRoleId);
+  assert.equal(doc1AsAdmin.activeRoleCode, 'hospital_admin');
+  const ctxMulti = api.telemedicine.getRoomContext(doc1AsAdmin, 'tele-seed-1');
+  assert.equal(ctxMulti.participantRole, 'doctor');
+
+  // 2. Lookup by appointmentId works as well as teleconsultId
+  const seededTc = db.teleconsultSessions.find((t) => t.id === 'tele-seed-1')!;
+  const ctxByAppt = api.telemedicine.getRoomContext(doc1, seededTc.appointmentId);
+  assert.equal(ctxByAppt.teleconsult.id, 'tele-seed-1');
+  assert.equal(ctxByAppt.participantRole, 'doctor');
+
+  // 3. Doctor whose teleconsult.doctorId stores HR staff record ID (hrEmployees.id) instead of users.id can join
+  const ts = new Date().toISOString();
+  const templateEmp = db.hrEmployees.find((e) => e.tenantId === doc1.tenantId && e.deletedAt === null)!;
+  const doc1Emp = {
+    ...templateEmp,
+    id: 'emp-doc1-staff-id',
+    tenantId: doc1.tenantId,
+    hospitalId: doc1.hospitalId,
+    branchId: doc1.branchId,
+    employeeCode: 'DOC-001',
+    fullName: doc1.userName,
+    department: 'General Medicine',
+    status: 'active' as const,
+    linkedUserId: doc1.userId,
+    createdAt: ts,
+    createdBy: 'system',
+    updatedAt: ts,
+    updatedBy: 'system',
+    version: 1,
+    deletedAt: null,
+  };
+  db.hrEmployees.push(doc1Emp);
+  const hrLinkedTc = {
+    ...seededTc,
+    id: 'tele-hr-linked-test',
+    appointmentId: 'apt-hr-linked-test',
+    roomCode: 'TELE-HR-1',
+    doctorId: doc1Emp.id, // HR employee ID instead of users.id!
+  };
+  db.teleconsultSessions.push(hrLinkedTc);
+  persistDb(db);
+
+  assert.equal(api.telemedicine.isAssignedDoctor(doc1, hrLinkedTc), true);
+  assert.equal(api.telemedicine.getRoomContext(doc1, 'tele-hr-linked-test').participantRole, 'doctor');
+  assert.throws(() => api.telemedicine.getRoomContext(doc2, 'tele-hr-linked-test'), ForbiddenError);
+
+  // 4. Multi-role Surya owner+doctor (activeRoleCode === 'hospital_owner') can join his own Surya session,
+  //    but is strictly denied on Arogya (cross-tenant).
+  const suryaTc = {
+    ...seededTc,
+    id: 'tele-surya-owner-doc',
+    tenantId: suryaOwner.tenantId,
+    hospitalId: suryaOwner.hospitalId,
+    branchId: suryaOwner.branchId,
+    appointmentId: 'apt-surya-owner-doc',
+    roomCode: 'TELE-SURYA-1',
+    doctorId: suryaOwner.userId,
+  };
+  const suryaPat = db.patients.find((p) => p.tenantId === suryaOwner.tenantId && p.deletedAt === null)!;
+  suryaTc.patientId = suryaPat.id;
+  db.teleconsultSessions.push(suryaTc);
+  persistDb(db);
+
+  assert.equal(suryaOwner.activeRoleCode, 'hospital_owner');
+  assert.equal(api.telemedicine.getRoomContext(suryaOwner, 'tele-surya-owner-doc').participantRole, 'doctor');
+  assert.throws(() => api.telemedicine.getRoomContext(suryaOwner, 'tele-seed-1'), TenantIsolationError);
+
+  // 5. Patient portal with normalized +91 mobile matching, authorized guardian consent, and denied unauthorized minor/other patient
+  const patA = db.patients.find((p) => p.id === seededTc.patientId)!;
+  const minorPat = {
+    ...patA,
+    id: 'pat-minor-guardian-test',
+    uhid: 'UHID-MINOR-1',
+    fullName: 'Minor Child',
+    ageYears: 8,
+    mobile: `+91 ${patA.mobile}`, // formatted with +91 and space
+    guardianName: patA.fullName,
+    guardianRelation: 'Parent',
+  };
+  db.patients.push(minorPat);
+  const minorTc = {
+    ...seededTc,
+    id: 'tele-minor-test',
+    appointmentId: 'apt-minor-test',
+    roomCode: 'TELE-MIN-1',
+    patientId: minorPat.id,
+  };
+  db.teleconsultSessions.push(minorTc);
+  persistDb(db);
+
+  const otpReq = api.patientPortal.requestDemoOtp('9825099001');
+  const portalPatA = api.patientPortal.verifyDemoOtpLogin('9825099001', otpReq.demoOtpCode);
+
+  // Minor without active consent MUST be denied
+  assert.throws(() => api.telemedicine.getRoomContext(portalPatA, 'tele-minor-test'), ForbiddenError);
+
+  // Grant active guardian consent -> authorized guardian CAN join!
+  db.consents.push({
+    id: 'cons-minor-test',
+    tenantId: portalPatA.tenantId,
+    patientId: minorPat.id,
+    consentType: 'treatment',
+    consentVersion: 'v1',
+    language: 'en',
+    status: 'active',
+    grantedAt: ts,
+    revokedAt: null,
+    capturedBy: portalPatA.userId,
+    createdAt: ts,
+    createdBy: portalPatA.userId,
+    updatedAt: ts,
+    updatedBy: portalPatA.userId,
+    version: 1,
+    deletedAt: null,
+  });
+  persistDb(db);
+  assert.equal(api.telemedicine.getRoomContext(portalPatA, 'tele-minor-test').participantRole, 'patient');
+
+  // 6. Unauthorized users (Doctor B, Nurse, Patient B) receive clean user-facing error with no internal IDs
+  const otherPat = db.patients.find((p) => p.tenantId === portalPatA.tenantId && p.id !== patA.id && p.id !== minorPat.id)!;
+  const otherPatTc = {
+    ...seededTc,
+    id: 'tele-other-pat',
+    appointmentId: 'apt-other-pat',
+    roomCode: 'TELE-OTH-1',
+    patientId: otherPat.id,
+  };
+  db.teleconsultSessions.push(otherPatTc);
+  persistDb(db);
+
+  for (const [sess, id] of [
+    [doc2, 'tele-seed-1'],
+    [portalPatA, 'tele-other-pat'],
+  ] as const) {
+    assert.throws(
+      () => api.telemedicine.getRoomContext(sess, id),
+      (err: unknown) => {
+        assert.ok(err instanceof ForbiddenError);
+        assert.equal(
+          err.message,
+          'You are not authorized to join this appointment. Please contact hospital reception if you believe this is an error.'
+        );
+        return true;
+      }
+    );
+  }
+  assert.throws(() => api.telemedicine.getRoomContext(nurse, 'tele-seed-1'), ForbiddenError);
 });

@@ -81,7 +81,7 @@ export function DoctorHomePage() {
     if (!session) return [];
     try {
       const ws = api.telemedicine.getWorkspaceData(session);
-      return ws.sessions.filter((s) => s.doctorId === session.userId);
+      return ws.sessions.filter((s) => api.telemedicine.isAssignedDoctor(session, s));
     } catch {
       return [];
     }

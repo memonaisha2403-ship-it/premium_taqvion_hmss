@@ -53,8 +53,16 @@ function resolvePortalPatients(db: HmsDatabase, session: SessionContext): Patien
       !p.mergedIntoPatientId &&
       p.id === session.userId
   );
+  const hasTenantMembership = db.memberships.some(
+    (m) => m.userId === session.userId && m.tenantId === session.tenantId && m.deletedAt === null && isMembershipUsable(m)
+  );
   const user = !directById
-    ? db.users.find((u) => u.id === session.userId && u.tenantId === session.tenantId && u.deletedAt === null)
+    ? db.users.find(
+        (u) =>
+          u.id === session.userId &&
+          u.deletedAt === null &&
+          (u.tenantId === session.tenantId || hasTenantMembership)
+      )
     : undefined;
   const userMobile10 = last10Digits(user?.mobile);
   const primary =
@@ -79,6 +87,59 @@ function resolvePortalPatients(db: HmsDatabase, session: SessionContext): Patien
   );
 }
 
+function resolveDoctorIdentityIds(db: HmsDatabase, tenantId: string, idOrUserId: string): Set<string> {
+  const ids = new Set<string>();
+  if (!idOrUserId) return ids;
+  ids.add(idOrUserId);
+  for (const emp of db.hrEmployees) {
+    if (emp.tenantId !== tenantId || emp.deletedAt !== null) continue;
+    if (emp.linkedUserId === idOrUserId) {
+      ids.add(emp.id);
+    } else if (emp.id === idOrUserId && emp.linkedUserId) {
+      ids.add(emp.linkedUserId);
+    }
+  }
+  return ids;
+}
+
+function hasDoctorRoleInTenant(db: HmsDatabase, session: SessionContext, tenantId: string): boolean {
+  if (session.activeRoleCode === 'doctor' || session.activeRoleCode === 'resident') {
+    return true;
+  }
+  const roleIds = new Set<string>(session.availableRoleIds || []);
+  for (const m of db.memberships) {
+    if (m.userId === session.userId && m.tenantId === tenantId && isMembershipUsable(m)) {
+      for (const rid of m.roleIds) roleIds.add(rid);
+    }
+  }
+  return db.roles.some(
+    (r) =>
+      r.tenantId === tenantId &&
+      r.deletedAt === null &&
+      roleIds.has(r.id) &&
+      (r.code === 'doctor' || r.code === 'resident')
+  );
+}
+
+function isAssignedDoctorIdentity(
+  db: HmsDatabase,
+  session: SessionContext,
+  tc: TeleconsultSession,
+  apt?: Appointment
+): boolean {
+  if (!hasDoctorRoleInTenant(db, session, tc.tenantId)) return false;
+  const myIds = resolveDoctorIdentityIds(db, tc.tenantId, session.userId);
+  if (myIds.has(tc.doctorId)) return true;
+  if (apt?.doctorId && myIds.has(apt.doctorId)) return true;
+  return false;
+}
+
+function findTeleconsultByIdOrAppointment(db: HmsDatabase, idOrApptId: string): TeleconsultSession | undefined {
+  return db.teleconsultSessions.find(
+    (t) => t.deletedAt === null && (t.id === idOrApptId || t.appointmentId === idOrApptId)
+  );
+}
+
 function hasActiveMinorConsent(db: HmsDatabase, tenantId: string, patient: Patient): boolean {
   if (patient.ageYears >= 18) return true;
   if (!patient.guardianName?.trim()) return false;
@@ -92,31 +153,95 @@ function hasActiveMinorConsent(db: HmsDatabase, tenantId: string, patient: Patie
   );
 }
 
+function logTeleconsultAuthDiag(details: {
+  appointmentFound: boolean;
+  consultationFound: boolean;
+  activeRole: string;
+  doctorProfileResolved: boolean;
+  patientProfileResolved: boolean;
+  assignedDoctorMatches: boolean;
+  linkedPatientMatches: boolean;
+  tenantMatches: boolean;
+  allowed: boolean;
+  reason: string;
+}) {
+  if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+    console.warn('[teleconsult-auth]', details);
+  }
+}
+
 function assertParticipantAccess(
   db: HmsDatabase,
   session: SessionContext,
   tc: TeleconsultSession
 ): 'doctor' | 'patient' {
+  const tenantMatches = session.tenantId === tc.tenantId;
   assertTenantScope(db, session, tc.tenantId, 'telemedicine', tc.id);
-  if (session.activeRoleCode === 'patient_portal') {
+  const apt = db.appointments.find((a) => a.id === tc.appointmentId && a.deletedAt === null);
+
+  // Check if authenticated user is the linked patient or authorized guardian
+  const isPortalRole = session.activeRoleCode === 'patient_portal';
+  if (isPortalRole) {
     const family = resolvePortalPatients(db, session);
-    const pat = family.find((f) => f.id === tc.patientId);
+    const pat = family.find((f) => f.id === tc.patientId || (apt && f.id === apt.patientId));
     if (!pat) {
-      throw new ForbiddenError('Access denied: Only the linked patient or authorized minor guardian may access this room.');
+      logTeleconsultAuthDiag({
+        appointmentFound: Boolean(apt),
+        consultationFound: true,
+        activeRole: session.activeRoleCode,
+        doctorProfileResolved: false,
+        patientProfileResolved: family.length > 0,
+        assignedDoctorMatches: false,
+        linkedPatientMatches: false,
+        tenantMatches,
+        allowed: false,
+        reason: 'patient_mismatch',
+      });
+      throw new ForbiddenError(
+        'You are not authorized to join this appointment. Please contact hospital reception if you believe this is an error.'
+      );
     }
     if (!hasActiveMinorConsent(db, session.tenantId, pat)) {
-      throw new ForbiddenError('Access denied: Active guardian consent is required for minor teleconsultation.');
+      logTeleconsultAuthDiag({
+        appointmentFound: Boolean(apt),
+        consultationFound: true,
+        activeRole: session.activeRoleCode,
+        doctorProfileResolved: false,
+        patientProfileResolved: true,
+        assignedDoctorMatches: false,
+        linkedPatientMatches: true,
+        tenantMatches,
+        allowed: false,
+        reason: 'minor_guardian_consent_missing',
+      });
+      throw new ForbiddenError(
+        'Active guardian consent is required before joining this minor patient consultation. Please contact hospital reception.'
+      );
     }
     return 'patient';
   }
-  if (
-    (session.activeRoleCode === 'doctor' || session.activeRoleCode === 'resident') &&
-    session.userId === tc.doctorId
-  ) {
+
+  // Check if authenticated user is the assigned doctor (resolving multi-role doctors & HR staff ID links)
+  const hasDocRole = hasDoctorRoleInTenant(db, session, tc.tenantId);
+  const doctorMatches = isAssignedDoctorIdentity(db, session, tc, apt);
+  if (doctorMatches) {
     return 'doctor';
   }
+
+  logTeleconsultAuthDiag({
+    appointmentFound: Boolean(apt),
+    consultationFound: true,
+    activeRole: session.activeRoleCode,
+    doctorProfileResolved: hasDocRole,
+    patientProfileResolved: false,
+    assignedDoctorMatches: false,
+    linkedPatientMatches: false,
+    tenantMatches,
+    allowed: false,
+    reason: hasDocRole ? 'assigned_doctor_mismatch' : 'non_participant_role',
+  });
   throw new ForbiddenError(
-    'Access denied: Only the assigned doctor and the linked patient (or authorized guardian) may join this consultation room.'
+    'You are not authorized to join this appointment. Please contact hospital reception if you believe this is an error.'
   );
 }
 
@@ -1521,13 +1646,14 @@ export const telemedicineApi = {
     assertTenantScope(db, session, tc.tenantId, 'telemedicine', tc.id);
 
     // Patient can only cancel before consultation starts; clinical outcomes require assigned doctor or admin
+    const aptForStatus = db.appointments.find((a) => a.id === tc.appointmentId && a.deletedAt === null);
     if (session.activeRoleCode === 'patient_portal') {
       assertParticipantAccess(db, session, tc);
       if (input.outcome !== 'cancelled') {
         throw new ForbiddenError('Patients may only cancel upcoming sessions.');
       }
     } else if (session.activeRoleCode === 'doctor' || session.activeRoleCode === 'resident') {
-      if (tc.doctorId !== session.userId) {
+      if (!isAssignedDoctorIdentity(db, session, tc, aptForStatus)) {
         throw new ForbiddenError('Only the assigned doctor may update this consultation status.');
       }
     }
@@ -1596,10 +1722,16 @@ export const telemedicineApi = {
     return tc;
   },
 
+  isAssignedDoctor(session: SessionContext, tc: Pick<TeleconsultSession, 'tenantId' | 'doctorId' | 'appointmentId'>): boolean {
+    const db = getDb();
+    const apt = db.appointments.find((a) => a.id === tc.appointmentId && a.deletedAt === null);
+    return isAssignedDoctorIdentity(db, session, tc as TeleconsultSession, apt);
+  },
+
   getRoomContext(session: SessionContext, teleconsultId: string) {
     const db = getDb();
     requirePermission(db, session, 'telemedicine.view', 'telemedicine');
-    const tc = db.teleconsultSessions.find((t) => t.id === teleconsultId && t.deletedAt === null);
+    const tc = findTeleconsultByIdOrAppointment(db, teleconsultId);
     if (!tc) throw new NotFoundError('Teleconsultation session not found.');
     const participantRole = assertParticipantAccess(db, session, tc);
 

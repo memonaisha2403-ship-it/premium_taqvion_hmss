@@ -9606,11 +9606,13 @@ function filterDbForPatientSession(db, claims) {
   const sanitized = sanitizeDbForClient(db);
   const tid = claims.tenantId;
   const mobile = claims.patientMobile || "";
+  const mobile10 = normalizeIndianMobile(mobile).mobile10;
   const selfPatient = (sanitized.patients || []).find(
     (p) => p.id === claims.patientId && p.tenantId === tid && p.deletedAt === null && !p.mergedIntoPatientId
   );
+  const selfMobile10 = normalizeIndianMobile(selfPatient?.mobile || "").mobile10 || mobile10;
   const allowedPatients = selfPatient ? (sanitized.patients || []).filter(
-    (p) => p.tenantId === tid && p.deletedAt === null && !p.mergedIntoPatientId && (p.id === selfPatient.id || mobile && p.mobile === mobile)
+    (p) => p.tenantId === tid && p.deletedAt === null && !p.mergedIntoPatientId && (p.id === selfPatient.id || Boolean(selfMobile10) && normalizeIndianMobile(p.mobile || "").mobile10 === selfMobile10)
   ) : [];
   const allowedPatientIds = new Set(allowedPatients.map((p) => p.id));
   const out = {
@@ -12666,10 +12668,61 @@ async function createApiApp() {
     };
     const resolveDoctorMeeting = (params) => {
       const tc = params.teleconsultId ? (serverDb.teleconsultSessions || []).find(
-        (s) => s.id === params.teleconsultId && s.deletedAt === null
+        (s) => s.deletedAt === null && (s.id === params.teleconsultId || s.appointmentId === params.teleconsultId)
       ) : void 0;
       const appt = params.appointmentId ? (serverDb.appointments || []).find((a) => a.id === params.appointmentId && a.deletedAt === null) : tc?.appointmentId ? (serverDb.appointments || []).find((a) => a.id === tc.appointmentId && a.deletedAt === null) : void 0;
+      const resolveDoctorIds = (tenantId, idOrUserId) => {
+        const ids = /* @__PURE__ */ new Set();
+        if (!idOrUserId) return ids;
+        ids.add(idOrUserId);
+        for (const emp of serverDb.hrEmployees || []) {
+          if (emp.tenantId !== tenantId || emp.deletedAt !== null) continue;
+          if (emp.linkedUserId === idOrUserId) ids.add(emp.id);
+          else if (emp.id === idOrUserId && emp.linkedUserId) ids.add(emp.linkedUserId);
+        }
+        return ids;
+      };
+      const resolveFamilyPatientIds = (tenantId, hospitalId, patientId) => {
+        const allowed = /* @__PURE__ */ new Set();
+        if (!patientId) return allowed;
+        const primary = (serverDb.patients || []).find(
+          (p) => p.id === patientId && p.tenantId === tenantId && p.hospitalId === hospitalId && p.deletedAt === null && !p.mergedIntoPatientId
+        );
+        if (!primary) return allowed;
+        const primaryMob10 = normalizeIndianMobile(primary.mobile || "").mobile10;
+        for (const p of serverDb.patients || []) {
+          if (p.tenantId !== tenantId || p.hospitalId !== hospitalId || p.deletedAt !== null || p.mergedIntoPatientId) {
+            continue;
+          }
+          if (p.id === primary.id || primaryMob10 && normalizeIndianMobile(p.mobile || "").mobile10 === primaryMob10) {
+            allowed.add(p.id);
+          }
+        }
+        return allowed;
+      };
+      const hasMinorGuardianConsent = (tenantId, patientId) => {
+        if (!patientId) return false;
+        const pat = (serverDb.patients || []).find((p) => p.id === patientId && p.tenantId === tenantId && p.deletedAt === null);
+        if (!pat) return false;
+        if (pat.ageYears >= 18) return true;
+        if (!pat.guardianName?.trim()) return false;
+        return (serverDb.consents || []).some(
+          (c) => c.tenantId === tenantId && c.patientId === pat.id && (c.consentType === "treatment" || c.consentType === "data_sharing") && c.status === "active" && c.deletedAt === null
+        );
+      };
       if (tc && (tc.tenantId !== params.tenantId || tc.hospitalId !== params.hospitalId)) {
+        console.warn("[teleconsult-auth]", {
+          appointmentFound: Boolean(appt),
+          consultationFound: true,
+          activeRole: params.actorRole,
+          doctorProfileResolved: false,
+          patientProfileResolved: false,
+          assignedDoctorMatches: false,
+          linkedPatientMatches: false,
+          tenantMatches: false,
+          allowed: false,
+          reason: "cross_hospital_or_tenant"
+        });
         appendServerAudit(
           { userId: params.actorUserId, userName: params.actorName, actorRole: params.actorRole, tenantId: params.tenantId, hospitalId: params.hospitalId },
           "access_denied",
@@ -12682,7 +12735,7 @@ async function createApiApp() {
           status: 403,
           provider: "google_meet_manual",
           state: "forbidden",
-          message: "Cross-hospital access denied.",
+          message: "You are not authorized to join this appointment. Please contact hospital reception if you believe this is an error.",
           recordingDisabledByDefault: true
         };
       }
@@ -12692,7 +12745,7 @@ async function createApiApp() {
           status: 403,
           provider: "google_meet_manual",
           state: "forbidden",
-          message: "Cross-hospital appointment access denied.",
+          message: "You are not authorized to join this appointment. Please contact hospital reception if you believe this is an error.",
           recordingDisabledByDefault: true
         };
       }
@@ -12710,24 +12763,73 @@ async function createApiApp() {
           };
         }
         const linkedPatientId = tc?.patientId || appt?.patientId;
-        if (!params.patientId || linkedPatientId !== params.patientId) {
+        const allowedFamily = resolveFamilyPatientIds(params.tenantId, params.hospitalId, params.patientId);
+        if (!linkedPatientId || !allowedFamily.has(linkedPatientId)) {
+          console.warn("[teleconsult-auth]", {
+            appointmentFound: Boolean(appt),
+            consultationFound: Boolean(tc),
+            activeRole: params.actorRole,
+            doctorProfileResolved: false,
+            patientProfileResolved: allowedFamily.size > 0,
+            assignedDoctorMatches: false,
+            linkedPatientMatches: false,
+            tenantMatches: true,
+            allowed: false,
+            reason: "patient_mismatch"
+          });
           return {
             ok: false,
             status: 403,
             provider: "google_meet_manual",
             state: "forbidden",
-            message: "You are not authorized to access another patient consultation.",
+            message: "You are not authorized to join this appointment. Please contact hospital reception if you believe this is an error.",
+            recordingDisabledByDefault: true
+          };
+        }
+        if (!hasMinorGuardianConsent(params.tenantId, linkedPatientId)) {
+          console.warn("[teleconsult-auth]", {
+            appointmentFound: Boolean(appt),
+            consultationFound: Boolean(tc),
+            activeRole: params.actorRole,
+            doctorProfileResolved: false,
+            patientProfileResolved: true,
+            assignedDoctorMatches: false,
+            linkedPatientMatches: true,
+            tenantMatches: true,
+            allowed: false,
+            reason: "minor_guardian_consent_missing"
+          });
+          return {
+            ok: false,
+            status: 403,
+            provider: "google_meet_manual",
+            state: "forbidden",
+            message: "Active guardian consent is required before joining this minor patient consultation. Please contact hospital reception.",
             recordingDisabledByDefault: true
           };
         }
       } else if (params.actorRole === "doctor") {
-        if (effectiveDoctorId !== params.actorUserId) {
+        const actorDocIds = resolveDoctorIds(params.tenantId, params.actorUserId);
+        const doctorMatches = actorDocIds.has(effectiveDoctorId) || (appt?.doctorId ? actorDocIds.has(appt.doctorId) : false);
+        if (!doctorMatches) {
+          console.warn("[teleconsult-auth]", {
+            appointmentFound: Boolean(appt),
+            consultationFound: Boolean(tc),
+            activeRole: params.actorRole,
+            doctorProfileResolved: true,
+            patientProfileResolved: false,
+            assignedDoctorMatches: false,
+            linkedPatientMatches: false,
+            tenantMatches: true,
+            allowed: false,
+            reason: "assigned_doctor_mismatch"
+          });
           return {
             ok: false,
             status: 403,
             provider: "google_meet_manual",
             state: "forbidden",
-            message: "Only the assigned doctor may access this consultation meeting.",
+            message: "You are not authorized to join this appointment. Please contact hospital reception if you believe this is an error.",
             recordingDisabledByDefault: true
           };
         }
@@ -13326,22 +13428,47 @@ async function createApiApp() {
         return;
       }
       const tc = (serverDb.teleconsultSessions || []).find(
-        (s) => s.id === teleconsultId && s.deletedAt === null && s.tenantId === ctx.tenantId
+        (s) => s.deletedAt === null && s.tenantId === ctx.tenantId && (s.id === teleconsultId || s.appointmentId === teleconsultId)
       );
       if (!tc) {
         res.status(404).json({ code: "NOT_FOUND", message: "Teleconsultation session not found." });
         return;
       }
       if (tc.hospitalId !== hospitalId) {
-        res.status(403).json({ code: "CROSS_HOSPITAL_DENIED", message: "Teleconsultation does not belong to this hospital." });
+        res.status(403).json({ code: "CROSS_HOSPITAL_DENIED", message: "You are not authorized to join this appointment. Please contact hospital reception if you believe this is an error." });
         return;
       }
       if (tc.branchId && ctx.allowedBranchIds.size > 0 && !ctx.allowedBranchIds.has(tc.branchId)) {
         res.status(403).json({ code: "CROSS_BRANCH_DENIED", message: "You do not have access to start a consultation in this branch." });
         return;
       }
-      if (!ctx.isDoctor || tc.doctorId !== claims.sub) {
-        res.status(403).json({ code: "FORBIDDEN", message: "Only the assigned doctor can start and admit the patient into this consultation." });
+      const actorDoctorIds = /* @__PURE__ */ new Set([claims.sub]);
+      for (const emp of serverDb.hrEmployees || []) {
+        if (emp.tenantId !== ctx.tenantId || emp.deletedAt !== null) continue;
+        if (emp.linkedUserId === claims.sub) actorDoctorIds.add(emp.id);
+        else if (emp.id === claims.sub && emp.linkedUserId) actorDoctorIds.add(emp.linkedUserId);
+      }
+      const apptForStart = (serverDb.appointments || []).find(
+        (a) => a.id === tc.appointmentId && a.tenantId === ctx.tenantId && a.deletedAt === null
+      );
+      const isAssignedDoctorForStart = ctx.isDoctor && (actorDoctorIds.has(tc.doctorId) || (apptForStart?.doctorId ? actorDoctorIds.has(apptForStart.doctorId) : false));
+      if (!isAssignedDoctorForStart) {
+        console.warn("[teleconsult-auth]", {
+          appointmentFound: Boolean(apptForStart),
+          consultationFound: true,
+          activeRole: ctx.roleCode,
+          doctorProfileResolved: ctx.isDoctor,
+          patientProfileResolved: false,
+          assignedDoctorMatches: false,
+          linkedPatientMatches: false,
+          tenantMatches: true,
+          allowed: false,
+          reason: ctx.isDoctor ? "assigned_doctor_mismatch" : "non_doctor_start"
+        });
+        res.status(403).json({
+          code: "FORBIDDEN",
+          message: "You are not authorized to join this appointment. Please contact hospital reception if you believe this is an error."
+        });
         return;
       }
       if (tc.status === "cancelled" || tc.status === "completed" || tc.status === "no_show") {
