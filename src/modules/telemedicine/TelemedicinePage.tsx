@@ -34,7 +34,7 @@ import type { PaymentMode } from '../../types/billing';
 import type { DayOfWeek, ScheduleSession } from '../../types/opd';
 import type { DrugScheduleClass } from '../../types/pharmacy';
 import type { DoctorMeetingBookingStatus, TeleconsultSchedule } from '../../types/telemedicine';
-import { formatINR, formatISTDateTime } from '../../utils/format';
+import { formatINR, formatISTDateLabel, formatISTDateTime, formatISTSlotTime, getTodayIST, istSlotToIso } from '../../utils/format';
 import {
   buildVideoConsultWhatsAppMessage,
   INVALID_WHATSAPP_NUMBER_MESSAGE,
@@ -46,6 +46,7 @@ import {
 import { HospitalBrandMark } from '../../components/common/HospitalBrandMark';
 import { WhatsAppShareButton } from '../../components/common/WhatsAppShareButton';
 import { DoctorMeetingLinksManager } from '../../components/telemedicine/DoctorMeetingLinksManager';
+import { VideoConsultModal } from '../../components/telemedicine/VideoConsultModal';
 import { Button, ErrorState, Input, Modal, Select, StatusChip } from '../../components/ui';
 import { TelemedicineRoomModal } from './TelemedicineRoomModal';
 
@@ -82,11 +83,19 @@ export function TelemedicinePage() {
   const [startingConsultId, setStartingConsultId] = useState<string | null>(null);
   const [repairingSessionId, setRepairingSessionId] = useState<string | null>(null);
   const [doctorOpenMeetUrl, setDoctorOpenMeetUrl] = useState<{
+    teleconsultId: string;
+    appointmentId: string;
     doctorName: string;
     patientName: string;
+    departmentName?: string;
+    scheduledDate?: string;
+    slotTime?: string;
+    sessionStatus?: string;
+    provider: string;
     url: string;
     mode: 'start' | 'rejoin';
     roomCode?: string;
+    waitingMessage?: string;
   } | null>(null);
 
   useEffect(() => subscribeCloudSync((st) => setCloudSync(st)), []);
@@ -123,7 +132,7 @@ export function TelemedicinePage() {
   const [newPatientAge, setNewPatientAge] = useState('30');
   const [patientId, setPatientId] = useState('');
   const [doctorId, setDoctorId] = useState('');
-  const [schedDate, setSchedDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [schedDate, setSchedDate] = useState(() => getTodayIST());
   const [slotTime, setSlotTime] = useState('');
   const [complaint, setComplaint] = useState('');
   const [isFirstConsult, setIsFirstConsult] = useState(false);
@@ -318,7 +327,7 @@ export function TelemedicinePage() {
     (s) => s.status === 'booked' || s.status === 'patient_waiting' || s.status === 'in_consultation'
   );
 
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = getTodayIST();
   const displayedSessions = myOrBranchSessions.filter((s) => {
     if (queueFilter === 'all') return true;
     if (queueFilter === 'today') return s.scheduledDate === todayIso;
@@ -468,9 +477,8 @@ export function TelemedicinePage() {
     roomError?: string;
   }> => {
     try {
-      const startIso = new Date(`${target.scheduledDate}T${target.slotTime}:00`).toISOString();
+      const startIso = istSlotToIso(target.scheduledDate, target.slotTime);
       const preferredProvider =
-        videoProviderMode === 'google_meet_manual' ||
         docMeetStatus?.configStatus === 'configured' ||
         docMeetStatus?.configStatus === 'disabled'
           ? 'google_meet_manual'
@@ -677,7 +685,7 @@ export function TelemedicinePage() {
     } catch (err) {
       pushToast({
         variant: 'error',
-        title: 'Booking blocked',
+        title: 'Unable to book',
         message: toFriendlyError(err, 'Unable to confirm appointment.'),
       });
     } finally {
@@ -807,7 +815,7 @@ export function TelemedicinePage() {
       pushToast({ variant: 'info', title: `Updated to ${outcome.replace('_', ' ')}` });
       refresh();
     } catch (err) {
-      pushToast({ variant: 'error', title: 'Transition blocked', message: err instanceof Error ? err.message : '' });
+      pushToast({ variant: 'error', title: 'Unable to update', message: err instanceof Error ? err.message : '' });
     }
   };
 
@@ -825,7 +833,7 @@ export function TelemedicinePage() {
     setRepairingSessionId(tc.id);
     try {
       await flushSyncNow().catch(() => false);
-      const startIso = new Date(`${tc.scheduledDate}T${tc.slotTime}:00`).toISOString();
+      const startIso = istSlotToIso(tc.scheduledDate, tc.slotTime);
       const gen = await integrationsClient.generateVideoMeeting({
         hospitalId: session.hospitalId,
         teleconsultId: tc.id,
@@ -854,7 +862,7 @@ export function TelemedicinePage() {
     } catch (err) {
       pushToast({
         variant: 'error',
-        title: 'Repair blocked',
+        title: 'Unable to prepare room',
         message: toFriendlyError(err, 'Doctor Google Meet link is not configured or unavailable.'),
       });
     } finally {
@@ -871,28 +879,38 @@ export function TelemedicinePage() {
         teleconsultId: tcId,
       });
       await pullServerSnapshot(false).catch(() => false);
+      const s = sessions.find((x) => x.id === tcId);
+      const provider = out.meeting?.provider || s?.videoProvider || 'jitsi';
       pushToast({
         variant: 'success',
-        title: out.rejoined ? 'Ready to rejoin your Google Meet room' : 'Consultation started — patient admitted',
-        message: out.rejoined
-          ? 'Reopening your assigned Google Meet room without creating a new session.'
-          : 'Waiting room notified: your patient can now click Join Google Meet.',
+        title: out.rejoined ? 'Rejoining Video Consultation' : 'Consultation Started — Room Ready',
+        message:
+          provider === 'google_meet_manual'
+            ? 'Your patient waiting room now shows that you are ready.'
+            : 'Opening your video consultation room. Your patient joins the exact same room.',
       });
-      if (out.meeting?.meetingUrl && out.meeting.provider === 'google_meet_manual') {
-        const s = sessions.find((x) => x.id === tcId);
+      if (out.meeting?.meetingUrl) {
         setDoctorOpenMeetUrl({
+          teleconsultId: tcId,
+          appointmentId: s?.appointmentId || tcId,
           doctorName: s?.doctorName || session.userName || 'Doctor',
           patientName: s?.patientName || 'Patient',
+          departmentName: s?.departmentName,
+          scheduledDate: s?.scheduledDate,
+          slotTime: s?.slotTime,
+          sessionStatus: out.status || 'in_consultation',
+          provider,
           url: out.meeting.meetingUrl,
           mode: out.rejoined ? 'rejoin' : 'start',
           roomCode: s?.roomCode,
+          waitingMessage: s?.status === 'patient_waiting' ? undefined : 'Waiting for patient to join',
         });
       }
       refresh();
     } catch (err) {
       pushToast({
         variant: 'error',
-        title: 'Cannot start consultation',
+        title: 'Unable to join consultation',
         message: err instanceof Error ? err.message : 'Unable to start consultation right now.',
       });
     } finally {
@@ -911,8 +929,15 @@ export function TelemedicinePage() {
       if (res.ok && res.meetingUrl) {
         const s = sessions.find((x) => x.id === tcId);
         setDoctorOpenMeetUrl({
+          teleconsultId: tcId,
+          appointmentId: s?.appointmentId || tcId,
           doctorName: s?.doctorName || session.userName || 'Doctor',
           patientName: s?.patientName || 'Patient',
+          departmentName: s?.departmentName,
+          scheduledDate: s?.scheduledDate,
+          slotTime: s?.slotTime,
+          sessionStatus: s?.status || 'in_consultation',
+          provider: res.provider || s?.videoProvider || 'jitsi',
           url: res.meetingUrl,
           mode: s?.status === 'in_consultation' ? 'rejoin' : 'start',
           roomCode: s?.roomCode,
@@ -920,15 +945,15 @@ export function TelemedicinePage() {
       } else {
         pushToast({
           variant: 'warning',
-          title: 'Google Meet unavailable',
-          message: res.message || 'Meeting link is not ready for this consultation.',
+          title: 'Video room unavailable',
+          message: res.message || 'Please contact reception if you need help opening this consultation.',
         });
       }
     } catch (err) {
       pushToast({
         variant: 'error',
-        title: 'Unable to open Google Meet',
-        message: err instanceof Error ? err.message : 'Access denied or room not configured.',
+        title: 'Unable to open video consultation',
+        message: err instanceof Error ? err.message : 'Please try again in a moment.',
       });
     } finally {
       setOpeningMeetId(null);
@@ -1289,7 +1314,7 @@ export function TelemedicinePage() {
                             />
                           </div>
                           <div className="text-[11px] text-slate-600">
-                            <span className="font-mono text-slate-500">Appt ID: {tc.appointmentId}</span> · {tc.scheduledDate} · {tc.slotTime} ·{' '}
+                            <span className="font-mono text-slate-500">Appt ID: {tc.roomCode || tc.appointmentId}</span> · {formatISTDateLabel(tc.scheduledDate)} · {formatISTSlotTime(tc.slotTime)} ·{' '}
                             <strong>{tc.doctorName}</strong> ({tc.departmentName}) · {tc.chiefComplaint}
                           </div>
                           <div className="text-[11px] text-slate-500 flex flex-wrap gap-3 items-center">
@@ -1436,26 +1461,24 @@ export function TelemedicinePage() {
                                 isLoading={startingConsultId === tc.id}
                                 onClick={() => void handleDoctorStartConsultation(tc.id)}
                               >
-                                Start Video Consultation
+                                Join Video Consultation
                               </Button>
                               <Button variant="outline" size="sm" onClick={() => handleDoctorReady(tc.id)}>
                                 Doctor Ready Alert
                               </Button>
                             </>
                           )}
-                          {isAssignedDoctor &&
-                            isManualDoctorMeet &&
-                            tc.status === 'in_consultation' && (
-                              <Button
-                                variant="primary"
-                                size="sm"
-                                leftIcon={<ExternalLink className="h-3.5 w-3.5" />}
-                                isLoading={openingMeetId === tc.id}
-                                onClick={() => void handleDoctorOpenGoogleMeet(tc.id)}
-                              >
-                                Rejoin Video Consultation
-                              </Button>
-                            )}
+                          {isAssignedDoctor && tc.status === 'in_consultation' && (
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              leftIcon={<ExternalLink className="h-3.5 w-3.5" />}
+                              isLoading={openingMeetId === tc.id}
+                              onClick={() => void handleDoctorOpenGoogleMeet(tc.id)}
+                            >
+                              Rejoin Consultation
+                            </Button>
+                          )}
                           <Link to={`/patients/${tc.patientId}`}>
                             <Button variant="outline" size="sm">
                               View Patient
@@ -1741,9 +1764,9 @@ export function TelemedicinePage() {
                     </div>
                   </div>
                   <div>
-                    <div className="text-[11px] text-slate-500">Date &amp; Time</div>
+                    <div className="text-[11px] text-slate-500">Date &amp; Time (IST)</div>
                     <div className="font-semibold text-[#020B2D]">
-                      {confirmedBooking.scheduledDate} · {confirmedBooking.slotTime}
+                      {formatISTDateLabel(confirmedBooking.scheduledDate)} · {formatISTSlotTime(confirmedBooking.slotTime)}
                     </div>
                   </div>
                   <div>
@@ -2690,51 +2713,46 @@ export function TelemedicinePage() {
         </div>
       </Modal>
 
-      {/* Doctor Open / Rejoin Google Meet Modal */}
-      <Modal
+      {/* Unified Doctor Video Consultation Modal (Embedded Jitsi or Google Meet Launch) */}
+      <VideoConsultModal
         open={Boolean(doctorOpenMeetUrl)}
         onClose={() => setDoctorOpenMeetUrl(null)}
-        title={
-          doctorOpenMeetUrl?.mode === 'rejoin'
-            ? 'Rejoin Video Consultation (Google Meet)'
-            : 'Start Video Consultation (Google Meet)'
-        }
-        subtitle={
+        role="doctor"
+        provider={doctorOpenMeetUrl?.provider || 'jitsi'}
+        meetingUrl={doctorOpenMeetUrl?.url || ''}
+        participantName={doctorOpenMeetUrl?.doctorName || session.userName}
+        counterpartyName={doctorOpenMeetUrl?.patientName || 'Patient'}
+        departmentName={doctorOpenMeetUrl?.departmentName}
+        appointmentId={doctorOpenMeetUrl?.appointmentId || ''}
+        roomCode={doctorOpenMeetUrl?.roomCode}
+        scheduledDate={doctorOpenMeetUrl?.scheduledDate}
+        slotTime={doctorOpenMeetUrl?.slotTime}
+        sessionStatus={doctorOpenMeetUrl?.sessionStatus}
+        waitingMessage={doctorOpenMeetUrl?.waitingMessage}
+        onEndConsultation={
           doctorOpenMeetUrl
-            ? `${doctorOpenMeetUrl.doctorName} — Patient: ${doctorOpenMeetUrl.patientName}${doctorOpenMeetUrl.roomCode ? ` (${doctorOpenMeetUrl.roomCode})` : ''}`
+            ? () => {
+                try {
+                  api.telemedicine.completeOrCloseSession(session, doctorOpenMeetUrl.teleconsultId, {
+                    outcome: 'completed',
+                    reasonOrNotes: 'Completed by assigned doctor from video room',
+                  });
+                  void flushSyncNow();
+                  pushToast({ variant: 'success', title: 'Consultation completed' });
+                  setDoctorOpenMeetUrl(null);
+                  refresh();
+                } catch (err) {
+                  pushToast({ variant: 'error', title: 'Complete failed', message: err instanceof Error ? err.message : '' });
+                }
+              }
             : undefined
         }
-        maxWidthClass="max-w-md"
-        footer={
-          <div className="flex items-center justify-end gap-2">
-            <Button variant="outline" size="sm" onClick={() => setDoctorOpenMeetUrl(null)}>
-              Close
-            </Button>
-            {doctorOpenMeetUrl && (
-              <a
-                href={doctorOpenMeetUrl.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#020B2D] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0b1b54]"
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-                {doctorOpenMeetUrl.mode === 'rejoin' ? 'Rejoin Google Meet' : 'Open Google Meet'}
-              </a>
-            )}
-          </div>
+        onRejoin={
+          doctorOpenMeetUrl
+            ? () => void handleDoctorOpenGoogleMeet(doctorOpenMeetUrl.teleconsultId)
+            : undefined
         }
-      >
-        <div className="space-y-2.5 text-xs text-slate-700">
-          <p>
-            {doctorOpenMeetUrl?.mode === 'rejoin'
-              ? 'This reopens your exact same saved Google Meet room without creating a new room or changing your patient link.'
-              : 'Your patient waiting room has been notified that you are ready. Click below to open your assigned Google Meet room in a new tab.'}
-          </p>
-          <p className="text-[11px] text-slate-500">
-            Because Google Meet admission is controlled by Google Meet host settings, keep <strong>Ask to join / Host Management</strong> enabled. After finishing, click <strong>Complete Consultation</strong> in My Online Appointments.
-          </p>
-        </div>
-      </Modal>
+      />
 
       {/* Video Room Modal */}
       <TelemedicineRoomModal

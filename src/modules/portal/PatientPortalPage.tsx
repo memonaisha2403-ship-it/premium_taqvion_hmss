@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -22,6 +22,8 @@ import {
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../../api';
+import { pullServerSnapshot } from '../../api/cloudSync';
+import { doctorMeetingLinksClient } from '../../api/doctorMeetingLinksClient';
 import { integrationsClient } from '../../api/integrationsClient';
 import { DPDP_STANDALONE_NOTICES } from '../../api/seedStep10';
 import { useAuthStore } from '../../store/useAuthStore';
@@ -29,11 +31,12 @@ import { useToastStore } from '../../store/useToastStore';
 import type { LanguageCode } from '../../types/auth';
 import type { DpdpRequestType } from '../../types/compliance';
 import type { ConsentType } from '../../types/patient';
-import { formatINR, formatISTDateTime } from '../../utils/format';
+import { formatINR, formatISTDateLabel, formatISTDateTime, formatISTSlotTime, getTodayIST } from '../../utils/format';
 import { Button, ErrorState, Input, Modal, Select, StatusChip, Textarea } from '../../components/ui';
 import { HospitalBrandMark } from '../../components/common/HospitalBrandMark';
 import { PWAInstallButton } from '../../components/layout/PWAInstallButton';
 import { OfflineIndicator } from '../../components/layout/OfflineIndicator';
+import { VideoConsultModal } from '../../components/telemedicine/VideoConsultModal';
 import { TelemedicineRoomModal } from '../telemedicine/TelemedicineRoomModal';
 
 type PortalTab = 'home' | 'appointments' | 'records' | 'bills' | 'consent';
@@ -107,10 +110,40 @@ export function PatientPortalPage() {
   // Booking form
   const [visitMode, setVisitMode] = useState<'opd' | 'teleconsultation'>('opd');
   const [doctorId, setDoctorId] = useState('');
-  const [aptDate, setAptDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [aptDate, setAptDate] = useState(() => getTodayIST());
   const [slotTime, setSlotTime] = useState('10:30');
   const [complaint, setComplaint] = useState('');
   const [activeTeleRoomId, setActiveTeleRoomId] = useState<string | null>(null);
+  const [joiningTeleId, setJoiningTeleId] = useState<string | null>(null);
+  const [videoModal, setVideoModal] = useState<{
+    teleconsultId: string;
+    appointmentId: string;
+    doctorName: string;
+    departmentName?: string;
+    roomCode?: string;
+    scheduledDate?: string;
+    slotTime?: string;
+    sessionStatus?: string;
+    provider: string;
+    meetingUrl: string;
+    waitingMessage?: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!session?.hospitalId) return;
+    let active = true;
+    const syncId = window.setInterval(() => {
+      void pullServerSnapshot(false)
+        .then((updated) => {
+          if (active && updated) setTick((t) => t + 1);
+        })
+        .catch(() => {});
+    }, 8000);
+    return () => {
+      active = false;
+      window.clearInterval(syncId);
+    };
+  }, [session?.hospitalId]);
 
   // UPI Modal
   const [upiBillId, setUpiBillId] = useState<string | null>(null);
@@ -586,96 +619,140 @@ export function PatientPortalPage() {
 
           {/* Video Teleconsultation Sessions */}
           <div className={`${cardCls} space-y-2.5`}>
-            <div className="flex items-center justify-between">
-              <h2 className={headingCls}>Video Teleconsultations ({myTeleSessions.length})</h2>
-              <StatusChip tone="blue" label="Consent-Protected Video Room" />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className={headingCls}>Your Online Doctor Appointments ({myTeleSessions.length})</h2>
+              <StatusChip tone="blue" label="Secure Video Room" />
             </div>
             {myTeleSessions.length === 0 ? (
-              <p className="text-slate-500">No video teleconsultations booked yet.</p>
+              <p className="text-slate-500">No online consultations booked yet.</p>
             ) : (
               <div className="space-y-2.5">
                 {myTeleSessions.map((tc) => {
                   const isManualDoctorMeet = tc.videoProvider === 'google_meet_manual';
-                  const providerLabel =
-                    tc.videoProvider === 'google_meet_manual' || tc.videoProvider === 'google_meet'
-                      ? 'Google Meet'
-                      : tc.videoProvider === 'jitsi'
-                        ? 'Jitsi Meet'
-                        : tc.videoProvider === 'manual'
-                          ? 'Verified Link'
-                          : 'Pending Setup';
-                  const isReady = isManualDoctorMeet
-                    ? Boolean(tc.consultJoinUrl && tc.status === 'in_consultation')
-                    : Boolean(tc.meetingUrl && tc.meetingProviderStatus === 'created');
-                  const hasWaitingLink = isManualDoctorMeet && Boolean(tc.consultJoinUrl);
+                  const isClosed =
+                    tc.status === 'completed' || tc.status === 'cancelled' || tc.status === 'no_show';
+                  const isLive = tc.status === 'in_consultation';
+                  const statusTone =
+                    tc.status === 'completed'
+                      ? 'green'
+                      : tc.status === 'cancelled' || tc.status === 'no_show'
+                        ? 'red'
+                        : isLive
+                          ? 'green'
+                          : 'blue';
+                  const statusLabel =
+                    tc.status === 'completed'
+                      ? 'Completed'
+                      : tc.status === 'cancelled'
+                        ? 'Cancelled'
+                        : tc.status === 'no_show'
+                          ? 'Missed'
+                          : isLive
+                            ? 'In Consultation'
+                            : tc.status === 'patient_waiting'
+                              ? 'Ready — Waiting for Doctor'
+                              : 'Confirmed';
+
+                  const handlePatientJoin = async () => {
+                    setJoiningTeleId(tc.id);
+                    try {
+                      const res = await doctorMeetingLinksClient.resolveAppointmentMeeting({
+                        hospitalId: tc.hospitalId,
+                        teleconsultId: tc.id,
+                      });
+                      if (res.ok && res.meetingUrl) {
+                        setVideoModal({
+                          teleconsultId: tc.id,
+                          appointmentId: tc.appointmentId,
+                          doctorName: tc.doctorName,
+                          departmentName: tc.departmentName,
+                          roomCode: tc.roomCode,
+                          scheduledDate: tc.scheduledDate,
+                          slotTime: tc.slotTime,
+                          sessionStatus: tc.status,
+                          provider: res.provider || tc.videoProvider || 'jitsi',
+                          meetingUrl: res.meetingUrl,
+                          waitingMessage:
+                            tc.status === 'in_consultation' ? undefined : 'Waiting for doctor to join',
+                        });
+                        return;
+                      }
+                      if (
+                        (res.state === 'waiting_for_doctor' ||
+                          res.state === 'waiting_previous_consultation') &&
+                        tc.consultJoinUrl
+                      ) {
+                        window.location.assign(tc.consultJoinUrl);
+                        return;
+                      }
+                      pushToast({
+                        variant: 'warning',
+                        title: 'Unable to join right now',
+                        message:
+                          res.message ||
+                          'Your consultation room is being prepared. Please try again in a moment or contact hospital reception.',
+                      });
+                    } catch (err) {
+                      if (isManualDoctorMeet && tc.consultJoinUrl) {
+                        window.location.assign(tc.consultJoinUrl);
+                        return;
+                      }
+                      pushToast({
+                        variant: 'error',
+                        title: 'Unable to join consultation',
+                        message:
+                          err instanceof Error
+                            ? err.message
+                            : 'Please try again or contact hospital reception for help.',
+                      });
+                    } finally {
+                      setJoiningTeleId(null);
+                    }
+                  };
+
                   return (
-                    <div key={tc.id} className="rounded-lg border border-slate-200 p-3 flex flex-wrap items-center justify-between gap-3">
-                      <div>
+                    <div
+                      key={tc.id}
+                      className="rounded-lg border border-slate-200 p-3.5 flex flex-wrap items-center justify-between gap-3"
+                    >
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="text-[11px] font-bold uppercase tracking-wider text-blue-700">
+                          Your Online Doctor Appointment
+                        </div>
                         <div className="font-bold text-[#020B2D]">
-                          {tc.scheduledDate} · {tc.slotTime} — {tc.doctorName} ({tc.roomCode})
+                          {tc.doctorName} · <span className="font-normal text-slate-600">{tc.departmentName}</span>
                         </div>
-                        <div className="text-xs text-slate-600">
-                          {tc.departmentName} · {providerLabel} · Fee {formatINR(tc.feePaise)} ({tc.paymentStatus.toUpperCase()}) · {tc.chiefComplaint}
+                        <div className="text-xs text-slate-700">
+                          {formatISTDateLabel(tc.scheduledDate)} · {formatISTSlotTime(tc.slotTime)} ·{' '}
+                          <span className="font-mono text-[11px] text-slate-500">Appt: {tc.roomCode || tc.appointmentId}</span>
                         </div>
-                        {(tc.status === 'booked' || tc.status === 'patient_waiting' || tc.status === 'in_consultation') && (
-                          <div className="text-[11px] text-amber-800 mt-0.5">
-                            {isReady
-                              ? 'Your doctor is ready — click Join Online Consultation to enter.'
-                              : hasWaitingLink
-                                ? 'In waiting queue — click Join Online Consultation to open the HMS Virtual Waiting Room.'
-                                : tc.meetingRoomStatus === 'room_pending'
-                                  ? 'Online room setup is pending. Please contact reception for assistance.'
-                                  : 'Waiting for doctor to prepare the video consultation room.'}
+                        {!isClosed && (
+                          <div className="text-[11px] text-slate-600">
+                            {isLive
+                              ? 'Your doctor is in the consultation room. Click below to join now.'
+                              : isManualDoctorMeet
+                                ? 'Click Join Video Consultation to open your waiting room — your link unlocks as soon as the doctor starts.'
+                                : 'Click Join Video Consultation to enter your secure room. No extra OTP, room ID, or account needed.'}
                           </div>
                         )}
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
-                        <StatusChip
-                          tone={
-                            tc.status === 'completed'
-                              ? 'green'
-                              : tc.status === 'cancelled'
-                                ? 'red'
-                                : isReady
-                                  ? 'green'
-                                  : 'amber'
-                          }
-                          label={
-                            tc.status === 'completed' || tc.status === 'cancelled'
-                              ? tc.status
-                              : isReady
-                                ? 'Doctor Ready'
-                                : tc.meetingRoomStatus === 'room_pending'
-                                  ? 'Room Pending'
-                                  : 'Waiting Room'
-                          }
-                        />
-                        {tc.paymentStatus === 'pending' && tc.status !== 'cancelled' && (
+                        <StatusChip tone={statusTone} label={statusLabel} />
+                        {tc.paymentStatus === 'pending' && !isClosed && (
                           <Button variant="outline" size="sm" onClick={() => handlePayTeleUpi(tc.id)}>
                             Pay {formatINR(tc.feePaise)} (UPI)
                           </Button>
                         )}
-                        {(tc.status === 'booked' || tc.status === 'patient_waiting' || tc.status === 'in_consultation') && (
-                          isManualDoctorMeet && tc.consultJoinUrl ? (
-                            <a
-                              href={tc.consultJoinUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-[#020B2D] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0b1b54]"
-                            >
-                              <Video className="h-3.5 w-3.5" />
-                              Join Online Consultation
-                            </a>
-                          ) : (
-                            <Button
-                              variant="primary"
-                              size="sm"
-                              leftIcon={<Video className="h-3.5 w-3.5" />}
-                              onClick={() => setActiveTeleRoomId(tc.id)}
-                            >
-                              {tc.preConsultConsent ? 'Join Video Call' : 'Consent & Join'}
-                            </Button>
-                          )
+                        {!isClosed && (
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            leftIcon={<Video className="h-3.5 w-3.5" />}
+                            isLoading={joiningTeleId === tc.id}
+                            onClick={() => void handlePatientJoin()}
+                          >
+                            Join Video Consultation
+                          </Button>
                         )}
                       </div>
                     </div>
@@ -1205,6 +1282,23 @@ export function PatientPortalPage() {
           />
         </div>
       </Modal>
+
+      <VideoConsultModal
+        open={Boolean(videoModal)}
+        onClose={() => setVideoModal(null)}
+        role="patient"
+        provider={videoModal?.provider || 'jitsi'}
+        meetingUrl={videoModal?.meetingUrl || ''}
+        participantName={dash.activePatient.fullName}
+        counterpartyName={videoModal?.doctorName || 'Doctor'}
+        departmentName={videoModal?.departmentName}
+        appointmentId={videoModal?.appointmentId || ''}
+        roomCode={videoModal?.roomCode}
+        scheduledDate={videoModal?.scheduledDate}
+        slotTime={videoModal?.slotTime}
+        sessionStatus={videoModal?.sessionStatus}
+        waitingMessage={videoModal?.waitingMessage}
+      />
 
       <TelemedicineRoomModal
         teleconsultId={activeTeleRoomId}

@@ -211,12 +211,12 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
 
   if (ctxResult.error || !ctxResult.ctx) {
     return (
-      <Modal open={open} onClose={onClose} title="Video Room Access Blocked" maxWidthClass="max-w-lg">
+      <Modal open={open} onClose={onClose} title="Consultation Room Unavailable" maxWidthClass="max-w-lg">
         <div className="space-y-4">
-          <div className="rounded-lg border border-red-300 bg-red-50 p-4 text-xs text-red-900 flex items-start gap-2">
-            <ShieldAlert className="h-5 w-5 shrink-0 text-red-700" />
+          <div className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950 flex items-start gap-2">
+            <ShieldAlert className="h-5 w-5 shrink-0 text-amber-700" />
             <div>
-              <div className="font-bold">Strict Participant Access Control</div>
+              <div className="font-bold">Unable to Join This Consultation</div>
               <p className="mt-1">{ctxResult.error}</p>
             </div>
           </div>

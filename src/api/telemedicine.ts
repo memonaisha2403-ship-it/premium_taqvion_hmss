@@ -495,9 +495,9 @@ export const telemedicineApi = {
     const resolvedDoc = resolveEligibleTeleconsultDoctor(db, session.tenantId, doctorId);
     if (!resolvedDoc.isActive) return [];
 
-    const d = new Date(`${date}T00:00:00`);
+    const d = new Date(`${date}T12:00:00Z`);
     if (Number.isNaN(d.getTime())) return [];
-    const dayName = WEEKDAYS[d.getDay()];
+    const dayName = WEEKDAYS[d.getUTCDay()];
     if (!sch.workingDays.includes(dayName)) return [];
 
     const onLeave = db.doctorLeaves.some(

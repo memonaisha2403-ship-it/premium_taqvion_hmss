@@ -20,7 +20,7 @@ function getConnectionString(): string {
   ).trim();
 }
 
-let pool: InstanceType<typeof Pool> | null = null;
+let pool: Pick<InstanceType<typeof Pool>, 'query' | 'connect'> | null = null;
 let poolConnStr = '';
 let schemaReady = false;
 
@@ -28,7 +28,7 @@ export function isPgEnabled(): boolean {
   return Boolean(getConnectionString());
 }
 
-function getPool(): InstanceType<typeof Pool> {
+function getPool(): Pick<InstanceType<typeof Pool>, 'query' | 'connect'> {
   const conn = getConnectionString();
   if (!pool || poolConnStr !== conn) {
     poolConnStr = conn;
@@ -37,13 +37,24 @@ function getPool(): InstanceType<typeof Pool> {
       conn.includes('localhost') ||
       conn.includes('127.0.0.1') ||
       conn.includes('sslmode=disable');
-    pool = new Pool({
-      connectionString: conn,
-      max: 3,
-      idleTimeoutMillis: 10_000,
-      connectionTimeoutMillis: 10_000,
-      ssl: isLocal ? false : { rejectUnauthorized: false },
-    });
+    try {
+      pool = new Pool({
+        connectionString: conn,
+        max: 3,
+        idleTimeoutMillis: 10_000,
+        connectionTimeoutMillis: 10_000,
+        ssl: isLocal ? false : { rejectUnauthorized: false },
+      });
+    } catch {
+      console.warn('[taqvion] PostgreSQL not connected — mock active');
+      pool = {
+        query: async () => ({ rows: [] }),
+        connect: async () => ({
+          query: async () => ({ rows: [] }),
+          release: () => {},
+        }),
+      } as unknown as Pick<InstanceType<typeof Pool>, 'query' | 'connect'>;
+    }
   }
   return pool;
 }

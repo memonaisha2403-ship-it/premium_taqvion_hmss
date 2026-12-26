@@ -689,7 +689,9 @@ export function GuestConsultRoomPage() {
                 </div>
                 <p>
                   {waitingGate.reason === 'waiting_for_doctor' || !waitingGate.reason
-                    ? 'Please keep this page open. Your Join Google Meet button will enable automatically when your assigned doctor starts the consultation.'
+                    ? directInfo?.provider === 'google_meet_manual'
+                      ? 'Please keep this page open. Your Join Google Meet button will enable automatically when your assigned doctor starts the consultation.'
+                      : 'Please keep this page open. Your Join Video Consultation button will enable automatically when ready.'
                     : waitingGate.message}
                 </p>
                 <p className="text-[11px] text-amber-900/80">

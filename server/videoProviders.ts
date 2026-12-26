@@ -144,11 +144,15 @@ export function isAllowedManualMeetingUrl(rawUrl: string, customJitsiBaseUrl?: s
 
 /**
  * Generates an unpredictable appointment-specific Jitsi room URL.
+ * Format: HMS-TELE-<SANITIZED_APPT_ID>-<SECURE_RANDOM_HEX>
  * Recording is strictly disabled by default via URL config fragment.
  */
 export function createJitsiMeeting(ctx: VideoProviderContext, baseUrl?: string): VideoMeetingResult {
   const origin = normalizeJitsiBaseUrl(baseUrl);
-  const opaqueRoomId = `taqvion-${crypto.randomBytes(16).toString('hex')}`;
+  const rawAppt = (ctx.appointmentId || ctx.teleconsultId || 'VISIT').toUpperCase();
+  const cleanAppt = rawAppt.replace(/[^A-Z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 20) || 'VISIT';
+  const secureRandom = crypto.randomBytes(8).toString('hex').toUpperCase();
+  const opaqueRoomId = `HMS-TELE-${cleanAppt}-${secureRandom}`;
   const roomUrl = `${origin}/${opaqueRoomId}#config.prejoinPageEnabled=true&config.startWithAudioMuted=false&config.startWithVideoMuted=false&config.disableDeepLinking=true&config.localRecording.disable=true&config.fileRecordingsEnabled=false&config.liveStreamingEnabled=false`;
   return {
     ok: true,
