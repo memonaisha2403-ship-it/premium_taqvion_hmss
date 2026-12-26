@@ -12723,11 +12723,12 @@ async function createApiApp() {
         canRemove: opts.canRemove && Boolean(cfg)
       };
     };
-    const hasOtherActiveConsultationForDoctor = (tenantId, hospitalId, doctorId, excludeTeleconsultId) => {
-      return (serverDb.teleconsultSessions || []).some(
+    const findOtherActiveConsultationForDoctor = (tenantId, hospitalId, doctorId, excludeTeleconsultId) => {
+      return (serverDb.teleconsultSessions || []).find(
         (s) => s.deletedAt === null && s.tenantId === tenantId && s.hospitalId === hospitalId && s.doctorId === doctorId && s.id !== excludeTeleconsultId && s.status === "in_consultation"
       );
     };
+    const hasOtherActiveConsultationForDoctor = (tenantId, hospitalId, doctorId, excludeTeleconsultId) => Boolean(findOtherActiveConsultationForDoctor(tenantId, hospitalId, doctorId, excludeTeleconsultId));
     const provisionUniqueJitsiRoomForSession = (params) => {
       const { hospitalId, tenantId, tc, appt } = params;
       const rec = serverIntegrations[hospitalId]?.google;
@@ -13744,10 +13745,20 @@ async function createApiApp() {
       }
       const doctorManualCfg = findDoctorMeetingConfig(hospitalId, ctx.tenantId, tc.doctorId, tc.branchId);
       const isReusableManualMeet = Boolean(doctorManualCfg || tc.videoProvider === "google_meet_manual");
-      if (isReusableManualMeet && hasOtherActiveConsultationForDoctor(ctx.tenantId, hospitalId, tc.doctorId, tc.id)) {
+      const otherActiveTc = isReusableManualMeet ? findOtherActiveConsultationForDoctor(ctx.tenantId, hospitalId, tc.doctorId, tc.id) : void 0;
+      if (otherActiveTc) {
         res.status(409).json({
           code: "PREVIOUS_CONSULTATION_ACTIVE",
-          message: "Please complete your currently active consultation before admitting the next patient to your Google Meet room."
+          message: `Please complete your currently active consultation (${otherActiveTc.patientName} \xB7 ${otherActiveTc.roomCode || otherActiveTc.appointmentId}) before admitting the next patient to your Google Meet room.`,
+          activeConsultation: {
+            id: otherActiveTc.id,
+            appointmentId: otherActiveTc.appointmentId,
+            patientName: otherActiveTc.patientName,
+            roomCode: otherActiveTc.roomCode,
+            scheduledDate: otherActiveTc.scheduledDate,
+            slotTime: otherActiveTc.slotTime,
+            startedAt: otherActiveTc.startedAt || otherActiveTc.doctorJoinedAt || otherActiveTc.updatedAt
+          }
         });
         return;
       }
@@ -13850,6 +13861,94 @@ async function createApiApp() {
         rejoined: wasAlreadyInProgress,
         patientWasWaiting: wasPatientWaiting,
         meeting
+      });
+    });
+    app.post("/api/v1/telemedicine/consultations/complete", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || "").trim();
+      const teleconsultId = String(req.body?.teleconsultId || "").trim();
+      const notes = String(req.body?.notes || "").trim();
+      if (!teleconsultId) {
+        res.status(400).json({ code: "TELECONSULT_ID_REQUIRED", message: "teleconsultId is required." });
+        return;
+      }
+      const ctx = getDoctorLinkAccessContext(claims, hospitalId);
+      if (!ctx.ok) {
+        res.status(403).json({ code: "FORBIDDEN", message: ctx.message });
+        return;
+      }
+      const tc = (serverDb.teleconsultSessions || []).find(
+        (s) => (s.id === teleconsultId || s.appointmentId === teleconsultId) && s.deletedAt === null
+      );
+      if (!tc) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Teleconsultation session not found." });
+        return;
+      }
+      if (tc.tenantId !== ctx.tenantId || tc.hospitalId !== hospitalId) {
+        res.status(403).json({ code: "CROSS_HOSPITAL_DENIED", message: "Consultation does not belong to this hospital." });
+        return;
+      }
+      if (tc.branchId && ctx.allowedBranchIds.size > 0 && !ctx.allowedBranchIds.has(tc.branchId)) {
+        res.status(403).json({ code: "CROSS_BRANCH_DENIED", message: "You do not have access to complete a consultation in this branch." });
+        return;
+      }
+      const actorDoctorIds = /* @__PURE__ */ new Set([claims.sub]);
+      for (const emp of serverDb.hrEmployees || []) {
+        if (emp.tenantId !== ctx.tenantId || emp.deletedAt !== null) continue;
+        if (emp.linkedUserId === claims.sub) actorDoctorIds.add(emp.id);
+        else if (emp.id === claims.sub && emp.linkedUserId) actorDoctorIds.add(emp.linkedUserId);
+      }
+      const apptForComplete = (serverDb.appointments || []).find(
+        (a) => a.id === tc.appointmentId && a.tenantId === ctx.tenantId && a.deletedAt === null
+      );
+      const isAssignedDoc = actorDoctorIds.has(tc.doctorId) || (apptForComplete?.doctorId ? actorDoctorIds.has(apptForComplete.doctorId) : false);
+      const isHospitalAdmin = ctx.roleCode === "hospital_owner" || ctx.roleCode === "hospital_admin" || claims.isSuperAdmin;
+      if (!isAssignedDoc && !isHospitalAdmin) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Only the assigned doctor or hospital administrator can complete this consultation." });
+        return;
+      }
+      if (tc.status === "cancelled" || tc.status === "no_show") {
+        res.status(409).json({ code: "INVALID_STATUS", message: `Cannot complete a ${tc.status.replace("_", " ")} consultation.` });
+        return;
+      }
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const alreadyCompleted = tc.status === "completed";
+      if (!alreadyCompleted) {
+        tc.status = "completed";
+        tc.endedAt = tc.endedAt || ts;
+        tc.recordingEnabled = false;
+        const startMs = tc.startedAt ? Date.parse(tc.startedAt) : NaN;
+        if (!Number.isNaN(startMs)) {
+          tc.durationMinutes = Math.max(1, Math.round((Date.now() - startMs) / 6e4));
+        }
+        if (notes) tc.outcomeNotes = notes;
+        tc.updatedAt = ts;
+        tc.version = (tc.version || 1) + 1;
+        const appt = (serverDb.appointments || []).find((a) => a.id === tc.appointmentId && a.tenantId === ctx.tenantId);
+        if (appt && appt.status !== "completed") {
+          appt.status = "completed";
+          appt.completedAt = appt.completedAt || ts;
+          appt.updatedAt = ts;
+          appt.version = (appt.version || 1) + 1;
+        }
+        appendServerAudit(
+          { userId: claims.sub, userName: getActorName(claims), actorRole: ctx.roleCode, tenantId: ctx.tenantId, hospitalId, branchId: tc.branchId },
+          "update",
+          "telemedicine",
+          tc.id,
+          `Completed teleconsultation ${tc.roomCode || tc.id}${notes ? ` \u2014 ${notes}` : ""}`
+        );
+        persistServerState("consultation-complete", /* @__PURE__ */ new Set([ctx.tenantId]), false);
+      }
+      res.json({
+        ok: true,
+        teleconsultId: tc.id,
+        appointmentId: tc.appointmentId,
+        status: tc.status,
+        endedAt: tc.endedAt,
+        durationMinutes: tc.durationMinutes,
+        alreadyCompleted
       });
     });
     const RTC_ICE_SERVERS = [

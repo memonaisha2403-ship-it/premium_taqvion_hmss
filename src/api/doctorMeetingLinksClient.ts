@@ -18,12 +18,23 @@ async function readJsonOrThrow<T>(res: Response): Promise<T> {
   if (!res.ok) {
     const err = new Error(
       (data as { message?: string } | null)?.message || `Request failed (HTTP ${res.status})`
-    ) as Error & { code?: string; status?: number };
+    ) as Error & { code?: string; status?: number; activeConsultation?: ActiveConsultationSummary };
     err.code = (data as { code?: string } | null)?.code;
     err.status = res.status;
+    err.activeConsultation = (data as { activeConsultation?: ActiveConsultationSummary } | null)?.activeConsultation;
     throw err;
   }
   return data as T;
+}
+
+export interface ActiveConsultationSummary {
+  id: string;
+  appointmentId: string;
+  patientName: string;
+  roomCode?: string;
+  scheduledDate?: string;
+  slotTime?: string;
+  startedAt?: string;
 }
 
 export interface DoctorMeetingLinksListResponse {
@@ -168,6 +179,27 @@ export const doctorMeetingLinksClient = {
     meeting?: ResolvedDoctorMeetingResult;
   }> {
     const res = await fetch('/api/v1/telemedicine/consultations/start', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify(input),
+    });
+    return readJsonOrThrow(res);
+  },
+
+  async completeConsultation(input: {
+    hospitalId: string;
+    teleconsultId: string;
+    notes?: string;
+  }): Promise<{
+    ok: boolean;
+    teleconsultId: string;
+    appointmentId: string;
+    status: string;
+    endedAt?: string;
+    durationMinutes?: number;
+    alreadyCompleted?: boolean;
+  }> {
+    const res = await fetch('/api/v1/telemedicine/consultations/complete', {
       method: 'POST',
       headers: authHeaders(),
       body: JSON.stringify(input),

@@ -27,7 +27,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api } from '../../api';
 import { flushSyncNow, getCloudSyncStatus, pullServerSnapshot, subscribeCloudSync, type CloudSyncStatus } from '../../api/cloudSync';
 import { integrationsClient } from '../../api/integrationsClient';
-import { doctorMeetingLinksClient } from '../../api/doctorMeetingLinksClient';
+import { doctorMeetingLinksClient, type ActiveConsultationSummary } from '../../api/doctorMeetingLinksClient';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import type { PaymentMode } from '../../types/billing';
@@ -97,6 +97,12 @@ export function TelemedicinePage() {
     message?: string;
     doctorGoogleEmail?: string;
     meetingOrganizerEmail?: string;
+  } | null>(null);
+  const [completingConsultId, setCompletingConsultId] = useState<string | null>(null);
+  const [blockedByActiveConsult, setBlockedByActiveConsult] = useState<{
+    active: ActiveConsultationSummary;
+    nextTeleconsultId: string;
+    nextPatientName: string;
   } | null>(null);
   const [activeBuiltInVideo, setActiveBuiltInVideo] = useState<{
     teleconsultId: string;
@@ -993,6 +999,35 @@ export function TelemedicinePage() {
     }
   };
 
+  const handleDoctorCompleteConsultation = async (tcId: string, nextTeleconsultId?: string) => {
+    setCompletingConsultId(tcId);
+    try {
+      await doctorMeetingLinksClient.completeConsultation({
+        hospitalId: session.hospitalId,
+        teleconsultId: tcId,
+      });
+      await pullServerSnapshot(false).catch(() => false);
+      setBlockedByActiveConsult(null);
+      refresh();
+      pushToast({
+        variant: 'success',
+        title: 'Consultation completed',
+        message: 'Previous consultation marked completed. Clinical records, prescriptions, and billing are preserved.',
+      });
+      if (nextTeleconsultId) {
+        await handleDoctorStartConsultation(nextTeleconsultId, false);
+      }
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Unable to complete consultation',
+        message: err instanceof Error ? err.message : 'Please try completing from the session details modal.',
+      });
+    } finally {
+      setCompletingConsultId(null);
+    }
+  };
+
   const handleDoctorStartConsultation = async (tcId: string, openedDirectly = false) => {
     setStartingConsultId(tcId);
     try {
@@ -1004,10 +1039,10 @@ export function TelemedicinePage() {
       await pullServerSnapshot(false).catch(() => false);
       pushToast({
         variant: 'success',
-        title: out.rejoined ? 'Ready to rejoin your Google Meet room' : 'Consultation started — patient admitted',
+        title: out.rejoined ? 'Ready to rejoin your Google Meet room' : 'Consultation started',
         message: out.rejoined
-          ? 'Reopening your assigned Google Meet room without creating a new session.'
-          : 'Waiting room notified: your patient can now click Join Google Meet.',
+          ? 'Reopening your assigned Google Meet room without creating a new link.'
+          : 'Open Google Meet to admit your patient when they tap Ask to Join.',
       });
       if (!openedDirectly && out.meeting?.meetingUrl) {
         const s = sessions.find((x) => x.id === tcId);
@@ -1037,6 +1072,28 @@ export function TelemedicinePage() {
       }
       refresh();
     } catch (err) {
+      const typedErr = err as Error & { code?: string; activeConsultation?: ActiveConsultationSummary };
+      const localOther = sessions.find(
+        (x) => x.id !== tcId && x.doctorId === session.userId && x.status === 'in_consultation'
+      );
+      if (typedErr.code === 'PREVIOUS_CONSULTATION_ACTIVE' && (typedErr.activeConsultation || localOther)) {
+        const nextSession = sessions.find((x) => x.id === tcId);
+        const activeInfo: ActiveConsultationSummary = typedErr.activeConsultation || {
+          id: localOther!.id,
+          appointmentId: localOther!.appointmentId,
+          patientName: localOther!.patientName,
+          roomCode: localOther!.roomCode,
+          scheduledDate: localOther!.scheduledDate,
+          slotTime: localOther!.slotTime,
+          startedAt: localOther!.startedAt || localOther!.updatedAt,
+        };
+        setBlockedByActiveConsult({
+          active: activeInfo,
+          nextTeleconsultId: tcId,
+          nextPatientName: nextSession?.patientName || 'next patient',
+        });
+        return;
+      }
       pushToast({
         variant: 'error',
         title: 'Cannot start consultation',
@@ -1622,64 +1679,80 @@ export function TelemedicinePage() {
                               Collect Fee
                             </Button>
                           )}
-                          {isAssignedDoctor && (tc.status === 'booked' || tc.status === 'patient_waiting') && (
-                            <>
-                              {myDoctorMeetUrl && isManualDoctorMeet ? (
-                                <a
-                                  href={myDoctorMeetUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  onClick={() => {
-                                    void handleDoctorStartConsultation(tc.id, true);
-                                  }}
-                                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#020B2D] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0b1b54] transition-colors"
-                                >
-                                  <Video className="h-3.5 w-3.5" />
-                                  Start &amp; Join Google Meet
-                                  <ExternalLink className="h-3 w-3" />
-                                </a>
-                              ) : (
-                                <Button
-                                  variant="primary"
-                                  size="sm"
-                                  leftIcon={<PlayCircle className="h-3.5 w-3.5" />}
-                                  isLoading={startingConsultId === tc.id}
-                                  onClick={() => void handleDoctorStartConsultation(tc.id, false)}
-                                >
-                                  Start Video Consultation
+                          {isAssignedDoctor && (tc.status === 'booked' || tc.status === 'patient_waiting') && (() => {
+                            const otherActiveForDoc = isManualDoctorMeet
+                              ? sessions.find((x) => x.id !== tc.id && x.doctorId === tc.doctorId && x.status === 'in_consultation')
+                              : undefined;
+                            return (
+                              <>
+                                {myDoctorMeetUrl && isManualDoctorMeet && !otherActiveForDoc ? (
+                                  <a
+                                    href={myDoctorMeetUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    onClick={() => {
+                                      void handleDoctorStartConsultation(tc.id, true);
+                                    }}
+                                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#020B2D] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0b1b54] transition-colors"
+                                  >
+                                    <Video className="h-3.5 w-3.5" />
+                                    Start &amp; Join Google Meet
+                                    <ExternalLink className="h-3 w-3" />
+                                  </a>
+                                ) : (
+                                  <Button
+                                    variant="primary"
+                                    size="sm"
+                                    leftIcon={<PlayCircle className="h-3.5 w-3.5" />}
+                                    isLoading={startingConsultId === tc.id}
+                                    onClick={() => void handleDoctorStartConsultation(tc.id, false)}
+                                  >
+                                    {isManualDoctorMeet ? 'Start & Join Google Meet' : 'Start Video Consultation'}
+                                  </Button>
+                                )}
+                                <Button variant="outline" size="sm" onClick={() => handleDoctorReady(tc.id)}>
+                                  Doctor Ready Alert
                                 </Button>
+                              </>
+                            );
+                          })()}
+                          {isAssignedDoctor && tc.status === 'in_consultation' && (
+                            <>
+                              {isManualDoctorMeet && (
+                                myDoctorMeetUrl ? (
+                                  <a
+                                    href={myDoctorMeetUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 transition-colors"
+                                  >
+                                    <Video className="h-3.5 w-3.5" />
+                                    Rejoin Google Meet
+                                    <ExternalLink className="h-3 w-3" />
+                                  </a>
+                                ) : (
+                                  <Button
+                                    variant="primary"
+                                    size="sm"
+                                    leftIcon={<ExternalLink className="h-3.5 w-3.5" />}
+                                    isLoading={openingMeetId === tc.id}
+                                    onClick={() => void handleDoctorOpenGoogleMeet(tc.id)}
+                                  >
+                                    Rejoin Video Consultation
+                                  </Button>
+                                )
                               )}
-                              <Button variant="outline" size="sm" onClick={() => handleDoctorReady(tc.id)}>
-                                Doctor Ready Alert
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                leftIcon={<CheckCircle2 className="h-3.5 w-3.5 text-emerald-700" />}
+                                isLoading={completingConsultId === tc.id}
+                                onClick={() => void handleDoctorCompleteConsultation(tc.id)}
+                              >
+                                Complete Consultation
                               </Button>
                             </>
                           )}
-                          {isAssignedDoctor &&
-                            isManualDoctorMeet &&
-                            tc.status === 'in_consultation' && (
-                              myDoctorMeetUrl ? (
-                                <a
-                                  href={myDoctorMeetUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 transition-colors"
-                                >
-                                  <Video className="h-3.5 w-3.5" />
-                                  Rejoin Google Meet
-                                  <ExternalLink className="h-3 w-3" />
-                                </a>
-                              ) : (
-                                <Button
-                                  variant="primary"
-                                  size="sm"
-                                  leftIcon={<ExternalLink className="h-3.5 w-3.5" />}
-                                  isLoading={openingMeetId === tc.id}
-                                  onClick={() => void handleDoctorOpenGoogleMeet(tc.id)}
-                                >
-                                  Rejoin Video Consultation
-                                </Button>
-                              )
-                            )}
                           {isAssignedDoctor &&
                             myDoctorMeetUrl &&
                             isManualDoctorMeet &&
@@ -3006,12 +3079,96 @@ export function TelemedicinePage() {
           <p>
             {doctorOpenMeetUrl?.mode === 'rejoin'
               ? 'This reopens your exact same saved Google Meet room without creating a new room or changing your patient link.'
-              : 'Your patient waiting room has been notified that you are ready. Click below to open your assigned Google Meet room in a new tab.'}
+              : 'Click below to open your assigned Google Meet room in a new tab using your own authenticated Google account.'}
           </p>
           <p className="text-[11px] text-slate-500">
-            Because Google Meet admission is controlled by Google Meet host settings, keep <strong>Ask to join / Host Management</strong> enabled. After finishing, click <strong>Complete Consultation</strong> in My Online Appointments.
+            Closing the Google Meet browser tab does not automatically complete a clinical consultation. After finishing, click <strong>Complete Consultation</strong> in My Online Appointments.
           </p>
         </div>
+      </Modal>
+
+      {/* Previous Active Consultation Resolution Modal */}
+      <Modal
+        open={Boolean(blockedByActiveConsult)}
+        onClose={() => !completingConsultId && setBlockedByActiveConsult(null)}
+        title="Previous Consultation Still Active"
+        subtitle={
+          blockedByActiveConsult
+            ? `Complete the active consultation before starting ${blockedByActiveConsult.nextPatientName}`
+            : undefined
+        }
+        maxWidthClass="max-w-lg"
+        footer={
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={Boolean(completingConsultId)}
+              onClick={() => setBlockedByActiveConsult(null)}
+            >
+              Cancel
+            </Button>
+            {blockedByActiveConsult && (
+              <>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    const prevId = blockedByActiveConsult.active.id;
+                    setBlockedByActiveConsult(null);
+                    setActiveRoomId(prevId);
+                  }}
+                >
+                  Open Previous Session
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  isLoading={completingConsultId === blockedByActiveConsult.active.id}
+                  onClick={() => void handleDoctorCompleteConsultation(blockedByActiveConsult.active.id)}
+                >
+                  Complete Previous Only
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  isLoading={completingConsultId === blockedByActiveConsult.active.id}
+                  onClick={() =>
+                    void handleDoctorCompleteConsultation(
+                      blockedByActiveConsult.active.id,
+                      blockedByActiveConsult.nextTeleconsultId
+                    )
+                  }
+                >
+                  Complete &amp; Start Next
+                </Button>
+              </>
+            )}
+          </div>
+        }
+      >
+        {blockedByActiveConsult && (
+          <div className="space-y-3 text-xs text-slate-700">
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 space-y-1">
+              <div className="font-bold text-[#020B2D]">
+                {blockedByActiveConsult.active.patientName}
+              </div>
+              <div className="text-[11px] text-slate-700">
+                Appointment ID: <span className="font-mono font-semibold">{blockedByActiveConsult.active.roomCode || blockedByActiveConsult.active.appointmentId}</span>
+                {blockedByActiveConsult.active.scheduledDate ? ` · ${blockedByActiveConsult.active.scheduledDate}` : ''}
+                {blockedByActiveConsult.active.slotTime ? ` · ${blockedByActiveConsult.active.slotTime}` : ''}
+              </div>
+              {blockedByActiveConsult.active.startedAt && (
+                <div className="text-[11px] text-amber-900">
+                  Started: {new Date(blockedByActiveConsult.active.startedAt).toLocaleString()}
+                </div>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-600">
+              To keep patients from overlapping in your shared Google Meet room, complete the previous consultation first. All clinical notes, prescriptions, billing, and appointment history remain safely preserved.
+            </p>
+          </div>
+        )}
       </Modal>
 
       {/* Video Room Modal */}

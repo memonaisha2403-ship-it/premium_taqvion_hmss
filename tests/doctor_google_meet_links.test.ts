@@ -673,6 +673,8 @@ test('Integration A-F: Doctor-wise Google Meet config, RBAC, isolation, waiting 
       docTokens[doctorIds[0]]
     );
     assert.equal(busyStart.status, 409);
+    assert.equal(busyStart.data.code, 'PREVIOUS_CONSULTATION_ACTIVE');
+    assert.equal((busyStart.data.activeConsultation as { id?: string } | undefined)?.id, 'tc-conc-1', '409 must identify the exact previous active consultation');
 
     // Wrong doctor trying to resolve Patient 1's link MUST be blocked (403)
     const crossDocResolve = await reqJson(
@@ -683,16 +685,25 @@ test('Integration A-F: Doctor-wise Google Meet config, RBAC, isolation, waiting 
     );
     assert.equal(crossDocResolve.status, 403);
 
-    // Complete Doctor 1's first consultation, then start Patient 2 -> Patient 2 NOW starts cleanly with Doctor 1's link!
-    const snap2 = await reqJson('/api/v1/state/snapshot', 'GET', undefined, owner.token);
-    const db2 = (snap2.data.db || snap2.data) as Record<string, unknown>;
-    const tcs2 = db2.teleconsultSessions as Record<string, unknown>[];
-    const tc1Row = tcs2.find((t) => t.id === 'tc-conc-1');
-    assert.ok(tc1Row);
-    tc1Row.status = 'completed';
-    tc1Row.version = Number(tc1Row.version || 1) + 10;
-    tc1Row.updatedAt = new Date(Date.now() + 5000).toISOString();
-    await reqJson('/api/v1/state/sync', 'POST', { db: db2 }, owner.token);
+    // Wrong doctor trying to complete Patient 1's consultation MUST be blocked (403)
+    const crossDocComplete = await reqJson(
+      '/api/v1/telemedicine/consultations/complete',
+      'POST',
+      { hospitalId, teleconsultId: 'tc-conc-1' },
+      docTokens[doctorIds[1]]
+    );
+    assert.equal(crossDocComplete.status, 403);
+
+    // Assigned Doctor 1 completes first consultation via authorized endpoint (no logout!), then immediately starts Patient 2
+    const completeDoc1 = await reqJson(
+      '/api/v1/telemedicine/consultations/complete',
+      'POST',
+      { hospitalId, teleconsultId: 'tc-conc-1', notes: 'Follow-up complete' },
+      docTokens[doctorIds[0]]
+    );
+    assert.equal(completeDoc1.status, 200);
+    assert.equal(completeDoc1.data.status, 'completed');
+    assert.ok(completeDoc1.data.endedAt);
 
     const startWait2 = await reqJson(
       '/api/v1/telemedicine/consultations/start',

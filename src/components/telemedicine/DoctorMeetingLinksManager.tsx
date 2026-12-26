@@ -518,7 +518,7 @@ export function DoctorMeetingLinksManager({
                                 leftIcon={<ExternalLink className="h-3.5 w-3.5" />}
                                 onClick={() => handleOpenTest(doc)}
                               >
-                                Test
+                                Test Doctor Join
                               </Button>
                             )}
                             {doc.canEdit && (
@@ -627,7 +627,7 @@ export function DoctorMeetingLinksManager({
                           leftIcon={<ExternalLink className="h-3.5 w-3.5" />}
                           onClick={() => handleOpenTest(doc)}
                         >
-                          Test Link
+                          Test Doctor Join
                         </Button>
                       )}
                       {doc.canEdit && (
@@ -813,7 +813,7 @@ export function DoctorMeetingLinksManager({
           setTestUrl(null);
           setTestError(null);
         }}
-        title="Test Doctor Google Meet Link"
+        title="Test Doctor Join / Configuration Check"
         subtitle={testingDoctor?.doctorName}
         footer={
           <div className="flex items-center justify-end gap-2">
@@ -858,9 +858,20 @@ export function DoctorMeetingLinksManager({
                   <div className="font-mono text-[11px] break-all mt-1">{testUrl}</div>
                 </div>
               </div>
-              <p className="text-[11px] text-slate-600">
-                Click the button below to verify this room opens properly in Google Meet under the doctor&apos;s Google account. Ensure &quot;Ask to join&quot; / Host Management is enabled in Google Meet settings.
-              </p>
+              {testingDoctor?.hostPermissionMessage && (
+                <div
+                  className={`rounded-lg border px-3 py-2.5 text-[11px] ${
+                    testingDoctor.hostPermissionStatus === 'requires_attention'
+                      ? 'border-red-200 bg-red-50 text-red-950'
+                      : testingDoctor.hostPermissionStatus === 'organizer_info_available'
+                        ? 'border-blue-200 bg-blue-50 text-blue-950'
+                        : 'border-amber-200 bg-amber-50 text-amber-950'
+                  }`}
+                >
+                  <strong>Host Admission Check: </strong>
+                  {testingDoctor.hostPermissionMessage}
+                </div>
+              )}
             </>
           )}
         </div>
