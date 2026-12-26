@@ -33,6 +33,7 @@ import type { LanguageCode } from '../../types/auth';
 import type { DpdpRequestType } from '../../types/compliance';
 import type { ConsentType } from '../../types/patient';
 import { formatINR, formatISTDateTime } from '../../utils/format';
+import { normalizeGoogleMeetHref } from '../../utils/whatsappLink';
 import { Button, ErrorState, Input, Modal, Select, StatusChip, Textarea } from '../../components/ui';
 import { HospitalBrandMark } from '../../components/common/HospitalBrandMark';
 import { PWAInstallButton } from '../../components/layout/PWAInstallButton';
@@ -650,20 +651,19 @@ export function PatientPortalPage() {
                 {myTeleSessions.map((tc) => {
                   const isGoogleMeet =
                     tc.videoProvider === 'google_meet_manual' || tc.videoProvider === 'google_meet';
-                  const isManualDoctorMeet = tc.videoProvider === 'google_meet_manual';
-                  const providerLabel = isGoogleMeet
+                  const directGoogleMeetUrl =
+                    normalizeGoogleMeetHref(tc.meetingUrl) || normalizeGoogleMeetHref(tc.consultJoinUrl);
+                  const providerLabel = isGoogleMeet || directGoogleMeetUrl
                     ? 'Google Meet'
                     : tc.videoProvider === 'jitsi'
                       ? 'Jitsi Meet'
                       : tc.videoProvider === 'manual'
                         ? 'Verified Link'
                         : 'Pending Setup';
-                  const isReady = isManualDoctorMeet
-                    ? Boolean(tc.consultJoinUrl && tc.status === 'in_consultation')
+                  const isReady = isGoogleMeet
+                    ? Boolean(directGoogleMeetUrl)
                     : Boolean(tc.meetingUrl && tc.meetingProviderStatus === 'created');
-                  const hasWaitingLink = isGoogleMeet && Boolean(tc.consultJoinUrl || tc.meetingUrl);
-                  const googleJoinHref = tc.consultJoinUrl || tc.meetingUrl || '';
-                  const missingGoogleConfig = isGoogleMeet && !googleJoinHref;
+                  const missingGoogleConfig = isGoogleMeet && !directGoogleMeetUrl;
                   return (
                     <div key={tc.id} className="rounded-lg border border-slate-200 p-3 flex flex-wrap items-center justify-between gap-3">
                       <div>
@@ -671,19 +671,17 @@ export function PatientPortalPage() {
                           {tc.scheduledDate} · {tc.slotTime} — {tc.doctorName} ({tc.roomCode})
                         </div>
                         <div className="text-xs text-slate-600">
-                          Appt ID: {tc.appointmentId} · {tc.departmentName} · {providerLabel} · Fee {formatINR(tc.feePaise)} ({tc.paymentStatus.toUpperCase()}) · {tc.chiefComplaint}
+                          Appt ID: {tc.appointmentId} · {tc.departmentName} · Video Provider: {providerLabel} · Fee {formatINR(tc.feePaise)} ({tc.paymentStatus.toUpperCase()}) · {tc.chiefComplaint}
                         </div>
                         {(tc.status === 'booked' || tc.status === 'patient_waiting' || tc.status === 'in_consultation') && (
                           <div className="text-[11px] text-amber-800 mt-0.5">
-                            {isReady
-                              ? 'Your doctor is ready — click Join Google Meet to enter.'
-                              : hasWaitingLink
-                                ? 'In waiting queue — click Join Waiting Room to open your assigned Google Meet consultation.'
-                                : missingGoogleConfig
-                                  ? tc.meetingProviderError || 'Google Meet link is not configured for this doctor yet. Please contact hospital reception.'
-                                  : tc.meetingRoomStatus === 'room_pending'
-                                    ? 'Online room setup is pending. Please contact reception for assistance.'
-                                    : 'Waiting for doctor to prepare the video consultation room.'}
+                            {directGoogleMeetUrl
+                              ? 'Click Join Google Meet to open your doctor’s Google Meet consultation directly.'
+                              : missingGoogleConfig
+                                ? tc.meetingProviderError || 'Google Meet link is not configured or needs repair for this doctor. Please contact hospital reception.'
+                                : tc.meetingRoomStatus === 'room_pending'
+                                  ? 'Online room setup is pending. Please contact reception for assistance.'
+                                  : 'Waiting for doctor to prepare the video consultation room.'}
                           </div>
                         )}
                       </div>
@@ -701,11 +699,11 @@ export function PatientPortalPage() {
                           label={
                             tc.status === 'completed' || tc.status === 'cancelled'
                               ? tc.status
-                              : isReady
-                                ? 'Doctor Ready'
+                              : directGoogleMeetUrl
+                                ? 'Google Meet Ready'
                                 : missingGoogleConfig || tc.meetingRoomStatus === 'room_pending'
                                   ? 'Room Pending'
-                                  : 'Waiting Room'
+                                  : 'Pending Setup'
                           }
                         />
                         {tc.paymentStatus === 'pending' && tc.status !== 'cancelled' && (
@@ -714,18 +712,16 @@ export function PatientPortalPage() {
                           </Button>
                         )}
                         {(tc.status === 'booked' || tc.status === 'patient_waiting' || tc.status === 'in_consultation') && (
-                          isGoogleMeet && googleJoinHref ? (
+                          directGoogleMeetUrl ? (
                             <>
                               <a
-                                href={googleJoinHref}
+                                href={directGoogleMeetUrl}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-white transition-colors ${
-                                  isReady ? 'bg-emerald-700 hover:bg-emerald-800' : 'bg-[#020B2D] hover:bg-[#0b1b54]'
-                                }`}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 px-3 py-1.5 text-xs font-semibold text-white transition-colors"
                               >
                                 <Video className="h-3.5 w-3.5" />
-                                {isReady ? 'Join Google Meet' : 'Join Waiting Room'}
+                                Join Google Meet
                                 <ExternalLink className="h-3 w-3" />
                               </a>
                               <Button
@@ -733,11 +729,11 @@ export function PatientPortalPage() {
                                 size="sm"
                                 leftIcon={<Copy className="h-3.5 w-3.5" />}
                                 onClick={() => {
-                                  void navigator.clipboard?.writeText(googleJoinHref);
-                                  pushToast({ variant: 'success', title: 'Consultation link copied' });
+                                  void navigator.clipboard?.writeText(directGoogleMeetUrl);
+                                  pushToast({ variant: 'success', title: 'Google Meet link copied' });
                                 }}
                               >
-                                Copy Link
+                                Copy Google Meet Link
                               </Button>
                             </>
                           ) : missingGoogleConfig ? (

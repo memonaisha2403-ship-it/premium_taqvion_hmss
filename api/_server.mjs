@@ -13726,7 +13726,8 @@ async function createApiApp() {
       if (meeting.provider === "google_meet_manual" && meeting.ok && meeting.meetingUrl) {
         const encryptedLatest = encryptMeetingUrl(meeting.meetingUrl, getOtpHashSecret());
         tc.videoProvider = "google_meet_manual";
-        tc.meetingUrl = void 0;
+        tc.meetingUrl = meeting.meetingUrl;
+        tc.consultJoinUrl = meeting.meetingUrl;
         tc.meetingUrlEncrypted = encryptedLatest;
         tc.doctorMeetingConfigId = meeting.configId;
         tc.meetingProviderStatus = "created";
@@ -14213,14 +14214,16 @@ async function createApiApp() {
         tc.doctorMeetingConfigId = doctorCfg.id;
         if (doctorCfg.isActive) {
           const doctorUrl = decryptMeetingUrl(doctorCfg.meetingUrlEncrypted, getOtpHashSecret());
-          if (doctorUrl) {
+          const urlCheck = doctorUrl ? validateGoogleMeetUrl(doctorUrl) : { valid: false };
+          if (urlCheck.valid && urlCheck.normalizedUrl) {
+            const canonicalMeetUrl = urlCheck.normalizedUrl;
             const hospRec = serverIntegrations[sch.hospitalId] || { hospitalId: sch.hospitalId, tenantId: claims.tenantId };
             const existingTokens = hospRec.consultJoinTokens || [];
             const expiryHours = Math.max(1, Math.min(168, Number(hospRec.whatsapp?.consultLinkExpiryHours) || 24));
             const expiresAt = new Date(Date.now() + expiryHours * 60 * 60 * 1e3).toISOString();
             const opaqueJoinToken = generateOpaqueConsultToken();
             const tokenHash = crypto4.createHash("sha256").update(opaqueJoinToken, "utf8").digest("hex");
-            const encryptedUrl = encryptMeetingUrl(doctorUrl, getOtpHashSecret());
+            const encryptedUrl = encryptMeetingUrl(canonicalMeetUrl, getOtpHashSecret());
             existingTokens.push({
               id: `cjt-${crypto4.randomUUID().slice(0, 12)}`,
               tokenHash,
@@ -14248,13 +14251,13 @@ async function createApiApp() {
             hospRec.consultJoinTokens = existingTokens.slice(-500);
             serverIntegrations[sch.hospitalId] = hospRec;
             writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
-            tc.meetingUrl = void 0;
+            tc.meetingUrl = canonicalMeetUrl;
             tc.meetingUrlEncrypted = encryptedUrl;
-            tc.consultJoinUrl = `${origin}/consult/join/${opaqueJoinToken}`;
+            tc.consultJoinUrl = canonicalMeetUrl;
             tc.linkVersion = 1;
             tc.meetingExpiresAt = expiresAt;
             tc.meetingProviderStatus = "created";
-            tc.meetingRoomStatus = "waiting_for_doctor";
+            tc.meetingRoomStatus = "ready";
           } else {
             tc.meetingRoomStatus = "room_pending";
             tc.meetingProviderStatus = "not_configured";
@@ -14486,36 +14489,52 @@ async function createApiApp() {
         const existingActiveTok = [...serverIntegrations[hospitalId]?.consultJoinTokens || []].reverse().find(
           (tok) => tok.teleconsultId === teleconsultId && !tok.revokedAt && Date.parse(tok.expiresAt) > nowMs && (!explicitProvider || tok.provider === requestedProvider)
         );
-        if (existingActiveTok && tc?.consultJoinUrl && tc?.meetingProviderStatus === "created") {
+        if (existingActiveTok && tc?.meetingProviderStatus === "created") {
           if (requestedProvider === "google_meet_manual") {
-            res.json({
-              ok: true,
-              provider: "google_meet_manual",
-              meetingId: tc.meetingId,
-              meetingUrl: "",
-              maskedUrl: doctorManualCfg?.maskedUrl || "",
-              doctorMeetingConfigId: existingActiveTok.doctorMeetingConfigId,
-              calendarEventId: "",
-              consultJoinUrl: tc.consultJoinUrl,
-              patientJoinUrl: `${getOriginForLinks(req) || ""}/teleconsult/patient/${tc.consultJoinUrl.split("/").pop()}`,
-              doctorJoinPath: `/teleconsult/doctor/${encodeURIComponent(teleconsultId || appointmentId)}`,
-              status: "READY",
-              expiresAt: existingActiveTok.expiresAt,
-              recordingDisabledByDefault: true,
-              reused: true
-            });
-            return;
+            const rawSavedUrl = (tc.meetingUrl && validateGoogleMeetUrl(tc.meetingUrl).valid ? tc.meetingUrl : "") || decryptMeetingUrl(existingActiveTok.encryptedMeetingUrl, getOtpHashSecret()) || (doctorManualCfg?.isActive ? decryptMeetingUrl(doctorManualCfg.meetingUrlEncrypted, getOtpHashSecret()) : "") || "";
+            const checked = rawSavedUrl ? validateGoogleMeetUrl(rawSavedUrl) : { valid: false };
+            if (checked.valid && checked.normalizedUrl) {
+              const canonicalMeetUrl = checked.normalizedUrl;
+              if (tc.meetingUrl !== canonicalMeetUrl || tc.consultJoinUrl !== canonicalMeetUrl || tc.meetingRoomStatus !== "ready") {
+                tc.meetingUrl = canonicalMeetUrl;
+                tc.consultJoinUrl = canonicalMeetUrl;
+                tc.meetingRoomStatus = "ready";
+                tc.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+                tc.version = (tc.version || 1) + 1;
+                persistServerState("video-meeting-canonical-sync", /* @__PURE__ */ new Set([access.tenantId]), false);
+              }
+              res.json({
+                ok: true,
+                provider: "google_meet_manual",
+                meetingId: tc.meetingId,
+                meetingUrl: canonicalMeetUrl,
+                maskedUrl: maskMeetingUrl(canonicalMeetUrl),
+                doctorMeetingConfigId: existingActiveTok.doctorMeetingConfigId,
+                calendarEventId: "",
+                consultJoinUrl: canonicalMeetUrl,
+                patientJoinUrl: canonicalMeetUrl,
+                doctorJoinPath: `/teleconsult/doctor/${encodeURIComponent(teleconsultId || appointmentId)}`,
+                status: "READY",
+                roomStatus: "ready",
+                expiresAt: existingActiveTok.expiresAt,
+                recordingDisabledByDefault: true,
+                reused: true
+              });
+              return;
+            }
           }
           if (tc?.meetingUrl) {
             const decrypted = decryptMeetingUrl(existingActiveTok.encryptedMeetingUrl, getOtpHashSecret());
             if (decrypted) {
+              const isGoogleMeet = existingActiveTok.provider === "google_meet" || existingActiveTok.provider === "google_meet_manual";
               res.json({
                 ok: true,
                 provider: existingActiveTok.provider,
                 meetingId: tc.meetingId,
                 meetingUrl: decrypted,
                 calendarEventId: tc.calendarEventId || "",
-                consultJoinUrl: tc.consultJoinUrl,
+                consultJoinUrl: isGoogleMeet ? decrypted : tc.consultJoinUrl,
+                patientJoinUrl: isGoogleMeet ? decrypted : void 0,
                 status: "READY",
                 expiresAt: existingActiveTok.expiresAt,
                 recordingDisabledByDefault: true,
@@ -14713,20 +14732,23 @@ async function createApiApp() {
           auditEvents: []
         });
       }
-      const consultJoinUrl = tokenPreserved && tc?.consultJoinUrl ? tc.consultJoinUrl : `${origin || ""}/consult/join/${opaqueJoinToken}`;
-      const patientJoinUrl = `${origin || ""}/teleconsult/patient/${opaqueJoinToken}`;
+      const legacyConsultJoinUrl = tokenPreserved && tc?.consultJoinUrl && !isManualDoctorMeet ? tc.consultJoinUrl : `${origin || ""}/consult/join/${opaqueJoinToken}`;
+      const legacyPatientJoinUrl = `${origin || ""}/teleconsult/patient/${opaqueJoinToken}`;
+      const isGoogleMeetProvider = result.provider === "google_meet_manual" || result.provider === "google_meet";
+      const canonicalJoinUrl = isGoogleMeetProvider ? result.meetingUrl : legacyConsultJoinUrl;
+      const canonicalPatientJoinUrl = isGoogleMeetProvider ? result.meetingUrl : legacyPatientJoinUrl;
       hospRec.consultJoinTokens = existingTokens.slice(-500);
       serverIntegrations[hospitalId] = hospRec;
       writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
       if (tc) {
         tc.videoProvider = result.provider;
-        tc.meetingUrl = isManualDoctorMeet ? void 0 : result.meetingUrl;
+        tc.meetingUrl = result.meetingUrl;
         tc.meetingUrlEncrypted = encryptedUrl;
         tc.doctorMeetingConfigId = result.doctorMeetingConfigId;
-        tc.meetingRoomStatus = isManualDoctorMeet ? tc.status === "in_consultation" ? "ready" : "waiting_for_doctor" : "ready";
+        tc.meetingRoomStatus = "ready";
         tc.meetingId = result.meetingId;
         tc.calendarEventId = result.calendarEventId;
-        tc.consultJoinUrl = consultJoinUrl;
+        tc.consultJoinUrl = canonicalJoinUrl;
         tc.linkVersion = (tc.linkVersion || 0) + 1;
         tc.meetingExpiresAt = preservedTok ? preservedTok.expiresAt : expiresAt;
         tc.meetingCancelledAt = void 0;
@@ -14741,16 +14763,15 @@ async function createApiApp() {
         ok: true,
         provider: result.provider,
         meetingId: result.meetingId,
-        // Never leak raw permanent doctor Google Meet URL in booking/generation response
-        meetingUrl: isManualDoctorMeet ? "" : result.meetingUrl,
+        meetingUrl: result.meetingUrl,
         maskedUrl: isManualDoctorMeet ? maskMeetingUrl(result.meetingUrl) : void 0,
         doctorMeetingConfigId: result.doctorMeetingConfigId,
         calendarEventId: result.calendarEventId || "",
-        consultJoinUrl,
-        patientJoinUrl,
+        consultJoinUrl: canonicalJoinUrl,
+        patientJoinUrl: canonicalPatientJoinUrl,
         doctorJoinPath,
         status: "READY",
-        roomStatus: isManualDoctorMeet ? tc?.status === "in_consultation" ? "ready" : "waiting_for_doctor" : "ready",
+        roomStatus: "ready",
         expiresAt: preservedTok ? preservedTok.expiresAt : expiresAt,
         recordingDisabledByDefault: true,
         tokenPreserved,
@@ -15351,8 +15372,13 @@ async function createApiApp() {
         res.status(403).json({ code: "CROSS_HOSPITAL_DENIED", message: "Appointment does not belong to this hospital." });
         return;
       }
-      if (!variables.meetingUrl && linkedTc?.consultJoinUrl && (templateKey === "video_consultation_confirmation" || templateKey === "join_teleconsultation")) {
-        variables.meetingUrl = linkedTc.consultJoinUrl;
+      if (!variables.meetingUrl && linkedTc && (templateKey === "video_consultation_confirmation" || templateKey === "join_teleconsultation")) {
+        const directMeetUrl = linkedTc.meetingUrl && validateGoogleMeetUrl(linkedTc.meetingUrl).valid ? validateGoogleMeetUrl(linkedTc.meetingUrl).normalizedUrl : "";
+        if (directMeetUrl) {
+          variables.meetingUrl = directMeetUrl;
+        } else if (linkedTc.videoProvider !== "google_meet_manual" && linkedTc.consultJoinUrl) {
+          variables.meetingUrl = linkedTc.consultJoinUrl;
+        }
       }
       const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.deletedAt === null);
       if (hosp?.name) {

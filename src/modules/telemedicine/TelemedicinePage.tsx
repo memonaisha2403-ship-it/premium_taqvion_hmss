@@ -38,6 +38,8 @@ import { formatINR, formatISTDateTime } from '../../utils/format';
 import {
   buildVideoConsultWhatsAppMessage,
   INVALID_WHATSAPP_NUMBER_MESSAGE,
+  isValidGoogleMeetUrl,
+  normalizeGoogleMeetHref,
   normalizeWhatsAppDigits,
   WHATSAPP_SHARE_STATUS_LABELS,
   type SupportedMessageLang,
@@ -424,7 +426,30 @@ export function TelemedicinePage() {
     return raw;
   };
 
+  const resolveCanonicalShareUrl = (b: {
+    provider?: string;
+    videoProvider?: string;
+    meetingUrl?: string;
+    consultJoinUrl?: string;
+    patientJoinUrl?: string;
+  }): string => {
+    const prov = b.provider || b.videoProvider || '';
+    const isGoogleMeet = prov === 'google_meet_manual' || prov === 'google_meet';
+    const meetUrl =
+      normalizeGoogleMeetHref(b.meetingUrl) ||
+      normalizeGoogleMeetHref(b.consultJoinUrl) ||
+      normalizeGoogleMeetHref(b.patientJoinUrl);
+    if (meetUrl) return meetUrl;
+    if (isGoogleMeet) {
+      // STRICT: Never fall back to internal /teleconsult/patient/ or /consult/join/ URL for Google Meet.
+      return '';
+    }
+    return toCanonicalJoinUrl(b.consultJoinUrl, b.patientJoinUrl) || b.meetingUrl || '';
+  };
+
   const toCanonicalJoinUrl = (rawUrl?: string, patientJoinUrl?: string): string | undefined => {
+    const directMeet = normalizeGoogleMeetHref(patientJoinUrl) || normalizeGoogleMeetHref(rawUrl);
+    if (directMeet) return directMeet;
     if (patientJoinUrl) {
       return patientJoinUrl.startsWith('http')
         ? patientJoinUrl
@@ -447,13 +472,15 @@ export function TelemedicinePage() {
       scheduledDate: string;
       slotTime: string;
       roomCode: string;
+      provider?: string;
+      videoProvider?: string;
       patientJoinUrl?: string;
       consultJoinUrl?: string;
       meetingUrl?: string;
     },
     kind: 'confirmation' | 'rescheduled' | 'cancelled' = 'confirmation'
   ) => {
-    const joinUrl = b.patientJoinUrl || b.consultJoinUrl || b.meetingUrl || '';
+    const joinUrl = kind === 'cancelled' ? '' : resolveCanonicalShareUrl(b);
     return buildVideoConsultWhatsAppMessage({
       hospitalName: safeHospitalName,
       patientName: b.patientName,
@@ -533,13 +560,36 @@ export function TelemedicinePage() {
         startIso: Number.isNaN(Date.parse(startIso)) ? new Date().toISOString() : startIso,
         durationMinutes: target.slotLengthMinutes || 15,
       });
+      const isGoogleMeet = gen.provider === 'google_meet_manual' || gen.provider === 'google_meet';
+      const canonicalMeet = isGoogleMeet
+        ? normalizeGoogleMeetHref(gen.meetingUrl) ||
+          normalizeGoogleMeetHref(gen.patientJoinUrl) ||
+          normalizeGoogleMeetHref(gen.consultJoinUrl)
+        : '';
+      if (isGoogleMeet) {
+        if (gen.status === 'READY' && canonicalMeet) {
+          return {
+            roomStatus: 'READY',
+            patientJoinUrl: canonicalMeet,
+            consultJoinUrl: canonicalMeet,
+            meetingUrl: canonicalMeet,
+            provider: gen.provider,
+          };
+        }
+        return {
+          roomStatus: 'ROOM_PENDING',
+          provider: gen.provider,
+          roomError:
+            'Google Meet link is not configured for the selected doctor. Please configure the doctor’s meeting link before confirming this video consultation.',
+        };
+      }
       const patientUrl = toCanonicalJoinUrl(gen.consultJoinUrl, gen.patientJoinUrl);
       if (gen.status === 'READY' && (patientUrl || gen.meetingUrl)) {
         return {
           roomStatus: 'READY',
           patientJoinUrl: patientUrl,
           consultJoinUrl: gen.consultJoinUrl,
-          meetingUrl: gen.provider === 'google_meet_manual' ? undefined : gen.meetingUrl,
+          meetingUrl: gen.meetingUrl,
           provider: gen.provider,
         };
       }
@@ -785,10 +835,18 @@ export function TelemedicinePage() {
         confirmedBooking.patientJoinUrl?.match(/\/teleconsult\/patient\/([A-Za-z0-9_-]+)/)?.[1] ||
         confirmedBooking.consultJoinUrl?.match(/\/consult\/join\/([A-Za-z0-9_-]+)/)?.[1];
       if (!token) {
+        const directMeetUrl =
+          normalizeGoogleMeetHref(confirmedBooking.meetingUrl) ||
+          normalizeGoogleMeetHref(confirmedBooking.consultJoinUrl) ||
+          normalizeGoogleMeetHref(confirmedBooking.patientJoinUrl);
         pushToast({
-          variant: confirmedBooking.roomStatus === 'READY' ? 'success' : 'warning',
-          title: `Room Status: ${confirmedBooking.roomStatus}`,
-          message: confirmedBooking.roomError || 'Click Retry Room Creation to generate a fresh patient link.',
+          variant: directMeetUrl || confirmedBooking.roomStatus === 'READY' ? 'success' : 'warning',
+          title: directMeetUrl
+            ? 'Room READY — Google Meet Linked'
+            : `Room Status: ${confirmedBooking.roomStatus}`,
+          message: directMeetUrl
+            ? `Direct Google Meet link is ready for ${confirmedBooking.doctorName}: ${directMeetUrl}`
+            : confirmedBooking.roomError || 'Click Retry Room Creation to generate a fresh patient link.',
         });
         return;
       }
@@ -1331,7 +1389,12 @@ export function TelemedicinePage() {
                   {displayedSessions.map((tc) => {
                     const isAssignedDoctor = api.telemedicine.isAssignedDoctor(session, tc);
                     const isManualDoctorMeet = tc.videoProvider === 'google_meet_manual';
-                    const shareJoinUrl = toCanonicalJoinUrl(tc.consultJoinUrl) || (isManualDoctorMeet ? '' : tc.meetingUrl || '');
+                    const isGoogleMeetSession = isManualDoctorMeet || tc.videoProvider === 'google_meet';
+                    const shareJoinUrl = resolveCanonicalShareUrl(tc);
+                    const hasDirectGoogleMeet = isValidGoogleMeetUrl(shareJoinUrl);
+                    const needsLegacyRepair =
+                      (tc.status === 'booked' || tc.status === 'patient_waiting' || tc.status === 'in_consultation') &&
+                      (tc.videoProvider === 'jitsi' || (isGoogleMeetSession && !hasDirectGoogleMeet));
                     return (
                       <div key={tc.id} className="py-3.5 flex flex-wrap items-center justify-between gap-3">
                         <div className="space-y-1">
@@ -1409,17 +1472,17 @@ export function TelemedicinePage() {
                                   ? 'Cancelled'
                                   : tc.meetingRoomStatus === 'room_pending'
                                     ? 'Room Pending'
-                                    : isManualDoctorMeet && tc.consultJoinUrl
-                                      ? tc.status === 'in_consultation'
-                                        ? 'Active'
-                                        : 'Waiting for Doctor'
+                                    : isGoogleMeetSession
+                                      ? hasDirectGoogleMeet
+                                        ? 'Google Meet READY'
+                                        : 'Link Needs Repair'
                                       : tc.meetingUrl && tc.meetingProviderStatus === 'created'
                                         ? 'READY'
                                         : 'Pending'}
                               </strong>
                             </span>
                             {tc.durationMinutes ? <span>Duration: {tc.durationMinutes}m</span> : null}
-                            {((tc.meetingUrl && tc.meetingProviderStatus === 'created') || (isManualDoctorMeet && tc.consultJoinUrl)) && (
+                            {Boolean(shareJoinUrl) && (
                               <>
                                 {!isManualDoctorMeet && tc.meetingUrl && isAssignedDoctor && (
                                   tc.videoProvider === 'jitsi' ? (
@@ -1453,7 +1516,7 @@ export function TelemedicinePage() {
                                       className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:underline"
                                     >
                                       <ExternalLink className="h-3 w-3" />
-                                      Join Video Call
+                                      Join Google Meet
                                     </a>
                                   )
                                 )}
@@ -1470,22 +1533,26 @@ export function TelemedicinePage() {
                                     scheduledDate: tc.scheduledDate,
                                     slotTime: tc.slotTime,
                                     roomCode: tc.roomCode,
+                                    videoProvider: tc.videoProvider,
                                     consultJoinUrl: tc.consultJoinUrl,
-                                    meetingUrl: isManualDoctorMeet ? undefined : tc.meetingUrl,
+                                    meetingUrl: tc.meetingUrl,
                                   })}
                                   onShareOpened={() => trackWhatsAppShare(tc.id, tc.appointmentId, 'whatsapp_opened')}
                                 />
                                 <button
                                   type="button"
-                                  title="Copy Secure Patient Join Link"
+                                  title={hasDirectGoogleMeet ? 'Copy Google Meet Link' : 'Copy Consultation Link'}
                                   onClick={() => {
                                     void navigator.clipboard?.writeText(shareJoinUrl);
-                                    pushToast({ variant: 'info', title: 'Secure patient join link copied' });
+                                    pushToast({
+                                      variant: 'info',
+                                      title: hasDirectGoogleMeet ? 'Google Meet link copied' : 'Consultation link copied',
+                                    });
                                   }}
                                   className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 hover:text-[#020B2D] cursor-pointer"
                                 >
                                   <Copy className="h-3 w-3" />
-                                  Copy Link
+                                  {hasDirectGoogleMeet ? 'Copy Google Meet Link' : 'Copy Link'}
                                 </button>
                                 {(shareStatuses[tc.id] || tc.whatsappShareStatus) && (
                                   <StatusChip
@@ -1609,8 +1676,7 @@ export function TelemedicinePage() {
                               View Patient
                             </Button>
                           </Link>
-                          {(tc.status === 'booked' || tc.status === 'patient_waiting') &&
-                            tc.videoProvider === 'jitsi' &&
+                          {needsLegacyRepair &&
                             (can('telemedicine.update') || isAssignedDoctor) && (
                               <Button
                                 variant="outline"
@@ -1619,7 +1685,7 @@ export function TelemedicinePage() {
                                 isLoading={repairingSessionId === tc.id}
                                 onClick={() => void handleRepairSessionProvider(tc)}
                               >
-                                Repair to Google Meet
+                                Repair Google Meet Link
                               </Button>
                             )}
                           {isAssignedDoctor && (
@@ -1909,84 +1975,112 @@ export function TelemedicinePage() {
                     <div className="text-[11px] text-slate-500">Consultation Tariff</div>
                     <div className="font-semibold text-[#020B2D]">{formatINR(confirmedBooking.feePaise)}</div>
                   </div>
-                  {(confirmedBooking.patientJoinUrl || confirmedBooking.consultJoinUrl) && (
-                    <div className="sm:col-span-2 pt-1 border-t border-slate-100">
-                      <div className="text-[11px] text-slate-500">Secure Patient Consultation Link (No email or login required)</div>
-                      <div className="font-mono text-[11px] text-blue-700 break-all mt-0.5">
-                        {confirmedBooking.patientJoinUrl || confirmedBooking.consultJoinUrl}
+                  {(() => {
+                    const confirmUrl = resolveCanonicalShareUrl(confirmedBooking);
+                    const isGoogleMeetConfirm =
+                      confirmedBooking.provider === 'google_meet_manual' ||
+                      confirmedBooking.provider === 'google_meet' ||
+                      isValidGoogleMeetUrl(confirmUrl);
+                    return confirmUrl ? (
+                      <div className="sm:col-span-2 pt-1 border-t border-slate-100">
+                        <div className="text-[11px] text-slate-500">
+                          {isGoogleMeetConfirm ? 'Google Meet Consultation Link' : 'Video Consultation Link'}
+                        </div>
+                        <a
+                          href={confirmUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="font-mono text-[11px] text-blue-700 hover:underline break-all mt-0.5 inline-block"
+                        >
+                          {confirmUrl}
+                        </a>
                       </div>
-                    </div>
-                  )}
+                    ) : null;
+                  })()}
                 </div>
 
                 {/* Click-to-WhatsApp note */}
                 <div className="rounded-lg border border-emerald-200 bg-white px-3.5 py-2 text-[11px] text-slate-600 flex items-start gap-2">
                   <MessageSquare className="h-4 w-4 text-[#25D366] shrink-0 mt-0.5" />
                   <span>
-                    Zero-API Click-to-WhatsApp sharing opens WhatsApp Web or the mobile app with your pre-filled appointment message and secure join link. After tapping Send inside WhatsApp, click <strong>Mark Sent Manually</strong> to log it honestly.
+                    Zero-API Click-to-WhatsApp sharing opens WhatsApp Web or the mobile app with your pre-filled appointment message and the exact doctor Google Meet link. After tapping Send inside WhatsApp, click <strong>Mark Sent Manually</strong> to log it honestly.
                   </span>
                 </div>
               </div>
 
               {/* Action Controls Immediately Below Success Card */}
               <div className="flex flex-wrap items-center gap-2">
-                <WhatsAppShareButton
-                  variant="primary"
-                  phone={confirmedBooking.whatsappE164}
-                  countryCode={waCountryCode}
-                  label="Send Appointment on WhatsApp"
-                  message={buildShareMessageForBooking(confirmedBooking)}
-                  disabled={confirmedBooking.roomStatus !== 'READY' || (!confirmedBooking.patientJoinUrl && !confirmedBooking.consultJoinUrl && !confirmedBooking.meetingUrl)}
-                  disabledReason="Wait for Video Room to be READY before sharing the link."
-                  onShareOpened={() => trackWhatsAppShare(confirmedBooking.teleconsultId, confirmedBooking.appointmentId, 'whatsapp_opened', true)}
-                />
-                <WhatsAppShareButton
-                  variant="outline"
-                  phone={confirmedBooking.whatsappE164}
-                  countryCode={waCountryCode}
-                  label="Resend WhatsApp Message"
-                  message={buildShareMessageForBooking(confirmedBooking)}
-                  disabled={confirmedBooking.roomStatus !== 'READY' || (!confirmedBooking.patientJoinUrl && !confirmedBooking.consultJoinUrl && !confirmedBooking.meetingUrl)}
-                  disabledReason="Video room is not READY yet."
-                  onShareOpened={() => trackWhatsAppShare(confirmedBooking.teleconsultId, confirmedBooking.appointmentId, 'sharing_attempted', true)}
-                />
-                <Button
-                  variant="outline"
-                  size="sm"
-                  leftIcon={<CheckCircle2 className="h-3.5 w-3.5 text-emerald-700" />}
-                  onClick={() => {
-                    trackWhatsAppShare(confirmedBooking.teleconsultId, confirmedBooking.appointmentId, 'manually_confirmed_sent', true);
-                    pushToast({ variant: 'success', title: 'Marked Sent Manually', message: 'Recorded as manually confirmed sent by Reception.' });
-                  }}
-                >
-                  Mark Sent Manually
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  leftIcon={<Copy className="h-3.5 w-3.5" />}
-                  disabled={confirmedBooking.roomStatus !== 'READY' || (!confirmedBooking.patientJoinUrl && !confirmedBooking.consultJoinUrl && !confirmedBooking.meetingUrl)}
-                  onClick={() => {
-                    const msg = buildShareMessageForBooking(confirmedBooking);
-                    void navigator.clipboard?.writeText(msg);
-                    pushToast({ variant: 'info', title: 'Appointment message copied' });
-                  }}
-                >
-                  Copy Appointment Message
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  leftIcon={<Copy className="h-3.5 w-3.5" />}
-                  disabled={confirmedBooking.roomStatus !== 'READY' || (!confirmedBooking.patientJoinUrl && !confirmedBooking.consultJoinUrl && !confirmedBooking.meetingUrl)}
-                  onClick={() => {
-                    const url = confirmedBooking.patientJoinUrl || confirmedBooking.consultJoinUrl || confirmedBooking.meetingUrl || '';
-                    void navigator.clipboard?.writeText(url);
-                    pushToast({ variant: 'info', title: 'Secure patient join link copied' });
-                  }}
-                >
-                  Copy Secure Patient Join Link
-                </Button>
+                {(() => {
+                  const confirmShareUrl = resolveCanonicalShareUrl(confirmedBooking);
+                  const canShareConfirmed = confirmedBooking.roomStatus === 'READY' && Boolean(confirmShareUrl);
+                  const isGoogleMeetConfirm =
+                    confirmedBooking.provider === 'google_meet_manual' ||
+                    confirmedBooking.provider === 'google_meet' ||
+                    isValidGoogleMeetUrl(confirmShareUrl);
+                  return (
+                    <>
+                      <WhatsAppShareButton
+                        variant="primary"
+                        phone={confirmedBooking.whatsappE164}
+                        countryCode={waCountryCode}
+                        label="Send Appointment on WhatsApp"
+                        message={buildShareMessageForBooking(confirmedBooking)}
+                        disabled={!canShareConfirmed}
+                        disabledReason="Configure the doctor’s Google Meet link before sharing the appointment."
+                        onShareOpened={() => trackWhatsAppShare(confirmedBooking.teleconsultId, confirmedBooking.appointmentId, 'whatsapp_opened', true)}
+                      />
+                      <WhatsAppShareButton
+                        variant="outline"
+                        phone={confirmedBooking.whatsappE164}
+                        countryCode={waCountryCode}
+                        label="Resend WhatsApp Message"
+                        message={buildShareMessageForBooking(confirmedBooking)}
+                        disabled={!canShareConfirmed}
+                        disabledReason="Google Meet link is not ready yet."
+                        onShareOpened={() => trackWhatsAppShare(confirmedBooking.teleconsultId, confirmedBooking.appointmentId, 'sharing_attempted', true)}
+                      />
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        leftIcon={<CheckCircle2 className="h-3.5 w-3.5 text-emerald-700" />}
+                        onClick={() => {
+                          trackWhatsAppShare(confirmedBooking.teleconsultId, confirmedBooking.appointmentId, 'manually_confirmed_sent', true);
+                          pushToast({ variant: 'success', title: 'Marked Sent Manually', message: 'Recorded as manually confirmed sent by Reception.' });
+                        }}
+                      >
+                        Mark Sent Manually
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        leftIcon={<Copy className="h-3.5 w-3.5" />}
+                        disabled={!canShareConfirmed}
+                        onClick={() => {
+                          const msg = buildShareMessageForBooking(confirmedBooking);
+                          void navigator.clipboard?.writeText(msg);
+                          pushToast({ variant: 'info', title: 'Appointment message copied' });
+                        }}
+                      >
+                        Copy Appointment Message
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        leftIcon={<Copy className="h-3.5 w-3.5" />}
+                        disabled={!canShareConfirmed}
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(confirmShareUrl);
+                          pushToast({
+                            variant: 'info',
+                            title: isGoogleMeetConfirm ? 'Google Meet link copied' : 'Consultation link copied',
+                          });
+                        }}
+                      >
+                        {isGoogleMeetConfirm ? 'Copy Google Meet Link' : 'Copy Consultation Link'}
+                      </Button>
+                    </>
+                  );
+                })()}
                 <Button
                   variant="primary"
                   size="sm"

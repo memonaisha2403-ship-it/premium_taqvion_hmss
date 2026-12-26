@@ -632,6 +632,10 @@ export function DigitalWaitingRoomPage() {
                                       appointmentDate: entry.appointmentDate,
                                       slotTime: entry.slotTime,
                                       joinUrl: (() => {
+                                        const meetCandidate = [entry.meetingUrl, entry.consultJoinUrl].find((u) =>
+                                          /^https:\/\/meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}\/?$/i.test((u || '').trim())
+                                        );
+                                        if (meetCandidate) return meetCandidate.trim().replace(/\/+$/, '');
                                         const raw = entry.consultJoinUrl || '';
                                         const m = raw.match(/\/(?:consult\/join|teleconsult\/patient)\/([A-Za-z0-9_-]+)/);
                                         if (m && typeof window !== 'undefined') {
@@ -655,16 +659,23 @@ export function DigitalWaitingRoomPage() {
                                   />
                                   <button
                                     type="button"
-                                    title="Copy Consultation Link"
+                                    title="Copy Google Meet / Consultation Link"
                                     onClick={() => {
+                                      const meetCandidate = [entry.meetingUrl, entry.consultJoinUrl].find((u) =>
+                                        /^https:\/\/meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}\/?$/i.test((u || '').trim())
+                                      );
                                       const raw = entry.consultJoinUrl || '';
                                       const m = raw.match(/\/(?:consult\/join|teleconsult\/patient)\/([A-Za-z0-9_-]+)/);
-                                      const link =
-                                        m && typeof window !== 'undefined'
+                                      const link = meetCandidate
+                                        ? meetCandidate.trim().replace(/\/+$/, '')
+                                        : m && typeof window !== 'undefined'
                                           ? `${window.location.origin}/teleconsult/patient/${m[1]}`
                                           : raw || entry.meetingUrl || '';
                                       void navigator.clipboard?.writeText(link);
-                                      pushToast({ variant: 'info', title: 'Consultation link copied' });
+                                      pushToast({
+                                        variant: 'info',
+                                        title: meetCandidate ? 'Google Meet link copied' : 'Consultation link copied',
+                                      });
                                     }}
                                     className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-[#020B2D] cursor-pointer"
                                   >

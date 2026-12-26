@@ -519,12 +519,14 @@ test('Registered-Patient-Only Limited Patient Portal Access (Tests 1-18)', async
       reception.token
     );
     assert.equal(genRes.status, 200, `Meeting generate failed: ${JSON.stringify(genRes.data)}`);
-    const opaqueToken = String(genRes.data.patientJoinToken || genRes.data.guestToken || '');
-    const joinUrl = String(genRes.data.patientJoinUrl || '');
-    const finalToken = opaqueToken || (joinUrl.split('/').pop() || '');
-    assert.ok(finalToken.length >= 6, `Expected opaque join token in generate response: ${JSON.stringify(genRes.data)}`);
-    const joinCheck = await reqJson(`/api/v1/public/consult/join/${finalToken}`, 'GET');
-    assert.equal(joinCheck.status, 200, `Opaque consultation token failed: ${JSON.stringify(joinCheck.data)}`);
+    const expectedMeetUrl = 'https://meet.google.com/pqa-rstu-vwx';
+    assert.equal(genRes.data.provider, 'google_meet_manual');
+    assert.equal(genRes.data.meetingUrl, expectedMeetUrl, 'Generate must return exact doctor Google Meet URL');
+    assert.equal(genRes.data.consultJoinUrl, expectedMeetUrl, 'consultJoinUrl must equal exact doctor Google Meet URL');
+    assert.equal(genRes.data.patientJoinUrl, expectedMeetUrl, 'patientJoinUrl must equal exact doctor Google Meet URL');
+    assert.ok(!String(genRes.data.patientJoinUrl || '').includes('/teleconsult/patient/'), 'Must NOT return internal waiting room URL');
+    assert.ok(!String(genRes.data.consultJoinUrl || '').includes('/consult/join/'), 'Must NOT return internal consult join URL');
+    assert.equal(genRes.data.roomStatus, 'ready');
 
     // Test 18: Duplicate active mobile numbers in same hospital -> Limited access, NO private record picked or leaked
     await registerPatientViaStaff(admin, {
@@ -670,17 +672,25 @@ test('Registered-Patient-Only Limited Patient Portal Access (Tests 1-18)', async
     assert.equal(loginGuest.status, 403);
     assert.equal(loginGuest.data.code, 'PATIENT_NOT_REGISTERED');
 
-    // Test 20: Reception-booked teleconsult appears identically in Patient Portal snapshot with exact same consultJoinUrl
+    // Test 20: Reception-booked teleconsult appears identically in Patient Portal snapshot with exact doctor Google Meet URL
     const patSnap = await reqJson('/api/v1/state/snapshot', 'GET', undefined, patToken);
     assert.equal(patSnap.status, 200);
     const patTcList = ((patSnap.data.db as { teleconsultSessions?: Array<Record<string, unknown>> }).teleconsultSessions) || [];
     const receptionTcInPortal = patTcList.find((s) => s.id === 'tc-portal-1');
     assert.ok(receptionTcInPortal, 'Reception-booked teleconsult must appear in Patient Portal snapshot');
     assert.equal(receptionTcInPortal!.doctorId, doctor.userId);
-    assert.ok(
-      String(receptionTcInPortal!.consultJoinUrl || '').endsWith(`/${finalToken}`),
-      'Patient Portal must receive the exact same opaque Google Meet join URL created by Reception'
+    assert.equal(
+      receptionTcInPortal!.meetingUrl,
+      'https://meet.google.com/pqa-rstu-vwx',
+      'Patient Portal must receive the exact doctor Google Meet URL'
     );
+    assert.equal(
+      receptionTcInPortal!.consultJoinUrl,
+      'https://meet.google.com/pqa-rstu-vwx',
+      'Patient Portal consultJoinUrl must equal exact doctor Google Meet URL'
+    );
+    assert.ok(!String(receptionTcInPortal!.consultJoinUrl || '').includes('/teleconsult/patient/'));
+    assert.ok(!String(receptionTcInPortal!.consultJoinUrl || '').includes('/consult/join/'));
 
     // Test 21: Patient-booked teleconsultation provisions ONE opaque Google Meet link & deduplicates repeat calls
     const snapForSch = await reqJson('/api/v1/state/snapshot', 'GET', undefined, admin.token);
@@ -705,8 +715,10 @@ test('Registered-Patient-Only Limited Patient Portal Access (Tests 1-18)', async
       assert.equal(bookRes1.status, 201, `Patient booking failed: ${JSON.stringify(bookRes1.data)}`);
       const tc1 = bookRes1.data.teleconsult as Record<string, unknown>;
       assert.equal(tc1.videoProvider, 'google_meet_manual');
-      assert.ok(String(tc1.consultJoinUrl || '').includes('/consult/join/'), 'Expected immediate single opaque Google Meet join URL');
-      assert.equal(tc1.meetingUrl, undefined, 'Permanent doctor Meet URL must not leak in session object');
+      assert.equal(tc1.meetingUrl, 'https://meet.google.com/pqa-rstu-vwx', 'Expected exact doctor Google Meet URL in session object');
+      assert.equal(tc1.consultJoinUrl, 'https://meet.google.com/pqa-rstu-vwx', 'Expected exact doctor Google Meet URL in consultJoinUrl');
+      assert.ok(!String(tc1.consultJoinUrl || '').includes('/consult/join/'), 'Must NOT store internal consult join URL');
+      assert.ok(!String(tc1.consultJoinUrl || '').includes('/teleconsult/patient/'), 'Must NOT store internal patient waiting room URL');
 
       const bookRes2 = await reqJson(
         '/api/v1/patient/teleconsultations/book',
@@ -724,7 +736,8 @@ test('Registered-Patient-Only Limited Patient Portal Access (Tests 1-18)', async
       assert.equal(bookRes2.data.reused, true);
       const tc2 = bookRes2.data.teleconsult as Record<string, unknown>;
       assert.equal(tc2.id, tc1.id, 'Duplicate booking must reuse the same appointment');
-      assert.equal(tc2.consultJoinUrl, tc1.consultJoinUrl, 'Duplicate booking must reuse the exact same meeting URL');
+      assert.equal(tc2.meetingUrl, tc1.meetingUrl, 'Duplicate booking must reuse the exact same Google Meet URL');
+      assert.equal(tc2.consultJoinUrl, tc1.consultJoinUrl, 'Duplicate booking must reuse the exact same consultJoinUrl');
     }
 
     // Logout closes cleanly

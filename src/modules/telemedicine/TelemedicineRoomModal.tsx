@@ -769,11 +769,11 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
                   size="sm"
                   leftIcon={<Copy className="h-3.5 w-3.5" />}
                   onClick={() => {
-                    void navigator.clipboard?.writeText(tc.consultJoinUrl || tc.meetingUrl!);
-                    pushToast({ variant: 'info', title: 'Patient join link copied' });
+                    void navigator.clipboard?.writeText(tc.meetingUrl || tc.consultJoinUrl || '');
+                    pushToast({ variant: 'info', title: 'Google Meet link copied' });
                   }}
                 >
-                  Copy Patient Join Link
+                  Copy Google Meet Link
                 </Button>
                 {participantRole === 'doctor' && (
                   <>
@@ -785,7 +785,7 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
                           doctorName: tc.doctorName,
                           appointmentDate: tc.scheduledDate,
                           slotTime: tc.slotTime,
-                          joinUrl: tc.consultJoinUrl || tc.meetingUrl!,
+                          joinUrl: tc.meetingUrl || tc.consultJoinUrl || '',
                           roomCode: tc.roomCode,
                         })
                       )}

@@ -26,14 +26,11 @@ export const INVALID_WHATSAPP_NUMBER_MESSAGE =
 export type SupportedMessageLang = 'en' | 'hi' | 'gu';
 
 export const DEFAULT_WHATSAPP_TEMPLATES: Record<SupportedMessageLang, string> = {
-  en: `*{hospital_name}*
-
-Dear {patient_name},
+  en: `Hello {patient_name},
 
 Your online video consultation appointment has been successfully confirmed.
 
 *Appointment Details*
-
 Patient Name: {patient_name}
 Patient ID: {patient_uhid}
 Doctor: {doctor_name}
@@ -43,22 +40,14 @@ Appointment Time: {appointment_time}
 Consultation Type: Online Video Consultation
 Appointment ID: {appointment_id}
 
-*Join Video Consultation*
-
+*Join Google Meet Consultation*
 {secure_patient_consultation_link}
 
 Please join the consultation a few minutes before your scheduled appointment.
-
 Please keep your camera and microphone ready.
-
 If you need assistance, please contact our hospital reception.
 
-Thank you for choosing {hospital_name}.
-
-This is your private consultation link. Please do not share it with others.
-
-Regards,
-{hospital_name}`,
+Thank you for choosing {hospital_name}.`,
 
   hi: `*{hospital_name}*
 
@@ -181,6 +170,28 @@ export function formatDateForMessage(isoDate: string): string {
   return `${m[3]}-${m[2]}-${m[1]}`;
 }
 
+export function formatTimeForMessage(slotTime: string): string {
+  const raw = String(slotTime || '').trim();
+  const m = raw.match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return raw;
+  const h24 = Number(m[1]);
+  const mins = m[2];
+  if (Number.isNaN(h24) || h24 < 0 || h24 > 23) return raw;
+  const suffix = h24 >= 12 ? 'PM' : 'AM';
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${String(h12).padStart(2, '0')}:${mins} ${suffix}`;
+}
+
+export function isValidGoogleMeetUrl(rawUrl: string | undefined | null): boolean {
+  if (!rawUrl) return false;
+  return /^https:\/\/meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}\/?$/i.test(rawUrl.trim());
+}
+
+export function normalizeGoogleMeetHref(rawUrl: string | undefined | null): string {
+  if (!isValidGoogleMeetUrl(rawUrl)) return '';
+  return rawUrl!.trim().replace(/\/+$/, '');
+}
+
 export function formatDoctorDisplayName(rawName: string | undefined | null): string {
   const clean = String(rawName || '').trim().replace(/^(?:dr\.?\s+)+/i, '').trim();
   if (!clean) return 'Consultant Doctor';
@@ -208,7 +219,7 @@ export function buildVideoConsultWhatsAppMessage(input: {
   const doctorName = formatDoctorDisplayName(input.doctorName);
   const departmentName = (input.departmentName || 'Telemedicine / Video Consultation').trim();
   const appointmentDate = formatDateForMessage(input.appointmentDate);
-  const appointmentTime = (input.slotTime || '').trim();
+  const appointmentTime = formatTimeForMessage(input.slotTime);
   const appointmentId = (input.roomCode || '').trim() || 'CONFIRMED';
   const joinUrl = (input.joinUrl || '').trim();
 
@@ -264,6 +275,7 @@ Regards,
     appointment_time: appointmentTime,
     appointment_id: appointmentId,
     secure_patient_consultation_link: joinUrl,
+    google_meet_url: joinUrl,
   });
 
   if (input.event === 'rescheduled') {

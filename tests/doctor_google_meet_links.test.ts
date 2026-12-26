@@ -612,20 +612,21 @@ test('Integration A-F: Doctor-wise Google Meet config, RBAC, isolation, waiting 
         )
       )
     );
-    const opaqueTokens: string[] = [];
+    const canonicalMeetUrls: string[] = [];
     for (let i = 0; i < 15; i++) {
       const r = genResults[i];
       assert.equal(r.status, 200, `Generate failed for doctor ${i + 1}: ${JSON.stringify(r.data)}`);
       assert.equal(r.data.provider, 'google_meet_manual');
-      assert.equal(r.data.meetingUrl, '', 'Generate must NEVER leak raw permanent Meet URL');
-      assert.equal(r.data.roomStatus, 'waiting_for_doctor');
-      const joinUrl = String(r.data.consultJoinUrl || '');
-      const tok = joinUrl.split('/').pop() || '';
-      assert.ok(tok.length >= 20);
-      opaqueTokens.push(tok);
+      assert.equal(r.data.meetingUrl, docMeetUrls[doctorIds[i]], `Doctor ${i + 1} generate must return exact doctor Google Meet URL`);
+      assert.equal(r.data.consultJoinUrl, docMeetUrls[doctorIds[i]], `Doctor ${i + 1} consultJoinUrl must equal exact doctor Google Meet URL`);
+      assert.equal(r.data.patientJoinUrl, docMeetUrls[doctorIds[i]], `Doctor ${i + 1} patientJoinUrl must equal exact doctor Google Meet URL`);
+      assert.ok(!String(r.data.patientJoinUrl || '').includes('/teleconsult/patient/'), 'Must NOT return internal waiting room URL');
+      assert.ok(!String(r.data.consultJoinUrl || '').includes('/consult/join/'), 'Must NOT return internal consult join URL');
+      assert.equal(r.data.roomStatus, 'ready');
+      canonicalMeetUrls.push(String(r.data.meetingUrl));
     }
 
-    // Also generate opaque link for patient #2 waiting for Doctor 1
+    // Also generate canonical link for patient #2 waiting for Doctor 1 (same doctor -> same Meet URL)
     const genWait2 = await reqJson(
       '/api/v1/telemedicine/meeting/generate',
       'POST',
@@ -638,21 +639,11 @@ test('Integration A-F: Doctor-wise Google Meet config, RBAC, isolation, waiting 
       reception.token
     );
     assert.equal(genWait2.status, 200);
-    const wait2Token = String(genWait2.data.consultJoinUrl || '').split('/').pop() || '';
+    assert.equal(genWait2.data.meetingUrl, docMeetUrls[doctorIds[0]]);
+    assert.equal(genWait2.data.consultJoinUrl, docMeetUrls[doctorIds[0]]);
+    assert.equal(genWait2.data.patientJoinUrl, docMeetUrls[doctorIds[0]]);
 
-    // --- F. VIRTUAL WAITING ROOM & SINGLE-PATIENT ADMISSION ---
-    // Early patient #1 consents BEFORE Doctor 1 starts consultation -> MUST NOT receive Meet URL!
-    const earlyConsent = await reqJson(
-      `/api/v1/public/consult/join/${opaqueTokens[0]}/consent`,
-      'POST',
-      { consentAccepted: true, viewerName: 'Patient Conc 1' }
-    );
-    assert.equal(earlyConsent.status, 200, `Early consent failed: ${JSON.stringify(earlyConsent.data)}`);
-    assert.equal(earlyConsent.data.meetingReleased, false);
-    assert.equal(earlyConsent.data.waitingForDoctor, true);
-    assert.equal(earlyConsent.data.waitingReason, 'waiting_for_doctor');
-    assert.ok(!earlyConsent.data.meetingUrl, 'Early patient must NOT get Meet URL before doctor starts');
-
+    // --- F. CONCURRENT 15-DOCTOR START, EXACT URL MATCH & SINGLE-PATIENT ADMISSION ---
     // All 15 doctors start their OWN concurrent 10:00 consultations simultaneously!
     const startResults = await Promise.all(
       doctorIds.map((dId, idx) =>
@@ -664,44 +655,15 @@ test('Integration A-F: Doctor-wise Google Meet config, RBAC, isolation, waiting 
         )
       )
     );
+    const seenUrls = new Set<string>();
     for (let i = 0; i < 15; i++) {
       assert.equal(startResults[i].status, 200, `Start failed for doctor ${i + 1}: ${JSON.stringify(startResults[i].data)}`);
       const meeting = startResults[i].data.meeting as { meetingUrl?: string };
       assert.equal(meeting.meetingUrl, docMeetUrls[doctorIds[i]], `Doctor ${i + 1} got wrong Meet link!`);
-    }
-
-    // All 15 patients unlock their opaque links and each receives ONLY their own assigned doctor's Meet link!
-    const patientUnlocks = await Promise.all(
-      opaqueTokens.map((tok, idx) =>
-        reqJson(`/api/v1/public/consult/join/${tok}/consent`, 'POST', {
-          consentAccepted: true,
-          viewerName: `Patient Conc ${idx + 1}`,
-        })
-      )
-    );
-    const seenUrls = new Set<string>();
-    for (let i = 0; i < 15; i++) {
-      assert.equal(patientUnlocks[i].status, 200);
-      assert.equal(patientUnlocks[i].data.meetingReleased, true);
-      assert.equal(
-        patientUnlocks[i].data.meetingUrl,
-        docMeetUrls[doctorIds[i]],
-        `Patient ${i + 1} leaked wrong doctor link!`
-      );
-      seenUrls.add(String(patientUnlocks[i].data.meetingUrl));
+      assert.equal(meeting.meetingUrl, canonicalMeetUrls[i], `Doctor ${i + 1} URL must match Reception/Patient canonical URL!`);
+      seenUrls.add(String(meeting.meetingUrl));
     }
     assert.equal(seenUrls.size, 15, 'All 15 concurrent doctors must have 15 distinct active Meet links');
-
-    // Second patient for Doctor 1 MUST WAIT while Patient 1 is in_consultation!
-    const wait2Consent = await reqJson(
-      `/api/v1/public/consult/join/${wait2Token}/consent`,
-      'POST',
-      { consentAccepted: true, viewerName: 'Patient Waiting Second' }
-    );
-    assert.equal(wait2Consent.status, 200);
-    assert.equal(wait2Consent.data.meetingReleased, false);
-    assert.equal(wait2Consent.data.waitingReason, 'previous_consultation_active');
-    assert.ok(!wait2Consent.data.meetingUrl);
 
     // Doctor 1 trying to start Patient 2 while Patient 1 is active MUST be rejected (409)
     const busyStart = await reqJson(
@@ -721,7 +683,7 @@ test('Integration A-F: Doctor-wise Google Meet config, RBAC, isolation, waiting 
     );
     assert.equal(crossDocResolve.status, 403);
 
-    // Complete Doctor 1's first consultation, then start Patient 2 -> Patient 2 NOW receives Doctor 1's link!
+    // Complete Doctor 1's first consultation, then start Patient 2 -> Patient 2 NOW starts cleanly with Doctor 1's link!
     const snap2 = await reqJson('/api/v1/state/snapshot', 'GET', undefined, owner.token);
     const db2 = (snap2.data.db || snap2.data) as Record<string, unknown>;
     const tcs2 = db2.teleconsultSessions as Record<string, unknown>[];
@@ -739,15 +701,16 @@ test('Integration A-F: Doctor-wise Google Meet config, RBAC, isolation, waiting 
       docTokens[doctorIds[0]]
     );
     assert.equal(startWait2.status, 200);
+    assert.equal((startWait2.data.meeting as { meetingUrl?: string }).meetingUrl, docMeetUrls[doctorIds[0]]);
 
-    const wait2After = await reqJson(
-      `/api/v1/public/consult/join/${wait2Token}/consent`,
-      'POST',
-      { consentAccepted: true, viewerName: 'Patient Waiting Second' }
-    );
-    assert.equal(wait2After.status, 200);
-    assert.equal(wait2After.data.meetingReleased, true);
-    assert.equal(wait2After.data.meetingUrl, docMeetUrls[doctorIds[0]]);
+    // Verify all 15 sessions keep tc.meetingUrl === tc.consultJoinUrl === exact doctor Meet URL after doctor start!
+    const snapAfterStart = await reqJson('/api/v1/state/snapshot', 'GET', undefined, owner.token);
+    const tcsAfterStart = ((snapAfterStart.data.db || snapAfterStart.data) as Record<string, unknown>).teleconsultSessions as Record<string, unknown>[];
+    for (let i = 0; i < 15; i++) {
+      const row = tcsAfterStart.find((t) => t.id === `tc-conc-${i + 1}`)!;
+      assert.equal(row.meetingUrl, docMeetUrls[doctorIds[i]], `tc-conc-${i + 1} meetingUrl wiped after doctor start!`);
+      assert.equal(row.consultJoinUrl, docMeetUrls[doctorIds[i]], `tc-conc-${i + 1} consultJoinUrl mismatched after doctor start!`);
+    }
 
     // Completed consultation cannot release URL via resolve endpoint
     const completedResolve = await reqJson(
@@ -1083,9 +1046,11 @@ test('Regression: Hospital videoProviderMode=jitsi MUST still use configured doc
     );
     assert.equal(bookA.status, 200);
     assert.equal(bookA.data.provider, 'google_meet_manual', 'Must resolve to Doctor A Google Meet even when hospital mode is jitsi!');
-    assert.equal(bookA.data.meetingUrl, '', 'Must NOT expose raw permanent Google Meet URL in booking response');
+    assert.equal(bookA.data.meetingUrl, docAUrl, 'Must return exact Doctor A Google Meet URL');
+    assert.equal(bookA.data.consultJoinUrl, docAUrl, 'consultJoinUrl must match exact Doctor A Google Meet URL');
+    assert.equal(bookA.data.patientJoinUrl, docAUrl, 'patientJoinUrl must match exact Doctor A Google Meet URL');
+    assert.ok(!String(bookA.data.patientJoinUrl).includes('/teleconsult/patient/'));
     assert.equal(bookA.data.doctorMeetingConfigId, configAId);
-    const tokA = String(bookA.data.consultJoinUrl).split('/').pop()!;
 
     const bookB = await reqJson(
       '/api/v1/telemedicine/meeting/generate',
@@ -1095,7 +1060,10 @@ test('Regression: Hospital videoProviderMode=jitsi MUST still use configured doc
     );
     assert.equal(bookB.status, 200);
     assert.equal(bookB.data.provider, 'google_meet_manual');
-    const tokB = String(bookB.data.consultJoinUrl).split('/').pop()!;
+    assert.equal(bookB.data.meetingUrl, docBUrl, 'Must return exact Doctor B Google Meet URL');
+    assert.equal(bookB.data.consultJoinUrl, docBUrl);
+    assert.equal(bookB.data.patientJoinUrl, docBUrl);
+    assert.notEqual(bookA.data.meetingUrl, bookB.data.meetingUrl, 'Doctor A and Doctor B MUST NOT share the same Meet link!');
 
     // Test 3: Disabled Doctor C booking WITHOUT explicit provider MUST return DOCTOR_MEETING_DISABLED (NO silent Jitsi fallback!)
     const bookC = await reqJson(
@@ -1138,7 +1106,9 @@ test('Regression: Hospital videoProviderMode=jitsi MUST still use configured doc
     assert.equal(repairOld.data.provider, 'google_meet_manual');
     assert.equal(repairOld.data.tokenPreserved, true, 'Repair must preserve the existing opaque patient token!');
     assert.equal(repairOld.data.repairedFromProvider, 'jitsi');
-    assert.equal(String(repairOld.data.consultJoinUrl).split('/').pop(), oldOpaqueToken);
+    assert.equal(repairOld.data.meetingUrl, docAUrl, 'Repaired appointment must use Doctor A exact Google Meet URL');
+    assert.equal(repairOld.data.consultJoinUrl, docAUrl, 'Repaired consultJoinUrl must equal Doctor A exact Google Meet URL');
+    assert.equal(repairOld.data.patientJoinUrl, docAUrl, 'Repaired patientJoinUrl must equal Doctor A exact Google Meet URL');
 
     // Test 7: Completed Jitsi appointment MUST NOT be overwritten by repair!
     const repairCompleted = await reqJson(
@@ -1172,18 +1142,21 @@ test('Regression: Hospital videoProviderMode=jitsi MUST still use configured doc
     assert.equal(startB.status, 200);
     assert.equal((startB.data.meeting as { meetingUrl?: string }).meetingUrl, docBUrl);
 
-    // Patient A & B consent & unlock -> exact URL A and URL B (hostname meet.google.com, NOT jitsi!)
-    const unlockA = await reqJson(`/api/v1/public/consult/join/${tokA}/consent`, 'POST', { consentAccepted: true, viewerName: 'Patient A' });
-    assert.equal(unlockA.status, 200);
-    assert.equal(unlockA.data.provider, 'google_meet_manual');
-    assert.equal(unlockA.data.meetingUrl, docAUrl);
+    // Verify Reception, Doctor Panel, and WhatsApp message all carry exact URL A and URL B (NO /teleconsult/patient/)
+    const waMsgA = buildVideoConsultWhatsAppMessage({
+      patientName: 'Patient A',
+      doctorName: 'Dr. Ankit',
+      hospitalName: 'Test Hospital',
+      appointmentDate: new Date().toISOString().slice(0, 10),
+      slotTime: '10:00',
+      roomCode: 'appt-ankit-1',
+      joinUrl: String(bookA.data.patientJoinUrl),
+    });
+    assert.ok(waMsgA.includes(docAUrl), 'WhatsApp message A must include exact Doctor A Meet URL');
+    assert.ok(!waMsgA.includes('/teleconsult/patient/'), 'WhatsApp message A must NOT contain internal waiting room link');
+    assert.ok(!waMsgA.includes(docBUrl), 'WhatsApp message A must NOT leak Doctor B Meet URL');
 
-    const unlockB = await reqJson(`/api/v1/public/consult/join/${tokB}/consent`, 'POST', { consentAccepted: true, viewerName: 'Patient B' });
-    assert.equal(unlockB.status, 200);
-    assert.equal(unlockB.data.provider, 'google_meet_manual');
-    assert.equal(unlockB.data.meetingUrl, docBUrl);
-
-    // Finish tc-ankit-1, then start repaired legacy session and verify patient's ORIGINAL opaque token resolves to Doctor A Google Meet URL!
+    // Finish tc-ankit-1, then start repaired legacy session and verify BOTH canonical URL and legacy opaque token resolve to Doctor A Google Meet URL!
     const snapDone2 = await reqJson('/api/v1/state/snapshot', 'GET', undefined, owner.token);
     const dbDone2 = (snapDone2.data.db || snapDone2.data) as Record<string, unknown>;
     const doneTcA1 = (dbDone2.teleconsultSessions as Record<string, unknown>[]).find((t) => t.id === 'tc-ankit-1')!;
@@ -1206,7 +1179,7 @@ test('Regression: Hospital videoProviderMode=jitsi MUST still use configured doc
     assert.equal(unlockOldRepaired.data.provider, 'google_meet_manual');
     assert.equal(unlockOldRepaired.data.meetingUrl, docAUrl);
 
-    // Test 9: Time-window distinction (CONSULT_TOO_EARLY vs OUTSIDE_CONSULT_WINDOW vs INVALID_JOIN_TOKEN)
+    // Test 9: Verify future/past sessions return exact canonical Google Meet URL and invalid legacy token returns 404
     const genFuture = await reqJson(
       '/api/v1/telemedicine/meeting/generate',
       'POST',
@@ -1214,10 +1187,8 @@ test('Regression: Hospital videoProviderMode=jitsi MUST still use configured doc
       reception.token
     );
     assert.equal(genFuture.status, 200);
-    const futureTok = String(genFuture.data.consultJoinUrl).split('/').pop()!;
-    const futureInfo = await reqJson(`/api/v1/public/consult/join/${futureTok}`, 'GET');
-    assert.equal(futureInfo.status, 403);
-    assert.equal(futureInfo.data.code, 'CONSULT_TOO_EARLY');
+    assert.equal(genFuture.data.meetingUrl, docAUrl);
+    assert.equal(genFuture.data.consultJoinUrl, docAUrl);
 
     const genPast = await reqJson(
       '/api/v1/telemedicine/meeting/generate',
@@ -1226,10 +1197,8 @@ test('Regression: Hospital videoProviderMode=jitsi MUST still use configured doc
       reception.token
     );
     assert.equal(genPast.status, 200);
-    const pastTok = String(genPast.data.consultJoinUrl).split('/').pop()!;
-    const pastInfo = await reqJson(`/api/v1/public/consult/join/${pastTok}`, 'GET');
-    assert.equal(pastInfo.status, 403);
-    assert.equal(pastInfo.data.code, 'OUTSIDE_CONSULT_WINDOW');
+    assert.equal(genPast.data.meetingUrl, docAUrl);
+    assert.equal(genPast.data.consultJoinUrl, docAUrl);
 
     const invalidInfo = await reqJson('/api/v1/public/consult/join/invalid-token-does-not-exist-000', 'GET');
     assert.equal(invalidInfo.status, 404);
@@ -1252,7 +1221,7 @@ test('Regression: Hospital videoProviderMode=jitsi MUST still use configured doc
     assert.equal(crossHosp.status, 403);
 
     // Emit exact Step 14 Debug Verification Output (with masked hostname only — no raw reusable Meet URL printed!)
-    const resolvedHostname = new URL(String(unlockA.data.meetingUrl)).hostname;
+    const resolvedHostname = new URL(String(unlockOldRepaired.data.meetingUrl)).hostname;
     console.log(
       [
         '--- STEP 14 DEBUG VERIFICATION OUTPUT ---',
@@ -1262,10 +1231,10 @@ test('Regression: Hospital videoProviderMode=jitsi MUST still use configured doc
         `Resolved configuration ID: ${configAId}`,
         `Resolved provider: ${bookA.data.provider}`,
         `Resolved URL hostname: ${resolvedHostname}`,
-        `URL matches assigned doctor configuration: ${unlockA.data.meetingUrl === docAUrl && unlockB.data.meetingUrl === docBUrl}`,
+        `URL matches assigned doctor configuration: ${bookA.data.meetingUrl === docAUrl && bookB.data.meetingUrl === docBUrl}`,
         `Jitsi fallback used: ${String(bookA.data.provider) === 'jitsi' || String(bookC.data.provider) === 'jitsi'}`,
         `Hospital fallback used: false`,
-        `Patient route resolution: ${unlockA.data.provider} -> ${resolvedHostname} (preserved legacy token: ${repairOld.data.tokenPreserved})`,
+        `Patient route resolution: ${unlockOldRepaired.data.provider} -> ${resolvedHostname} (preserved legacy token: ${repairOld.data.tokenPreserved})`,
         `Doctor route resolution: ${meetingA.provider} -> ${new URL(String(meetingA.meetingUrl)).hostname}`,
         `Reception provider label: Google Meet — Doctor-Wise`,
         '-----------------------------------------',
@@ -1443,7 +1412,7 @@ test('3-Doctor E2E: Doctor Start/Rejoin & Patient WhatsApp Join resolve identica
     const reportLines: string[] = ['--- SECTION 13 VERIFICATION OUTPUT ---'];
 
     for (const d of doctors) {
-      // 1. Reception generates secure opaque patient link (WhatsApp workflow)
+      // 1. Reception generates canonical doctor-wise Google Meet link
       const genRes = await reqJson(
         '/api/v1/telemedicine/meeting/generate',
         'POST',
@@ -1452,20 +1421,44 @@ test('3-Doctor E2E: Doctor Start/Rejoin & Patient WhatsApp Join resolve identica
       );
       assert.equal(genRes.status, 200);
       assert.equal(genRes.data.provider, 'google_meet_manual');
-      assert.equal(genRes.data.meetingUrl, '');
-      const opaqueToken = String(genRes.data.consultJoinUrl).split('/').pop()!;
+      const receptionMeetingUrl = String(genRes.data.meetingUrl || '');
+      const receptionConsultUrl = String(genRes.data.consultJoinUrl || '');
+      const receptionPatientUrl = String(genRes.data.patientJoinUrl || '');
+      assert.equal(receptionMeetingUrl, d.url);
+      assert.equal(receptionConsultUrl, d.url);
+      assert.equal(receptionPatientUrl, d.url);
+      assert.match(receptionMeetingUrl, /^https:\/\/meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}$/);
+      assert.ok(!receptionPatientUrl.includes('/teleconsult/patient/'));
+      assert.ok(!receptionConsultUrl.includes('/consult/join/'));
 
-      // 2. Patient opens WhatsApp link BEFORE doctor starts -> MUST NOT receive Meet URL, state becomes patient_waiting
-      const preConsent = await reqJson(`/api/v1/public/consult/join/${opaqueToken}/consent`, 'POST', {
-        consentAccepted: true,
-        viewerName: d.patName,
+      // 2. Resend / reuse call returns the EXACT SAME Meet URL (zero duplicate links!)
+      const reuseRes = await reqJson(
+        '/api/v1/telemedicine/meeting/generate',
+        'POST',
+        { hospitalId, teleconsultId: d.tcId, appointmentId: d.apptId },
+        reception.token
+      );
+      assert.equal(reuseRes.status, 200);
+      assert.equal(reuseRes.data.reused, true);
+      assert.equal(reuseRes.data.meetingUrl, d.url);
+      assert.equal(reuseRes.data.consultJoinUrl, d.url);
+      assert.equal(reuseRes.data.patientJoinUrl, d.url);
+
+      // 3. WhatsApp message contains the EXACT same Google Meet link (no internal waiting room URL)
+      const whatsappMsg = buildVideoConsultWhatsAppMessage({
+        patientName: d.patName,
+        doctorName: d.name,
+        hospitalName: 'Test Hospital',
+        appointmentDate: new Date().toISOString().slice(0, 10),
+        slotTime: '10:00',
+        roomCode: d.apptId,
+        joinUrl: receptionPatientUrl,
       });
-      assert.equal(preConsent.status, 200);
-      assert.equal(preConsent.data.meetingReleased, false);
-      assert.equal(preConsent.data.waitingReason, 'waiting_for_doctor');
-      assert.ok(!preConsent.data.meetingUrl);
+      assert.ok(whatsappMsg.includes(d.url), 'WhatsApp message must contain exact doctor Google Meet URL');
+      assert.ok(!whatsappMsg.includes('/teleconsult/patient/'), 'WhatsApp message must NOT contain /teleconsult/patient/');
+      assert.ok(!whatsappMsg.includes('/consult/join/'), 'WhatsApp message must NOT contain /consult/join/');
 
-      // 3. Wrong doctor attempting to start MUST fail with 403
+      // 4. Wrong doctor attempting to start MUST fail with 403
       const wrongDoc = doctors.find((x) => x.id !== d.id)!;
       const crossStart = await reqJson(
         '/api/v1/telemedicine/consultations/start',
@@ -1475,7 +1468,7 @@ test('3-Doctor E2E: Doctor Start/Rejoin & Patient WhatsApp Join resolve identica
       );
       assert.equal(crossStart.status, 403);
 
-      // 4. Assigned doctor clicks Start Video Consultation -> resolves exact Link A/B/C & marks in_consultation
+      // 5. Assigned doctor clicks Start Video Consultation -> resolves exact Link A/B/C & marks in_consultation
       const startRes = await reqJson(
         '/api/v1/telemedicine/consultations/start',
         'POST',
@@ -1485,11 +1478,11 @@ test('3-Doctor E2E: Doctor Start/Rejoin & Patient WhatsApp Join resolve identica
       assert.equal(startRes.status, 200);
       assert.equal(startRes.data.status, 'in_consultation');
       assert.equal(startRes.data.doctorStarted, true);
-      assert.equal(startRes.data.patientWasWaiting, true);
       const doctorUrl = String((startRes.data.meeting as { meetingUrl?: string }).meetingUrl || '');
       assert.equal(doctorUrl, d.url);
+      assert.equal(receptionMeetingUrl, doctorUrl);
 
-      // 5. Doctor clicks Rejoin Video Consultation -> returns EXACT SAME Google Meet URL (no new room, no Jitsi, no OAuth)
+      // 6. Doctor clicks Rejoin Video Consultation -> returns EXACT SAME Google Meet URL (no new room, no Jitsi, no OAuth)
       const rejoinRes = await reqJson(
         '/api/v1/telemedicine/meetings/resolve',
         'POST',
@@ -1499,26 +1492,18 @@ test('3-Doctor E2E: Doctor Start/Rejoin & Patient WhatsApp Join resolve identica
       assert.equal(rejoinRes.status, 200);
       assert.equal(String(rejoinRes.data.meetingUrl), d.url);
 
-      // 6. Patient gateway polls -> meetingReadyToJoin=true -> Join Google Meet unlocks exact SAME Google Meet URL!
-      const infoReady = await reqJson(`/api/v1/public/consult/join/${opaqueToken}`, 'GET');
-      assert.equal(infoReady.status, 200);
-      assert.equal(infoReady.data.meetingReadyToJoin, true);
-      assert.equal(infoReady.data.doctorJoined, true);
+      // 7. Snapshot / Patient Portal session row retains exact SAME Google Meet URL after doctor start!
+      const snapVerify = await reqJson('/api/v1/state/snapshot', 'GET', undefined, owner.token);
+      const tcRows = ((snapVerify.data.db || snapVerify.data) as Record<string, unknown>).teleconsultSessions as Record<string, unknown>[];
+      const tcRow = tcRows.find((s) => s.id === d.tcId)!;
+      assert.equal(tcRow.meetingUrl, d.url);
+      assert.equal(tcRow.consultJoinUrl, d.url);
 
-      const patJoin = await reqJson(`/api/v1/public/consult/join/${opaqueToken}/consent`, 'POST', {
-        consentAccepted: true,
-        viewerName: d.patName,
-      });
-      assert.equal(patJoin.status, 200);
-      assert.equal(patJoin.data.meetingReleased, true);
-      const patientUrl = String(patJoin.data.meetingUrl || '');
-      assert.equal(patientUrl, d.url);
-      assert.equal(patientUrl, doctorUrl);
-
-      // Verify other doctors' URLs are strictly different
+      // Verify other doctors' URLs are strictly different (zero cross-contamination)
       for (const other of doctors) {
         if (other.id !== d.id) {
-          assert.notEqual(patientUrl, other.url);
+          assert.notEqual(receptionMeetingUrl, other.url);
+          assert.ok(!whatsappMsg.includes(other.url));
         }
       }
 
@@ -1526,11 +1511,10 @@ test('3-Doctor E2E: Doctor Start/Rejoin & Patient WhatsApp Join resolve identica
         `Appointment ID: ${d.apptId}`,
         `Assigned Doctor ID: ${d.id}`,
         `Logged-in Doctor ID: ${d.id}`,
-        `Patient Waiting State: patient_waiting -> admitted`,
         `Doctor Start State: ${String(startRes.data.status)} (rejoin verified: true)`,
         `Doctor Resolved Meeting URL (masked): ${maskMeetingUrl(doctorUrl)}`,
-        `Patient Resolved Meeting URL (masked): ${maskMeetingUrl(patientUrl)}`,
-        `Both URLs Match: ${doctorUrl === patientUrl ? 'YES' : 'NO'}`,
+        `Reception / WhatsApp / Portal Meeting URL (masked): ${maskMeetingUrl(receptionMeetingUrl)}`,
+        `All Surfaces Match Identically: ${doctorUrl === receptionMeetingUrl && tcRow.meetingUrl === doctorUrl ? 'YES' : 'NO'}`,
         `Provider: Google Meet`,
         `Fallback Used: NO`,
         '---'

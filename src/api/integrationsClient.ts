@@ -219,12 +219,12 @@ export const integrationsClient = {
       const tc = db.teleconsultSessions.find((s) => s.id === input.teleconsultId);
       if (tc) {
         tc.videoProvider = out.provider;
-        tc.meetingUrl = out.provider === 'google_meet_manual' ? undefined : (out.meetingUrl || undefined);
+        tc.meetingUrl = out.meetingUrl || undefined;
         if (out.doctorMeetingConfigId) tc.doctorMeetingConfigId = out.doctorMeetingConfigId;
         if (out.roomStatus) tc.meetingRoomStatus = out.roomStatus as typeof tc.meetingRoomStatus;
         tc.meetingId = out.meetingId;
         tc.calendarEventId = out.calendarEventId;
-        tc.consultJoinUrl = out.consultJoinUrl;
+        tc.consultJoinUrl = out.consultJoinUrl || out.meetingUrl || undefined;
         if (out.expiresAt) tc.meetingExpiresAt = out.expiresAt;
         tc.meetingProviderStatus = 'created';
         tc.meetingProviderError = undefined;
