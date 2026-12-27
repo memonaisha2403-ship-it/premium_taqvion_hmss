@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { CheckCircle2, Lock, Plus, Printer } from 'lucide-react';
+import { CheckCircle2, Lock, MessageCircle, Plus, Printer } from 'lucide-react';
 import { api } from '../../api';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
@@ -7,6 +7,7 @@ import type { CertificateDocType, ClinicalDocument, Encounter } from '../../type
 import type { Patient } from '../../types/patient';
 import { formatISTDateTime } from '../../utils/format';
 import { Button, Input, PrintPreview, Select, StatusChip, Textarea } from '../../components/ui';
+import { WhatsAppShareModal } from '../../components/common/WhatsAppShareModal';
 
 interface Props {
   encounter: Encounter;
@@ -35,6 +36,7 @@ export function CertificatesPanel({ encounter, patient, documents, attendingDoct
   const [cosignerId, setCosignerId] = useState(attendingDoctors[0]?.id ?? '');
   const [addendumNotes, setAddendumNotes] = useState<Record<string, string>>({});
   const [printDoc, setPrintDoc] = useState<ClinicalDocument | null>(null);
+  const [shareDoc, setShareDoc] = useState<ClinicalDocument | null>(null);
 
   if (!session) return null;
   const letterhead = api.emr.getLetterhead(session, encounter.hospitalId);
@@ -128,6 +130,9 @@ export function CertificatesPanel({ encounter, patient, documents, attendingDoct
                 <div className="flex flex-wrap items-center gap-2">
                   <Button variant="outline" size="sm" leftIcon={<Printer className="h-3.5 w-3.5" />} onClick={() => setPrintDoc(doc)}>
                     Print
+                  </Button>
+                  <Button variant="outline" size="sm" leftIcon={<MessageCircle className="h-3.5 w-3.5 text-[#16A34A]" />} onClick={() => setShareDoc(doc)}>
+                    WhatsApp
                   </Button>
                   {!isSigned && canSign && (
                     <Button
@@ -260,6 +265,31 @@ export function CertificatesPanel({ encounter, patient, documents, attendingDoct
             </div>
           </div>
         </PrintPreview>
+      )}
+
+      {shareDoc && (
+        <WhatsAppShareModal
+          open={Boolean(shareDoc)}
+          onClose={() => setShareDoc(null)}
+          hospitalId={encounter.hospitalId}
+          hospitalName={letterhead?.headerTitle || session.availableHospitals?.find((h) => h.hospitalId === encounter.hospitalId)?.hospitalName || 'Hospital'}
+          senderDepartment="Doctor / OPD"
+          patientName={patient.fullName}
+          initialPhone={patient.mobile}
+          documentType={shareDoc.docType === 'referral_letter' ? 'Referral Letter' : 'Medical Certificate'}
+          documentName={shareDoc.documentNumber}
+          initialMessage={[
+            `*${letterhead?.headerTitle || session.availableHospitals?.find((h) => h.hospitalId === encounter.hospitalId)?.hospitalName || 'Hospital'}*`,
+            `Dear ${patient.fullName},`,
+            '',
+            `Your ${shareDoc.title} (${shareDoc.documentNumber}) is ${shareDoc.status === 'signed' ? 'signed and ready' : 'in draft'}.`,
+            'For privacy, clinical details are not included in this message. Please collect your printed copy from reception or view it inside the Patient Portal.',
+          ].join('\n')}
+          onDownloadDocument={() => {
+            setShareDoc(null);
+            setPrintDoc(shareDoc);
+          }}
+        />
       )}
     </div>
   );

@@ -81,6 +81,8 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const [meetBusy, setMeetBusy] = useState(false);
   const [meetError, setMeetError] = useState<string | null>(null);
+  const [manualMeetUrl, setManualMeetUrl] = useState('');
+  const [showManualInput, setShowManualInput] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [roomState, setRoomState] = useState<RoomRuntimeState>({
     connected: false,
@@ -410,9 +412,6 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
       pushToast({ variant: 'error', title: 'Share failed', message: err instanceof Error ? err.message : '' });
     }
   };
-
-  const [manualMeetUrl, setManualMeetUrl] = useState('');
-  const [showManualInput, setShowManualInput] = useState(false);
 
   const handleGenerateMeeting = async (provider: 'google_meet' | 'jitsi' | 'manual') => {
     setMeetBusy(true);

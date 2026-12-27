@@ -42,7 +42,7 @@ export function OwnerAnalyticsPage() {
   const [schType, setSchType] = useState<ScheduledReportConfig['reportType']>('owner_kpi_summary');
   const [schCadence, setSchCadence] = useState<ScheduledReportConfig['cadence']>('weekly');
   const [schFormat, setSchFormat] = useState<ScheduledReportConfig['format']>('csv');
-  const [schRecipients, setSchRecipients] = useState('owner@arogyacare.in');
+  const [schRecipients, setSchRecipients] = useState(session?.userEmail ?? '');
 
   const data = useMemo(() => {
     void tick;

@@ -257,3 +257,75 @@ export interface PreDischargeAuditResult {
   totalEstimatedLeakPaise: MoneyPaise;
   clean: boolean;
 }
+
+export type PaymentSubmissionStatus =
+  | 'pending'
+  | 'payment_initiated'
+  | 'awaiting_verification'
+  | 'verified'
+  | 'paid'
+  | 'partially_paid'
+  | 'failed'
+  | 'rejected'
+  | 'refunded'
+  | 'cancelled';
+
+export interface HospitalPaymentQrAuditEntry {
+  id: string;
+  action: 'uploaded' | 'replaced' | 'updated' | 'activated' | 'deactivated' | 'removed';
+  actorId: string;
+  actorName: string;
+  actorRole: string;
+  timestamp: string;
+  summary: string;
+}
+
+export interface HospitalPaymentQrConfig {
+  hospitalId: string;
+  tenantId: string;
+  active: boolean;
+  displayName: string;
+  accountHolderName: string;
+  upiId?: string;
+  qrImageDataUrl?: string;
+  instructions: string;
+  acceptedMethods: string[];
+  verificationContact?: string;
+  merchantNote?: string;
+  updatedAt?: string;
+  updatedByName?: string;
+  auditHistory?: HospitalPaymentQrAuditEntry[];
+}
+
+export interface PaymentQrSubmission {
+  id: string;
+  tenantId: string;
+  hospitalId: string;
+  branchId: string;
+  targetType: 'bill' | 'teleconsult';
+  billId?: string;
+  billNumber?: string;
+  teleconsultId?: string;
+  appointmentId?: string;
+  patientId: string;
+  patientName: string;
+  patientUhid: string;
+  serviceDescription: string;
+  amountPaise: MoneyPaise;
+  utrReference: string;
+  payerUpiId?: string;
+  payerNote?: string;
+  proofImageDataUrl?: string;
+  status: PaymentSubmissionStatus;
+  submittedBy: string;
+  submittedByName: string;
+  submittedByRole: string;
+  submittedAt: string;
+  verifiedBy?: string;
+  verifiedByName?: string;
+  verifiedAt?: string;
+  rejectionReason?: string;
+  receiptNumber?: string;
+  paymentRecordId?: string;
+}
+

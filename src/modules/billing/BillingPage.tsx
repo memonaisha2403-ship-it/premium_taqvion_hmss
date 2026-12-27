@@ -1,17 +1,20 @@
 import { useMemo, useState } from 'react';
-import { CreditCard, FileText, Plus, Printer, ShieldAlert } from 'lucide-react';
+import { CreditCard, FileText, MessageCircle, Plus, Printer, QrCode, ShieldAlert } from 'lucide-react';
 import { api } from '../../api';
 import { useAuthStore } from '../../store/useAuthStore';
 import { toast } from '../../store/useToastStore';
 import type { BillingDocument, CreditNote, PaymentMode } from '../../types/billing';
 import { formatINR, formatISTDate, rupeesToPaise } from '../../utils/format';
 import { Button, Input, Modal, Select, StatusChip } from '../../components/ui';
+import { PayHospitalQrModal } from '../../components/billing/PayHospitalQrModal';
+import { PaymentVerificationQueuePanel } from '../../components/billing/PaymentVerificationQueuePanel';
+import { WhatsAppShareModal } from '../../components/common/WhatsAppShareModal';
 import { CreateBillModal } from './CreateBillModal';
 import { BillPrintModal } from './BillPrintModal';
 import { PaymentsAndClosingPanel } from './PaymentsAndClosingPanel';
 import { AuditPackagesReportsPanel } from './AuditPackagesReportsPanel';
 
-type BillingTab = 'bills' | 'payments' | 'audit' | 'packages' | 'closing' | 'reports';
+type BillingTab = 'bills' | 'payments' | 'qr_verify' | 'audit' | 'packages' | 'closing' | 'reports';
 
 export function BillingPage() {
   const { session, can } = useAuthStore();
@@ -21,6 +24,8 @@ export function BillingPage() {
   const [showManualCharge, setShowManualCharge] = useState(false);
   const [printBill, setPrintBill] = useState<BillingDocument | null>(null);
   const [printCn, setPrintCn] = useState<CreditNote | null>(null);
+  const [qrPayBill, setQrPayBill] = useState<BillingDocument | null>(null);
+  const [shareBill, setShareBill] = useState<BillingDocument | null>(null);
 
   // Split payment modal state
   const [payBill, setPayBill] = useState<BillingDocument | null>(null);
@@ -203,8 +208,9 @@ export function BillingPage() {
           [
             ['bills', 'Bills & Charge Engine'],
             ['payments', 'Payments, Deposits & Refunds'],
+            ['qr_verify', 'UPI Verification Queue'],
             ['audit', 'Pre-Discharge Audit'],
-            ['packages', 'Packages & PM-JAY (UNVERIFIED)'],
+            ['packages', 'Packages & Scheme Rates'],
             ['closing', 'Day-End Cashier Closing'],
             ['reports', 'Ledger, Ageing & CSV'],
           ] as [BillingTab, string][]
@@ -278,6 +284,14 @@ export function BillingPage() {
                           <Button size="sm" variant="outline" leftIcon={<Printer className="h-3.5 w-3.5" />} onClick={() => setPrintBill(b)}>
                             Print
                           </Button>
+                          <Button size="sm" variant="outline" leftIcon={<MessageCircle className="h-3.5 w-3.5" />} onClick={() => setShareBill(b)}>
+                            WhatsApp
+                          </Button>
+                          {!isTpaOnly && b.balanceDuePaise > 0 && b.status !== 'cancelled_by_credit_note' && (
+                            <Button size="sm" variant="outline" leftIcon={<QrCode className="h-3.5 w-3.5" />} onClick={() => setQrPayBill(b)}>
+                              Pay QR
+                            </Button>
+                          )}
                           {!isTpaOnly && can('billing.create') && b.balanceDuePaise > 0 && b.status !== 'cancelled_by_credit_note' && (
                             <Button size="sm" variant="primary" leftIcon={<CreditCard className="h-3.5 w-3.5" />} onClick={() => openPayModal(b)}>
                               Collect
@@ -335,6 +349,21 @@ export function BillingPage() {
         />
       )}
 
+      {tab === 'qr_verify' && (
+        <PaymentVerificationQueuePanel
+          hospitalId={session.hospitalId}
+          canVerify={
+            !isTpaOnly &&
+            (can('billing.approve') ||
+              can('billing.create') ||
+              can('billing.update') ||
+              session.activeRoleCode === 'hospital_owner' ||
+              session.activeRoleCode === 'hospital_admin')
+          }
+          onVerified={refresh}
+        />
+      )}
+
       {(tab === 'audit' || tab === 'packages' || tab === 'reports') && (
         <AuditPackagesReportsPanel
           mode={tab}
@@ -366,6 +395,58 @@ export function BillingPage() {
         creditNote={printCn}
         payments={data.payments}
       />
+
+      {qrPayBill && (
+        <PayHospitalQrModal
+          open={Boolean(qrPayBill)}
+          onClose={() => setQrPayBill(null)}
+          hospitalId={qrPayBill.hospitalId}
+          hospitalName={session.availableHospitals?.find((h) => h.hospitalId === qrPayBill.hospitalId)?.hospitalName ?? 'Hospital'}
+          targetType="bill"
+          billId={qrPayBill.id}
+          billNumber={qrPayBill.billNumber}
+          patientId={qrPayBill.patientId}
+          patientName={qrPayBill.patientName}
+          patientPhone={data.patients.find((p) => p.id === qrPayBill.patientId)?.mobile}
+          serviceDescription={`Hospital Invoice ${qrPayBill.billNumber}`}
+          totalPaise={qrPayBill.netPayablePaise}
+          paidPaise={qrPayBill.paidPaise}
+          outstandingPaise={qrPayBill.balanceDuePaise}
+          onSubmitted={refresh}
+        />
+      )}
+
+      {shareBill && (
+        <WhatsAppShareModal
+          open={Boolean(shareBill)}
+          onClose={() => setShareBill(null)}
+          hospitalId={shareBill.hospitalId}
+          hospitalName={session.availableHospitals?.find((h) => h.hospitalId === shareBill.hospitalId)?.hospitalName ?? 'Hospital'}
+          senderDepartment="Billing Desk"
+          patientName={shareBill.patientName}
+          initialPhone={data.patients.find((p) => p.id === shareBill.patientId)?.mobile || ''}
+          documentType="Invoice / Bill"
+          documentName={shareBill.billNumber}
+          initialMessage={[
+            `*${session.availableHospitals?.find((h) => h.hospitalId === shareBill.hospitalId)?.hospitalName ?? 'Hospital'}*`,
+            `Dear ${shareBill.patientName},`,
+            '',
+            `Your hospital invoice details:`,
+            `Invoice No: ${shareBill.billNumber}`,
+            `Date: ${formatISTDate(shareBill.billedAt)}`,
+            `Total Amount: ${formatINR(shareBill.netPayablePaise)}`,
+            `Paid: ${formatINR(shareBill.paidPaise)}`,
+            `Balance Due: ${formatINR(shareBill.balanceDuePaise)}`,
+            `Status: ${shareBill.status.replace(/_/g, ' ').toUpperCase()}`,
+            '',
+            'Please contact the hospital billing desk for any questions.',
+          ].join('\n')}
+          onDownloadDocument={() => {
+            setShareBill(null);
+            setPrintBill(shareBill);
+          }}
+        />
+      )}
 
       {/* Split Payment Modal */}
       <Modal

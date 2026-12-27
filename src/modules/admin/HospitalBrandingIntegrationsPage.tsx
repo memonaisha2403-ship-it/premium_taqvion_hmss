@@ -5,6 +5,7 @@ import {
   Copy,
   Image as ImageIcon,
   MessageSquare,
+  QrCode,
   RefreshCw,
   Save,
   ShieldCheck,
@@ -33,8 +34,9 @@ import {
 } from '../../utils/whatsappLink';
 import { Button, EmptyState, Input, Select, StatusChip } from '../../components/ui';
 import { DoctorMeetingLinksManager } from '../../components/telemedicine/DoctorMeetingLinksManager';
+import { HospitalPaymentQrSettingsPanel } from '../../components/billing/HospitalPaymentQrSettingsPanel';
 
-type SettingsTab = 'branding' | 'whatsapp' | 'google' | 'doctor_links';
+type SettingsTab = 'branding' | 'payment_qr' | 'whatsapp' | 'google' | 'doctor_links';
 
 const WA_TEMPLATE_LABELS: { key: WhatsAppTemplateKey; label: string; desc: string }[] = [
   { key: 'patient_otp', label: 'Patient Login OTP (WhatsApp)', desc: 'Approved Meta authentication template for Patient Portal login' },
@@ -552,6 +554,7 @@ export function HospitalBrandingIntegrationsPage() {
       <div className="inline-flex flex-wrap rounded-xl border border-slate-200 bg-white p-1 gap-1">
         {[
           { id: 'branding' as SettingsTab, label: 'Logo & Branding', icon: Building2 },
+          { id: 'payment_qr' as SettingsTab, label: 'Hospital UPI QR', icon: QrCode },
           { id: 'whatsapp' as SettingsTab, label: 'WhatsApp Sharing & Telemedicine', icon: MessageSquare },
           { id: 'google' as SettingsTab, label: 'Telemedicine & Video Settings', icon: Video },
           { id: 'doctor_links' as SettingsTab, label: 'Doctor Meeting Links', icon: ShieldCheck },
@@ -1399,6 +1402,21 @@ export function HospitalBrandingIntegrationsPage() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* HOSPITAL UPI QR PAYMENT TAB */}
+      {tab === 'payment_qr' && (
+        <HospitalPaymentQrSettingsPanel
+          hospitalId={hospital.id}
+          hospitalName={hospital.name}
+          canEdit={
+            can('hospitals.update') ||
+            can('billing.approve') ||
+            session?.activeRoleCode === 'hospital_owner' ||
+            session?.activeRoleCode === 'hospital_admin' ||
+            Boolean(session?.isSuperAdmin)
+          }
+        />
       )}
 
       {/* DOCTOR-WISE GOOGLE MEET LINKS TAB */}

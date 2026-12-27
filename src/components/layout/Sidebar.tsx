@@ -57,6 +57,7 @@ interface NavItem {
   icon: typeof Home;
   permission?: PermissionCode;
   superAdminOnly?: boolean;
+  hideForRoles?: string[];
 }
 
 interface NavGroup {
@@ -68,12 +69,12 @@ const NAV_GROUPS: NavGroup[] = [
   {
     groupKey: 'navOperations',
     items: [
-      { to: '/', labelKey: 'navHome', icon: Home },
+      { to: '/', labelKey: 'navHome', icon: Home, hideForRoles: ['patient_portal'] },
       { to: '/patients', labelKey: 'navPatientSearch', icon: UserSearch, permission: 'patients.view' },
       { to: '/opd/appointments', labelKey: 'navOpdAppointments', icon: CalendarDays, permission: 'appointments.view' },
       { to: '/opd/schedules', labelKey: 'navDoctorSchedules', icon: CalendarClock, permission: 'appointments.view' },
-      { to: '/waiting-room', labelKey: 'navDigitalWaitingRoom', icon: MonitorPlay },
-      { to: '/opd/waiting-board', labelKey: 'navWaitingBoard', icon: MonitorPlay, permission: 'appointments.view' },
+      { to: '/waiting-room', labelKey: 'navDigitalWaitingRoom', icon: MonitorPlay, permission: 'appointments.view', hideForRoles: ['patient_portal'] },
+      { to: '/opd/waiting-board', labelKey: 'navWaitingBoard', icon: MonitorPlay, permission: 'appointments.view', hideForRoles: ['patient_portal'] },
       { to: '/opd/reports', labelKey: 'navOpdReports', icon: BarChart3, permission: 'opd_reports.view' },
       { to: '/emr/home', labelKey: 'navDoctorHome', icon: Stethoscope, permission: 'clinical_notes.view' },
       { to: '/emr/results', labelKey: 'navResultsInbox', icon: FlaskConical, permission: 'lab.view' },
@@ -152,6 +153,9 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
     ...group,
     items: group.items.filter((item) => {
       if (item.superAdminOnly && !session?.isSuperAdmin) return false;
+      if (item.hideForRoles && session?.activeRoleCode && item.hideForRoles.includes(session.activeRoleCode)) {
+        return false;
+      }
       if (item.permission && !can(item.permission)) return false;
       return true;
     }),

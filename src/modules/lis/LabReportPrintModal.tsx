@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
+import { MessageCircle } from 'lucide-react';
 import { api } from '../../api';
 import { useAuthStore } from '../../store/useAuthStore';
 import type { LabReportVersion } from '../../types/lis';
-import { PrintPreview, StatusChip } from '../../components/ui';
+import { Button, PrintPreview, StatusChip } from '../../components/ui';
+import { WhatsAppShareModal } from '../../components/common/WhatsAppShareModal';
 import { formatISTDateTime } from '../../utils/format';
 import { buildLabVerificationUrl, generateQrDataUrl } from '../../utils/qr';
 
@@ -21,6 +23,7 @@ export function LabReportPrintModal({
 }: LabReportPrintModalProps) {
   const session = useAuthStore((s) => s.session);
   const [qrUrl, setQrUrl] = useState<string>('');
+  const [shareOpen, setShareOpen] = useState(false);
 
   const letterhead =
     session && report ? api.lis.getLetterhead(session, report.hospitalId) : undefined;
@@ -98,9 +101,23 @@ export function LabReportPrintModal({
           <h3 className="text-sm font-bold uppercase tracking-wide text-[#020B2D]">
             {report.testName}
           </h3>
-          <span className="text-[11px] font-mono text-slate-600">
-            Version {report.versionNumber} · {report.status.toUpperCase()}
-          </span>
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] font-mono text-slate-600">
+              Version {report.versionNumber} · {report.status.toUpperCase()}
+            </span>
+            {report.status !== 'superseded' && (
+              <span className="no-print">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  leftIcon={<MessageCircle className="h-3.5 w-3.5 text-[#16A34A]" />}
+                  onClick={() => setShareOpen(true)}
+                >
+                  WhatsApp
+                </Button>
+              </span>
+            )}
+          </div>
         </div>
 
         {/* Results Table */}
@@ -213,6 +230,36 @@ export function LabReportPrintModal({
           </div>
         )}
       </div>
+
+      {session && (
+        <WhatsAppShareModal
+          open={shareOpen}
+          onClose={() => setShareOpen(false)}
+          hospitalId={report.hospitalId}
+          hospitalName={letterhead?.headerTitle || session.availableHospitals?.find((h) => h.hospitalId === report.hospitalId)?.hospitalName || 'Hospital'}
+          senderDepartment="Laboratory"
+          patientName={report.patientName}
+          initialPhone=""
+          documentType="Laboratory Report"
+          documentName={`${report.reportNumber} (${report.testName})`}
+          initialMessage={[
+            `*${letterhead?.headerTitle || session.availableHospitals?.find((h) => h.hospitalId === report.hospitalId)?.hospitalName || 'Hospital'}*`,
+            `Dear ${report.patientName},`,
+            '',
+            `Your laboratory report is now ready:`,
+            `Report No: ${report.reportNumber}`,
+            `Test: ${report.testName}`,
+            `Released: ${formatISTDateTime(report.releasedAt)}`,
+            '',
+            `Verify authenticity: ${buildLabVerificationUrl(report.verificationToken)}`,
+            'For your privacy, test values are not included here. Please view or download your full report securely in the Patient Portal.',
+          ].join('\n')}
+          onDownloadDocument={() => {
+            setShareOpen(false);
+            window.print();
+          }}
+        />
+      )}
     </PrintPreview>
   );
 }

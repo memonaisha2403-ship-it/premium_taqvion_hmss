@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Navigate, useNavigate } from 'react-router-dom';
 import {
-  Activity,
   CheckCircle2,
   Clock,
   Copy,
@@ -206,8 +205,11 @@ export function DigitalWaitingRoomPage() {
     );
   }
 
-  const { overview, patients, doctorOptions } = overviewResult;
   const isPatientRole = session.activeRoleCode === 'patient_portal';
+  if (isPatientRole) {
+    return <Navigate to="/portal" replace />;
+  }
+  const { overview, patients, doctorOptions } = overviewResult;
   const isDoctorRole = session.activeRoleCode === 'doctor' || session.activeRoleCode === 'resident';
 
   const myDoctorId = isDoctorRole
@@ -387,11 +389,14 @@ export function DigitalWaitingRoomPage() {
 
       {/* Role-Specific Dashboard Switcher */}
       {!isPatientRole && (
-        <div className="inline-flex rounded-xl border border-slate-200 bg-white p-1 gap-1">
+        <div className="inline-flex flex-wrap rounded-xl border border-slate-200 bg-white p-1 gap-1">
           {[
-            { id: 'receptionist' as ViewMode, label: 'Receptionist Dashboard', icon: Users },
-            { id: 'doctor' as ViewMode, label: 'Doctor Queue Console', icon: Stethoscope },
-            { id: 'patient' as ViewMode, label: 'Patient Queue View', icon: Activity },
+            ...(can('appointments.update') || can('appointments.create') || session.activeRoleCode === 'hospital_owner' || session.activeRoleCode === 'hospital_admin'
+              ? [{ id: 'receptionist' as ViewMode, label: 'Receptionist Dashboard', icon: Users }]
+              : []),
+            ...(isDoctorRole || can('clinical_notes.view') || session.activeRoleCode === 'hospital_owner' || session.activeRoleCode === 'hospital_admin'
+              ? [{ id: 'doctor' as ViewMode, label: 'Doctor Queue Console', icon: Stethoscope }]
+              : []),
           ].map((tab) => {
             const Icon = tab.icon;
             return (
@@ -685,16 +690,18 @@ export function DigitalWaitingRoomPage() {
                               )}
                             </>
                           )}
-                          {entry.displayStatus !== 'completed' && entry.displayStatus !== 'cancelled' && (
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              leftIcon={<XCircle className="h-3.5 w-3.5 text-red-600" />}
-                              onClick={() => handleStatusChange(entry, 'cancelled')}
-                            >
-                              Cancel
-                            </Button>
-                          )}
+                          {can('appointments.update') &&
+                            entry.displayStatus !== 'completed' &&
+                            entry.displayStatus !== 'cancelled' && (
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                leftIcon={<XCircle className="h-3.5 w-3.5 text-red-600" />}
+                                onClick={() => handleStatusChange(entry, 'cancelled')}
+                              >
+                                Cancel
+                              </Button>
+                            )}
                         </div>
                       </td>
                     </tr>
@@ -797,13 +804,19 @@ export function DigitalWaitingRoomPage() {
                       variant="outline"
                       size="sm"
                       leftIcon={<Video className="h-3.5 w-3.5" />}
-                      onClick={() =>
-                        navigate(
-                          myDocCard.nowServing?.teleconsultId
-                            ? `/teleconsult/doctor/${myDocCard.nowServing.teleconsultId}`
-                            : '/telemedicine'
-                        )
-                      }
+                      onClick={() => {
+                        const targetId = myDocCard.nowServing?.teleconsultId;
+                        if (targetId) {
+                          navigate(`/teleconsult/doctor/${targetId}`);
+                        } else {
+                          pushToast({
+                            variant: 'warning',
+                            title: 'Video room not initialized yet',
+                            message: 'Opening Telemedicine workspace to launch or create this video consultation.',
+                          });
+                          navigate('/telemedicine');
+                        }
+                      }}
                     >
                       Open Video Room
                     </Button>

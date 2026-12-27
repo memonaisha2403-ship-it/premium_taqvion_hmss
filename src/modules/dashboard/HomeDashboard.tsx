@@ -570,8 +570,7 @@ export function HomeDashboard() {
               </div>
               {can('break_glass.create') && (
                 <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-amber-900">
-                  Press <kbd className="font-mono bg-white border border-amber-300 rounded px-1">/</kbd> to search across branches; Surat records (e.g.{' '}
-                  <code className="font-mono">SRT/2026-27/00025</code>) enforce Break-Glass justification logging.
+                  Press <kbd className="font-mono bg-white border border-amber-300 rounded px-1">/</kbd> to quickly search patients. Cross-branch record access requires documented clinical justification.
                 </div>
               )}
             </div>
@@ -580,22 +579,28 @@ export function HomeDashboard() {
 
         <div className="lg:col-span-5 rounded-xl border border-slate-200 bg-white p-5 space-y-4">
           <div className="flex items-center justify-between">
-            <h2 className="text-sm font-bold text-[#020B2D]">Active Session Permissions</h2>
+            <h2 className="text-sm font-bold text-[#020B2D]">Workspace Overview</h2>
             <Users className="h-4 w-4 text-slate-400" />
           </div>
-          <p className="text-xs text-slate-600">
-            Menus, API calls, and buttons are enforced against your active role ({session.activeRoleName}).
+          <dl className="grid grid-cols-1 gap-2.5 text-xs">
+            <div className="flex items-center justify-between rounded-lg border border-slate-100 bg-slate-50 px-3 py-2">
+              <dt className="text-slate-500">Active Role</dt>
+              <dd className="font-semibold text-[#020B2D]">{session.activeRoleName}</dd>
+            </div>
+            <div className="flex items-center justify-between rounded-lg border border-slate-100 bg-slate-50 px-3 py-2">
+              <dt className="text-slate-500">Hospital / Branch</dt>
+              <dd className="font-semibold text-[#020B2D] text-right">
+                {session.availableHospitals?.find((h) => h.hospitalId === session.hospitalId)?.hospitalName ?? session.hospitalId}
+              </dd>
+            </div>
+            <div className="flex items-center justify-between rounded-lg border border-slate-100 bg-slate-50 px-3 py-2">
+              <dt className="text-slate-500">Authorized Modules</dt>
+              <dd className="font-semibold text-[#020B2D]">{session.permissions.length} enabled</dd>
+            </div>
+          </dl>
+          <p className="text-[11px] leading-relaxed text-slate-500">
+            Navigation and actions automatically adapt to your assigned role and hospital branch. Contact your hospital administrator if you need access to another module.
           </p>
-          <div className="flex flex-wrap gap-1.5 max-h-48 overflow-y-auto">
-            {session.permissions.map((perm) => (
-              <span
-                key={perm}
-                className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-[#020B2D]"
-              >
-                {perm}
-              </span>
-            ))}
-          </div>
         </div>
       </div>
     </div>

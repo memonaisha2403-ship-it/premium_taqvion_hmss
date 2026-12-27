@@ -361,6 +361,71 @@ interface HospitalIntegrationSecretRecord {
   guestInvites?: GuestInviteSecretRecord[];
   consultJoinTokens?: ConsultJoinTokenRecord[];
   doctorMeetingConfigs?: DoctorVideoMeetingConfigSecretRecord[];
+  paymentQr?: {
+    hospitalId: string;
+    tenantId: string;
+    active: boolean;
+    displayName: string;
+    accountHolderName: string;
+    upiId?: string;
+    qrImageDataUrl?: string;
+    instructions: string;
+    acceptedMethods: string[];
+    verificationContact?: string;
+    merchantNote?: string;
+    updatedAt?: string;
+    updatedByName?: string;
+    auditHistory?: {
+      id: string;
+      action: 'uploaded' | 'replaced' | 'updated' | 'activated' | 'deactivated' | 'removed';
+      actorId: string;
+      actorName: string;
+      actorRole: string;
+      timestamp: string;
+      summary: string;
+    }[];
+  };
+  paymentQrSubmissions?: {
+    id: string;
+    tenantId: string;
+    hospitalId: string;
+    branchId: string;
+    targetType: 'bill' | 'teleconsult';
+    billId?: string;
+    billNumber?: string;
+    teleconsultId?: string;
+    appointmentId?: string;
+    patientId: string;
+    patientName: string;
+    patientUhid: string;
+    serviceDescription: string;
+    amountPaise: number;
+    utrReference: string;
+    payerUpiId?: string;
+    payerNote?: string;
+    proofImageDataUrl?: string;
+    status:
+      | 'pending'
+      | 'payment_initiated'
+      | 'awaiting_verification'
+      | 'verified'
+      | 'paid'
+      | 'partially_paid'
+      | 'failed'
+      | 'rejected'
+      | 'refunded'
+      | 'cancelled';
+    submittedBy: string;
+    submittedByName: string;
+    submittedByRole: string;
+    submittedAt: string;
+    verifiedBy?: string;
+    verifiedByName?: string;
+    verifiedAt?: string;
+    rejectionReason?: string;
+    receiptNumber?: string;
+    paymentRecordId?: string;
+  }[];
 }
 
 let serverDb: HmsDatabase;
@@ -9540,6 +9605,752 @@ export async function createApiApp(): Promise<express.Express> {
         approvedByDoctorName: invite.approvedByDoctorName,
         approvedAt: invite.approvedAt,
       });
+    });
+
+    // ---------------------------------------------------------------------------
+    // Hospital-Specific UPI QR Payment Settings & Honest Verification Workflow
+    // ---------------------------------------------------------------------------
+    const MAX_QR_IMAGE_BYTES = 2 * 1024 * 1024;
+    const isValidUpiHandle = (raw: string): boolean =>
+      /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z]{2,64}$/.test(raw.trim());
+
+    const validateRasterImageDataUrl = (raw: string): { ok: true; dataUrl: string } | { ok: false; message: string } => {
+      const trimmed = raw.trim();
+      const match = trimmed.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/);
+      if (!match) {
+        return { ok: false, message: 'Only PNG, JPG, or WebP images are accepted (SVG is blocked for security).' };
+      }
+      const ext = match[1].toLowerCase();
+      let buf: Buffer;
+      try {
+        buf = Buffer.from(match[2], 'base64');
+      } catch {
+        return { ok: false, message: 'Invalid image encoding.' };
+      }
+      if (buf.length < 16 || buf.length > MAX_QR_IMAGE_BYTES) {
+        return { ok: false, message: 'Image must be between 16 bytes and 2 MB.' };
+      }
+      const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+      const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+      const isWebp =
+        buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+      if ((ext === 'png' && !isPng) || ((ext === 'jpeg' || ext === 'jpg') && !isJpeg) || (ext === 'webp' && !isWebp)) {
+        return { ok: false, message: 'Uploaded file content does not match its image type.' };
+      }
+      return { ok: true, dataUrl: trimmed };
+    };
+
+    const getBillingActorContext = (claims: AuthClaims, hospitalId: string) => {
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.deletedAt === null);
+      if (!hosp) return { ok: false as const, message: 'Hospital not found.' };
+      const tenantId = hosp.tenantId;
+      if (claims.isPatientPortal) {
+        if (claims.hospitalId && claims.hospitalId !== hospitalId) {
+          return { ok: false as const, message: 'Access denied to another hospital.' };
+        }
+        if (claims.tenantId && claims.tenantId !== tenantId) {
+          return { ok: false as const, message: 'Access denied to another hospital.' };
+        }
+        return {
+          ok: true as const,
+          hosp,
+          tenantId,
+          isPatient: true,
+          canManageQr: false,
+          canVerifyPayments: false,
+          actorName: claims.patientMobile || 'Patient',
+          actorRole: 'patient_portal',
+        };
+      }
+      if (claims.isSuperAdmin) {
+        const u = (serverDb.users || []).find((x) => x.id === claims.sub);
+        return {
+          ok: true as const,
+          hosp,
+          tenantId,
+          isPatient: false,
+          canManageQr: true,
+          canVerifyPayments: true,
+          actorName: u?.fullName || claims.email,
+          actorRole: 'super_admin',
+        };
+      }
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        return { ok: false as const, message: 'Access denied to this hospital.' };
+      }
+      const mems = (serverDb.memberships || []).filter(
+        (m) =>
+          m.userId === claims.sub &&
+          m.tenantId === tenantId &&
+          m.deletedAt === null &&
+          m.isActive &&
+          m.status !== 'revoked'
+      );
+      const roleIds = new Set(mems.flatMap((m) => m.roleIds || []));
+      const roles = (serverDb.roles || []).filter((r) => roleIds.has(r.id) && r.deletedAt === null);
+      const roleCodes = roles.map((r) => r.code);
+      const perms = new Set(roles.flatMap((r) => r.permissions || []));
+      const isAdmin = roleCodes.some((c) => ['hospital_owner', 'hospital_admin', 'tenant_admin'].includes(c));
+      const canManageQr = isAdmin || perms.has('billing.approve' as never) || perms.has('hospitals.update' as never);
+      const canVerifyPayments =
+        isAdmin ||
+        perms.has('billing.approve' as never) ||
+        perms.has('billing.create' as never) ||
+        perms.has('billing.update' as never);
+      const u = (serverDb.users || []).find((x) => x.id === claims.sub);
+      return {
+        ok: true as const,
+        hosp,
+        tenantId,
+        isPatient: false,
+        canManageQr,
+        canVerifyPayments,
+        actorName: u?.fullName || claims.email,
+        actorRole: roleCodes[0] || 'staff',
+      };
+    };
+
+    const getAllowedPatientIds = (claims: AuthClaims, tenantId: string): Set<string> => {
+      const ids = new Set<string>();
+      if (!claims.isPatientPortal || !claims.patientId) return ids;
+      const primary = (serverDb.patients || []).find(
+        (p) => p.id === claims.patientId && p.tenantId === tenantId && p.deletedAt === null
+      );
+      if (primary) {
+        ids.add(primary.id);
+        const normMobile = primary.mobile.replace(/\D+/g, '').slice(-10);
+        if (normMobile.length === 10) {
+          for (const fam of serverDb.patients || []) {
+            if (fam.tenantId !== tenantId || fam.deletedAt !== null) continue;
+            const fm = fam.mobile.replace(/\D+/g, '').slice(-10);
+            if (fm === normMobile) ids.add(fam.id);
+          }
+        }
+      }
+      return ids;
+    };
+
+    const appendPaymentAudit = (
+      tenantId: string,
+      hospitalId: string,
+      branchId: string,
+      actor: { id: string; name: string; role: string },
+      recordId: string,
+      action: 'create' | 'update' | 'approve' | 'reject',
+      summary: string,
+      reason?: string
+    ) => {
+      const seq = (serverDb.auditSequence || 0) + 1;
+      serverDb.auditSequence = seq;
+      const ts = new Date().toISOString();
+      if (!Array.isArray(serverDb.auditEvents)) serverDb.auditEvents = [];
+      serverDb.auditEvents.unshift({
+        id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        tenantId,
+        hospitalId,
+        branchId,
+        sequence: seq,
+        timestamp: ts,
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        action,
+        resource: 'billing',
+        recordId,
+        summary,
+        reason,
+        createdAt: ts,
+        createdBy: actor.id,
+        updatedAt: ts,
+        updatedBy: actor.id,
+        version: 1,
+        deletedAt: null,
+      });
+    };
+
+    app.get('/api/v1/integrations/payment-qr', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.query.hospitalId || claims.hospitalId || '').trim();
+      const ctx = getBillingActorContext(claims, hospitalId);
+      if (!ctx.ok) {
+        res.status(403).json({ code: 'FORBIDDEN', message: ctx.message });
+        return;
+      }
+      const cfg = serverIntegrations[hospitalId]?.paymentQr;
+      if (!cfg) {
+        res.json({ ok: true, config: null });
+        return;
+      }
+      if (ctx.isPatient) {
+        if (!cfg.active) {
+          res.json({
+            ok: true,
+            config: {
+              hospitalId,
+              tenantId: ctx.tenantId,
+              active: false,
+              displayName: cfg.displayName || ctx.hosp.name,
+              accountHolderName: cfg.accountHolderName || ctx.hosp.name,
+              instructions: '',
+              acceptedMethods: [],
+            },
+          });
+          return;
+        }
+        // Patient read-only view: strip internal merchantNote and auditHistory
+        res.json({
+          ok: true,
+          config: {
+            hospitalId,
+            tenantId: ctx.tenantId,
+            active: true,
+            displayName: cfg.displayName,
+            accountHolderName: cfg.accountHolderName,
+            upiId: cfg.upiId,
+            qrImageDataUrl: cfg.qrImageDataUrl,
+            instructions: cfg.instructions,
+            acceptedMethods: cfg.acceptedMethods,
+            verificationContact: cfg.verificationContact,
+            updatedAt: cfg.updatedAt,
+          },
+        });
+        return;
+      }
+      res.json({ ok: true, config: cfg });
+    });
+
+    app.post('/api/v1/integrations/payment-qr', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const ctx = getBillingActorContext(claims, hospitalId);
+      if (!ctx.ok || !ctx.canManageQr) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Only Hospital Owner, Admin, or Billing Approver can configure Hospital UPI QR settings.',
+        });
+        return;
+      }
+
+      const displayName = String(req.body?.displayName || ctx.hosp.name).trim().slice(0, 120);
+      const accountHolderName = String(req.body?.accountHolderName || ctx.hosp.name).trim().slice(0, 120);
+      const rawUpi = String(req.body?.upiId || '').trim();
+      if (rawUpi && !isValidUpiHandle(rawUpi)) {
+        res.status(400).json({ code: 'INVALID_UPI_ID', message: 'Enter a valid UPI ID (e.g. hospital@bank).' });
+        return;
+      }
+      const instructions = String(req.body?.instructions || '').trim().slice(0, 600);
+      const verificationContact = String(req.body?.verificationContact || '').trim().slice(0, 160);
+      const merchantNote = String(req.body?.merchantNote || '').trim().slice(0, 240);
+      const acceptedMethods = Array.isArray(req.body?.acceptedMethods)
+        ? req.body.acceptedMethods
+            .map((m: unknown) => String(m || '').trim().slice(0, 40))
+            .filter(Boolean)
+            .slice(0, 8)
+        : ['Google Pay', 'PhonePe', 'Paytm', 'BHIM UPI', 'Bank UPI App'];
+      const active = Boolean(req.body?.active);
+
+      const rec = serverIntegrations[hospitalId] || { hospitalId, tenantId: ctx.tenantId };
+      const prev = rec.paymentQr;
+      let qrImageDataUrl = prev?.qrImageDataUrl;
+      let qrAction: 'uploaded' | 'replaced' | 'updated' | 'activated' | 'deactivated' | 'removed' = 'updated';
+
+      if (req.body?.qrImageDataUrl === null) {
+        qrImageDataUrl = undefined;
+        qrAction = 'removed';
+      } else if (typeof req.body?.qrImageDataUrl === 'string' && req.body.qrImageDataUrl.trim()) {
+        const checked = validateRasterImageDataUrl(req.body.qrImageDataUrl);
+        if (!checked.ok) {
+          res.status(400).json({ code: 'INVALID_QR_IMAGE', message: checked.message });
+          return;
+        }
+        qrAction = prev?.qrImageDataUrl ? 'replaced' : 'uploaded';
+        qrImageDataUrl = checked.dataUrl;
+      } else if (prev && prev.active !== active) {
+        qrAction = active ? 'activated' : 'deactivated';
+      }
+
+      if (active && !qrImageDataUrl && !rawUpi) {
+        res.status(400).json({
+          code: 'QR_OR_UPI_REQUIRED',
+          message: 'Upload a UPI QR image or enter a valid UPI ID before activating QR payments.',
+        });
+        return;
+      }
+
+      const ts = new Date().toISOString();
+      const summaryMap = {
+        uploaded: `Uploaded UPI QR for ${displayName}`,
+        replaced: `Replaced UPI QR image for ${displayName}`,
+        updated: `Updated UPI QR payment settings (${displayName})`,
+        activated: `Activated Hospital UPI QR payments`,
+        deactivated: `Deactivated Hospital UPI QR payments`,
+        removed: `Removed Hospital UPI QR image`,
+      };
+      const auditHistory = [
+        {
+          id: `qra-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          action: qrAction,
+          actorId: claims.sub,
+          actorName: ctx.actorName,
+          actorRole: ctx.actorRole,
+          timestamp: ts,
+          summary: summaryMap[qrAction],
+        },
+        ...(prev?.auditHistory || []),
+      ].slice(0, 50);
+
+      rec.paymentQr = {
+        hospitalId,
+        tenantId: ctx.tenantId,
+        active,
+        displayName,
+        accountHolderName,
+        upiId: rawUpi || undefined,
+        qrImageDataUrl,
+        instructions:
+          instructions ||
+          'Scan the hospital UPI QR code using any UPI app. After paying, click "I Have Paid" and enter your UTR / transaction reference number so our billing desk can verify and issue your receipt.',
+        acceptedMethods: acceptedMethods.length > 0 ? acceptedMethods : ['Google Pay', 'PhonePe', 'Paytm', 'BHIM UPI'],
+        verificationContact: verificationContact || undefined,
+        merchantNote: merchantNote || undefined,
+        updatedAt: ts,
+        updatedByName: ctx.actorName,
+        auditHistory,
+      };
+      serverIntegrations[hospitalId] = rec;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+
+      const defaultBranch = (serverDb.branches || []).find((b) => b.hospitalId === hospitalId && b.deletedAt === null);
+      appendPaymentAudit(
+        ctx.tenantId,
+        hospitalId,
+        defaultBranch?.id || '',
+        { id: claims.sub, name: ctx.actorName, role: ctx.actorRole },
+        hospitalId,
+        'update',
+        summaryMap[qrAction]
+      );
+      persistServerState('payment-qr-config', new Set([ctx.tenantId]), false);
+
+      res.json({ ok: true, config: rec.paymentQr });
+    });
+
+    app.delete('/api/v1/integrations/payment-qr', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.query.hospitalId || req.body?.hospitalId || claims.hospitalId || '').trim();
+      const ctx = getBillingActorContext(claims, hospitalId);
+      if (!ctx.ok || !ctx.canManageQr) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Only Hospital Owner, Admin, or Billing Approver can remove Hospital UPI QR settings.',
+        });
+        return;
+      }
+      const rec = serverIntegrations[hospitalId] || { hospitalId, tenantId: ctx.tenantId };
+      const prev = rec.paymentQr;
+      const ts = new Date().toISOString();
+      rec.paymentQr = {
+        hospitalId,
+        tenantId: ctx.tenantId,
+        active: false,
+        displayName: prev?.displayName || ctx.hosp.name,
+        accountHolderName: prev?.accountHolderName || ctx.hosp.name,
+        upiId: undefined,
+        qrImageDataUrl: undefined,
+        instructions: prev?.instructions || '',
+        acceptedMethods: prev?.acceptedMethods || ['Google Pay', 'PhonePe', 'Paytm', 'BHIM UPI'],
+        verificationContact: prev?.verificationContact,
+        merchantNote: undefined,
+        updatedAt: ts,
+        updatedByName: ctx.actorName,
+        auditHistory: [
+          {
+            id: `qra-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            action: 'removed' as const,
+            actorId: claims.sub,
+            actorName: ctx.actorName,
+            actorRole: ctx.actorRole,
+            timestamp: ts,
+            summary: 'Removed Hospital UPI QR configuration and disabled QR payments',
+          },
+          ...(prev?.auditHistory || []),
+        ].slice(0, 50),
+      };
+      serverIntegrations[hospitalId] = rec;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+      const defaultBranch = (serverDb.branches || []).find((b) => b.hospitalId === hospitalId && b.deletedAt === null);
+      appendPaymentAudit(
+        ctx.tenantId,
+        hospitalId,
+        defaultBranch?.id || '',
+        { id: claims.sub, name: ctx.actorName, role: ctx.actorRole },
+        hospitalId,
+        'update',
+        'Removed Hospital UPI QR configuration'
+      );
+      persistServerState('payment-qr-remove', new Set([ctx.tenantId]), false);
+      res.json({ ok: true, config: rec.paymentQr });
+    });
+
+    app.get('/api/v1/payments/qr-submissions', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.query.hospitalId || claims.hospitalId || '').trim();
+      const ctx = getBillingActorContext(claims, hospitalId);
+      if (!ctx.ok) {
+        res.status(403).json({ code: 'FORBIDDEN', message: ctx.message });
+        return;
+      }
+      const all = serverIntegrations[hospitalId]?.paymentQrSubmissions || [];
+      if (ctx.isPatient) {
+        const allowedPatientIds = getAllowedPatientIds(claims, ctx.tenantId);
+        res.json({ ok: true, submissions: all.filter((s) => allowedPatientIds.has(s.patientId)) });
+        return;
+      }
+      if (!ctx.canVerifyPayments && !ctx.canManageQr) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Billing permission required to view payment submissions.' });
+        return;
+      }
+      res.json({ ok: true, submissions: all });
+    });
+
+    app.post('/api/v1/payments/qr-submissions', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const ctx = getBillingActorContext(claims, hospitalId);
+      if (!ctx.ok) {
+        res.status(403).json({ code: 'FORBIDDEN', message: ctx.message });
+        return;
+      }
+      const qrCfg = serverIntegrations[hospitalId]?.paymentQr;
+      if (!qrCfg?.active) {
+        res.status(400).json({
+          code: 'QR_DISABLED',
+          message: 'UPI QR payments are not currently active for this hospital. Please contact the billing counter.',
+        });
+        return;
+      }
+
+      const targetType = req.body?.targetType === 'teleconsult' ? 'teleconsult' : 'bill';
+      const billId = typeof req.body?.billId === 'string' ? req.body.billId.trim() : '';
+      const teleconsultId = typeof req.body?.teleconsultId === 'string' ? req.body.teleconsultId.trim() : '';
+      const patientId = typeof req.body?.patientId === 'string' ? req.body.patientId.trim() : '';
+      const utrReference = String(req.body?.utrReference || '').trim().slice(0, 64);
+      const payerUpiId = String(req.body?.payerUpiId || '').trim().slice(0, 120);
+      const payerNote = String(req.body?.payerNote || '').trim().slice(0, 240);
+      const amountPaise = Math.round(Number(req.body?.amountPaise) || 0);
+
+      if (utrReference.length < 6) {
+        res.status(400).json({
+          code: 'INVALID_UTR',
+          message: 'Please enter a valid UTR / UPI transaction reference number (at least 6 characters).',
+        });
+        return;
+      }
+      if (payerUpiId && !isValidUpiHandle(payerUpiId)) {
+        res.status(400).json({ code: 'INVALID_UPI_ID', message: 'Enter a valid payer UPI ID (or leave it blank).' });
+        return;
+      }
+      if (amountPaise <= 0) {
+        res.status(400).json({ code: 'INVALID_AMOUNT', message: 'Payment amount must be greater than zero.' });
+        return;
+      }
+
+      let proofImageDataUrl: string | undefined;
+      if (typeof req.body?.proofImageDataUrl === 'string' && req.body.proofImageDataUrl.trim()) {
+        const checked = validateRasterImageDataUrl(req.body.proofImageDataUrl);
+        if (!checked.ok) {
+          res.status(400).json({ code: 'INVALID_PROOF_IMAGE', message: checked.message });
+          return;
+        }
+        proofImageDataUrl = checked.dataUrl;
+      }
+
+      let resolvedPatientId = patientId;
+      let resolvedPatientName = '';
+      let resolvedPatientUhid = '';
+      let resolvedBranchId = '';
+      let resolvedBillNumber: string | undefined;
+      let resolvedAppointmentId: string | undefined;
+      let resolvedDesc = String(req.body?.serviceDescription || '').trim().slice(0, 200);
+
+      if (targetType === 'bill') {
+        const bill = (serverDb.billingDocuments || []).find(
+          (b) => b.id === billId && b.hospitalId === hospitalId && b.tenantId === ctx.tenantId && b.deletedAt === null
+        );
+        if (!bill) {
+          res.status(404).json({ code: 'NOT_FOUND', message: 'Invoice not found for this hospital.' });
+          return;
+        }
+        if (bill.status === 'cancelled_by_credit_note' || bill.balanceDuePaise <= 0) {
+          res.status(400).json({ code: 'BILL_CLOSED', message: 'This invoice has no pending balance.' });
+          return;
+        }
+        if (amountPaise > bill.balanceDuePaise) {
+          res.status(400).json({
+            code: 'AMOUNT_EXCEEDS_DUE',
+            message: 'Submitted amount cannot exceed the remaining invoice balance.',
+          });
+          return;
+        }
+        resolvedPatientId = bill.patientId;
+        resolvedPatientName = bill.patientName;
+        resolvedPatientUhid = bill.patientUhid;
+        resolvedBranchId = bill.branchId;
+        resolvedBillNumber = bill.billNumber;
+        if (!resolvedDesc) resolvedDesc = `Hospital Invoice ${bill.billNumber}`;
+      } else {
+        const tc = (serverDb.teleconsultSessions || []).find(
+          (t) => t.id === teleconsultId && t.hospitalId === hospitalId && t.tenantId === ctx.tenantId && t.deletedAt === null
+        );
+        if (!tc) {
+          res.status(404).json({ code: 'NOT_FOUND', message: 'Video consultation not found for this hospital.' });
+          return;
+        }
+        if (tc.paymentStatus === 'paid') {
+          res.status(400).json({ code: 'ALREADY_PAID', message: 'This consultation fee is already marked paid.' });
+          return;
+        }
+        if (tc.feePaise > 0 && amountPaise > tc.feePaise) {
+          res.status(400).json({
+            code: 'AMOUNT_EXCEEDS_FEE',
+            message: 'Submitted amount cannot exceed the consultation fee.',
+          });
+          return;
+        }
+        resolvedPatientId = tc.patientId;
+        resolvedPatientName = tc.patientName;
+        resolvedPatientUhid = tc.patientUhid;
+        resolvedBranchId = tc.branchId;
+        resolvedAppointmentId = tc.appointmentId;
+        if (!resolvedDesc) resolvedDesc = `Video Consultation with ${tc.doctorName}`;
+      }
+
+      if (ctx.isPatient) {
+        const allowedPatientIds = getAllowedPatientIds(claims, ctx.tenantId);
+        if (!allowedPatientIds.has(resolvedPatientId)) {
+          res.status(403).json({ code: 'FORBIDDEN', message: 'You can only submit payment references for your own account.' });
+          return;
+        }
+      } else if (!ctx.canVerifyPayments && !ctx.canManageQr) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'You are not authorized to submit payments for this patient.' });
+        return;
+      }
+
+      const ts = new Date().toISOString();
+      const submission = {
+        id: `qrs-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        tenantId: ctx.tenantId,
+        hospitalId,
+        branchId: resolvedBranchId,
+        targetType: targetType as 'bill' | 'teleconsult',
+        billId: targetType === 'bill' ? billId : undefined,
+        billNumber: resolvedBillNumber,
+        teleconsultId: targetType === 'teleconsult' ? teleconsultId : undefined,
+        appointmentId: resolvedAppointmentId,
+        patientId: resolvedPatientId,
+        patientName: resolvedPatientName,
+        patientUhid: resolvedPatientUhid,
+        serviceDescription: resolvedDesc,
+        amountPaise,
+        utrReference,
+        payerUpiId: payerUpiId || undefined,
+        payerNote: payerNote || undefined,
+        proofImageDataUrl,
+        // Honest static QR flow: ALWAYS starts in awaiting_verification — never paid until verified by hospital billing!
+        status: 'awaiting_verification' as const,
+        submittedBy: claims.sub,
+        submittedByName: ctx.actorName,
+        submittedByRole: ctx.actorRole,
+        submittedAt: ts,
+      };
+
+      const rec = serverIntegrations[hospitalId] || { hospitalId, tenantId: ctx.tenantId };
+      rec.paymentQrSubmissions = [submission, ...(rec.paymentQrSubmissions || [])].slice(0, 500);
+      serverIntegrations[hospitalId] = rec;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+
+      appendPaymentAudit(
+        ctx.tenantId,
+        hospitalId,
+        resolvedBranchId,
+        { id: claims.sub, name: ctx.actorName, role: ctx.actorRole },
+        submission.id,
+        'create',
+        `Submitted UPI payment reference ${utrReference} (₹${(amountPaise / 100).toFixed(2)}) for ${resolvedDesc} — awaiting billing verification`
+      );
+      persistServerState('payment-qr-submit', new Set([ctx.tenantId]), false);
+
+      res.status(201).json({ ok: true, submission });
+    });
+
+    app.post('/api/v1/payments/qr-submissions/:id/verify', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const ctx = getBillingActorContext(claims, hospitalId);
+      if (!ctx.ok || ctx.isPatient || !ctx.canVerifyPayments) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Only authorized hospital billing staff, admin, or owner can verify UPI payments.',
+        });
+        return;
+      }
+
+      const submissionId = String(req.params.id || '').trim();
+      const decision = req.body?.decision === 'reject' ? 'reject' : 'verify';
+      const rejectionReason = String(req.body?.rejectionReason || '').trim().slice(0, 240);
+      const list = serverIntegrations[hospitalId]?.paymentQrSubmissions || [];
+      const sub = list.find((s) => s.id === submissionId && s.hospitalId === hospitalId && s.tenantId === ctx.tenantId);
+      if (!sub) {
+        res.status(404).json({ code: 'NOT_FOUND', message: 'Payment submission not found.' });
+        return;
+      }
+      if (sub.status !== 'awaiting_verification') {
+        res.status(400).json({ code: 'ALREADY_PROCESSED', message: `Submission is already ${sub.status}.` });
+        return;
+      }
+
+      const ts = new Date().toISOString();
+      if (decision === 'reject') {
+        if (rejectionReason.length < 4) {
+          res.status(400).json({ code: 'REASON_REQUIRED', message: 'Please provide a brief rejection reason (min 4 characters).' });
+          return;
+        }
+        sub.status = 'rejected';
+        sub.rejectionReason = rejectionReason;
+        sub.verifiedBy = claims.sub;
+        sub.verifiedByName = ctx.actorName;
+        sub.verifiedAt = ts;
+        writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+        appendPaymentAudit(
+          ctx.tenantId,
+          hospitalId,
+          sub.branchId,
+          { id: claims.sub, name: ctx.actorName, role: ctx.actorRole },
+          sub.id,
+          'update',
+          `Rejected UPI payment submission ${sub.utrReference}: ${rejectionReason}`,
+          rejectionReason
+        );
+        persistServerState('payment-qr-reject', new Set([ctx.tenantId]), false);
+        res.json({ ok: true, submission: sub });
+        return;
+      }
+
+      // Generate receipt and apply verified payment to bill or teleconsult
+      const receiptSeq = ((serverDb.paymentRecords || []).length + 1).toString().padStart(5, '0');
+      const fy = new Date().getFullYear();
+      const receiptNumber = `RCP/${fy}/${receiptSeq}`;
+      const paymentRecordId = `pay-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+      if (sub.targetType === 'bill' && sub.billId) {
+        const bill = (serverDb.billingDocuments || []).find(
+          (b) => b.id === sub.billId && b.tenantId === ctx.tenantId && b.deletedAt === null
+        );
+        if (!bill) {
+          res.status(404).json({ code: 'NOT_FOUND', message: 'Linked invoice not found.' });
+          return;
+        }
+        if (bill.status === 'cancelled_by_credit_note' || bill.balanceDuePaise <= 0) {
+          res.status(400).json({ code: 'BILL_CLOSED', message: 'Invoice is already closed or cancelled.' });
+          return;
+        }
+        const applyPaise = Math.min(sub.amountPaise, bill.balanceDuePaise);
+        if (!Array.isArray(serverDb.paymentRecords)) serverDb.paymentRecords = [];
+        serverDb.paymentRecords.unshift({
+          id: paymentRecordId,
+          tenantId: ctx.tenantId,
+          hospitalId: bill.hospitalId,
+          branchId: bill.branchId,
+          receiptNumber,
+          patientId: bill.patientId,
+          patientName: bill.patientName,
+          patientUhid: bill.patientUhid,
+          billId: bill.id,
+          billNumber: bill.billNumber,
+          kind: 'bill_payment',
+          splits: [{ mode: 'upi', amountPaise: applyPaise, referenceNumber: sub.utrReference }],
+          totalAmountPaise: applyPaise,
+          collectedBy: claims.sub,
+          collectedByName: ctx.actorName,
+          collectedAt: ts,
+          notes: `Verified Hospital UPI QR payment (UTR: ${sub.utrReference})`,
+          createdAt: ts,
+          createdBy: claims.sub,
+          updatedAt: ts,
+          updatedBy: claims.sub,
+          version: 1,
+          deletedAt: null,
+        });
+        bill.paidPaise += applyPaise;
+        bill.balanceDuePaise -= applyPaise;
+        bill.status = bill.balanceDuePaise <= 0 ? 'paid' : 'partially_paid';
+        bill.updatedAt = ts;
+        bill.updatedBy = claims.sub;
+        sub.status = bill.balanceDuePaise <= 0 ? 'paid' : 'partially_paid';
+      } else if (sub.targetType === 'teleconsult' && sub.teleconsultId) {
+        const tc = (serverDb.teleconsultSessions || []).find(
+          (t) => t.id === sub.teleconsultId && t.tenantId === ctx.tenantId && t.deletedAt === null
+        );
+        if (!tc) {
+          res.status(404).json({ code: 'NOT_FOUND', message: 'Linked video consultation not found.' });
+          return;
+        }
+        tc.paymentStatus = 'paid';
+        tc.paymentId = paymentRecordId;
+        tc.updatedAt = ts;
+        if (!Array.isArray(serverDb.paymentRecords)) serverDb.paymentRecords = [];
+        serverDb.paymentRecords.unshift({
+          id: paymentRecordId,
+          tenantId: ctx.tenantId,
+          hospitalId: tc.hospitalId,
+          branchId: tc.branchId,
+          receiptNumber,
+          patientId: tc.patientId,
+          patientName: tc.patientName,
+          patientUhid: tc.patientUhid,
+          kind: 'bill_payment',
+          splits: [{ mode: 'upi', amountPaise: sub.amountPaise, referenceNumber: sub.utrReference }],
+          totalAmountPaise: sub.amountPaise,
+          collectedBy: claims.sub,
+          collectedByName: ctx.actorName,
+          collectedAt: ts,
+          notes: `Verified Teleconsultation UPI QR payment (${tc.roomCode}, UTR: ${sub.utrReference})`,
+          createdAt: ts,
+          createdBy: claims.sub,
+          updatedAt: ts,
+          updatedBy: claims.sub,
+          version: 1,
+          deletedAt: null,
+        });
+        sub.status = 'paid';
+      }
+
+      sub.verifiedBy = claims.sub;
+      sub.verifiedByName = ctx.actorName;
+      sub.verifiedAt = ts;
+      sub.receiptNumber = receiptNumber;
+      sub.paymentRecordId = paymentRecordId;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+
+      appendPaymentAudit(
+        ctx.tenantId,
+        hospitalId,
+        sub.branchId,
+        { id: claims.sub, name: ctx.actorName, role: ctx.actorRole },
+        sub.id,
+        'approve',
+        `Verified UPI QR payment ${sub.utrReference} (₹${(sub.amountPaise / 100).toFixed(2)}) — issued receipt ${receiptNumber}`
+      );
+      persistServerState('payment-qr-verify', new Set([ctx.tenantId]), false);
+
+      res.json({ ok: true, submission: sub, receiptNumber });
     });
   }
 

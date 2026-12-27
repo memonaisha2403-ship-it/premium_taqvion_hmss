@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Printer } from 'lucide-react';
+import { MessageCircle, Printer } from 'lucide-react';
 import { api } from '../../api';
 import { useAuthStore } from '../../store/useAuthStore';
 import { toast } from '../../store/useToastStore';
 import type { DischargeType, TakeHomeRxLine } from '../../types/ipd';
 import { formatISTDate, formatISTDateTime } from '../../utils/format';
 import { Button, Input, Modal, PrintPreview, Select, StatusChip, Textarea } from '../../components/ui';
+import { WhatsAppShareModal } from '../../components/common/WhatsAppShareModal';
 
 interface DischargeReadinessModalProps {
   open: boolean;
@@ -40,6 +41,7 @@ export function DischargeReadinessModal({
   const [overrideTargetId, setOverrideTargetId] = useState<string | null>(null);
   const [overrideReason, setOverrideReason] = useState('');
   const [showPrint, setShowPrint] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
 
   // Summary form fields
   const [dxSummary, setDxSummary] = useState('');
@@ -242,9 +244,14 @@ export function DischargeReadinessModal({
                 </Button>
               )}
               {summary && (
-                <Button size="sm" variant="outline" leftIcon={<Printer className="h-3.5 w-3.5" />} onClick={() => setShowPrint(true)}>
-                  Print Summary
-                </Button>
+                <>
+                  <Button size="sm" variant="outline" leftIcon={<Printer className="h-3.5 w-3.5" />} onClick={() => setShowPrint(true)}>
+                    Print Summary
+                  </Button>
+                  <Button size="sm" variant="outline" leftIcon={<MessageCircle className="h-3.5 w-3.5 text-[#16A34A]" />} onClick={() => setShareOpen(true)}>
+                    WhatsApp
+                  </Button>
+                </>
               )}
             </div>
           </div>
@@ -518,6 +525,36 @@ export function DischargeReadinessModal({
             </div>
           </div>
         </PrintPreview>
+      )}
+
+      {summary && (
+        <WhatsAppShareModal
+          open={shareOpen}
+          onClose={() => setShareOpen(false)}
+          hospitalId={admission.hospitalId}
+          hospitalName={letterhead?.headerTitle || session.availableHospitals?.find((h) => h.hospitalId === admission.hospitalId)?.hospitalName || 'Hospital'}
+          senderDepartment="IPD / Discharge Desk"
+          patientName={admission.patientName}
+          initialPhone={admission.attendantMobile || ''}
+          documentType="Discharge Summary"
+          documentName={admission.ipdNumber}
+          initialMessage={[
+            `*${letterhead?.headerTitle || session.availableHospitals?.find((h) => h.hospitalId === admission.hospitalId)?.hospitalName || 'Hospital'}*`,
+            `Dear ${admission.patientName} / Family,`,
+            '',
+            `Your hospital discharge summary (${admission.ipdNumber}) is ${isSigned ? 'signed and ready' : 'being prepared'}.`,
+            summary.followUpDate ? `Recommended follow-up date: ${formatISTDate(summary.followUpDate)}` : '',
+            `Consultant: ${admission.admittingDoctorName}`,
+            '',
+            'For privacy, clinical details are not included in this message. Please view or download your signed discharge summary from the Patient Portal or collect it from the IPD desk.',
+          ]
+            .filter(Boolean)
+            .join('\n')}
+          onDownloadDocument={() => {
+            setShareOpen(false);
+            setShowPrint(true);
+          }}
+        />
       )}
     </>
   );

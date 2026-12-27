@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ExternalLink } from 'lucide-react';
+import { ExternalLink, MessageCircle } from 'lucide-react';
 import { api } from '../../api';
 import { useAuthStore } from '../../store/useAuthStore';
 import type { LanguageCode } from '../../types/auth';
@@ -10,6 +10,7 @@ import { RX_PRINT_LABELS } from '../../i18n/rxPrintStrings';
 import { buildVerificationUrl, generateQrDataUrl } from '../../utils/qr';
 import { formatISTDateTime } from '../../utils/format';
 import { Button, PrintPreview } from '../../components/ui';
+import { WhatsAppShareModal } from '../../components/common/WhatsAppShareModal';
 
 interface Props {
   open: boolean;
@@ -24,6 +25,7 @@ export function RxPrintModal({ open, onClose, rx, patient, encounter }: Props) {
   const session = useAuthStore((s) => s.session);
   const [lang, setLang] = useState<LanguageCode>(rx.printLanguage || 'en');
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const [shareOpen, setShareOpen] = useState(false);
 
   const verifyUrl = buildVerificationUrl(rx.verificationToken);
 
@@ -69,6 +71,14 @@ export function RxPrintModal({ open, onClose, rx, patient, encounter }: Props) {
               </button>
             ))}
           </div>
+          <Button
+            variant="outline"
+            size="sm"
+            leftIcon={<MessageCircle className="h-3.5 w-3.5 text-[#16A34A]" />}
+            onClick={() => setShareOpen(true)}
+          >
+            Share via WhatsApp
+          </Button>
         </div>
 
         {/* Heading & Metadata */}
@@ -222,6 +232,34 @@ export function RxPrintModal({ open, onClose, rx, patient, encounter }: Props) {
           </div>
         </div>
       </div>
+
+      <WhatsAppShareModal
+        open={shareOpen}
+        onClose={() => setShareOpen(false)}
+        hospitalId={rx.hospitalId}
+        hospitalName={letterhead?.headerTitle || session.availableHospitals?.find((h) => h.hospitalId === rx.hospitalId)?.hospitalName || 'Hospital'}
+        senderDepartment="Doctor / OPD"
+        patientName={patient.fullName}
+        initialPhone={patient.mobile}
+        documentType="Prescription"
+        documentName={rx.rxNumber}
+        initialMessage={[
+          `*${letterhead?.headerTitle || session.availableHospitals?.find((h) => h.hospitalId === rx.hospitalId)?.hospitalName || 'Hospital'}*`,
+          `Dear ${patient.fullName},`,
+          '',
+          `Your prescription (${rx.rxNumber}) from ${rx.doctorName} is ready.`,
+          rx.followUpDate ? `Follow-up date: ${rx.followUpDate}` : '',
+          '',
+          `Verify document authenticity: ${verifyUrl}`,
+          'For privacy, medicine details are not included in this message. Please view or download your full prescription from the Patient Portal or ask reception for a printed copy.',
+        ]
+          .filter(Boolean)
+          .join('\n')}
+        onDownloadDocument={() => {
+          setShareOpen(false);
+          window.print();
+        }}
+      />
     </PrintPreview>
   );
 }
