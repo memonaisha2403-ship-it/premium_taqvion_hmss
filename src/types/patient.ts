@@ -33,6 +33,7 @@ export interface Patient extends BaseEntity {
   emergencyContactMobile?: string;
   photoDataUrl?: string;
   allergies: string[];
+  allergyStatus?: 'recorded' | 'no_known_allergies' | 'unverified';
   alerts: string[];
   payerClass: PriceListType;
   isRestrictedScope?: boolean;

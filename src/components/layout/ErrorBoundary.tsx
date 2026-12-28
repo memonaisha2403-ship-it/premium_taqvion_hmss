@@ -4,38 +4,61 @@ import { AlertTriangle, RefreshCw } from 'lucide-react';
 interface Props {
   children: ReactNode;
   fallbackTitle?: string;
+  resetKey?: string;
 }
 
 interface State {
   hasError: boolean;
   errorMessage: string;
+  retryKey: number;
 }
 
 export class ErrorBoundary extends Component<Props, State> {
   state: State = {
     hasError: false,
     errorMessage: '',
+    retryKey: 0,
   };
 
-  static getDerivedStateFromError(error: Error): State {
+  static getDerivedStateFromError(error: Error): Partial<State> {
     return {
       hasError: true,
-      errorMessage: error?.message || 'An unexpected rendering error occurred.',
+      errorMessage:
+        error?.message || 'An unexpected rendering error occurred while opening this module.',
     };
   }
 
-  componentDidCatch(_error: Error, _info: ErrorInfo) {
-    // Error captured cleanly by UI fallback state
+  componentDidUpdate(prevProps: Props) {
+    if (this.state.hasError && this.props.resetKey !== prevProps.resetKey) {
+      this.setState((prev) => ({
+        hasError: false,
+        errorMessage: '',
+        retryKey: prev.retryKey + 1,
+      }));
+    }
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    if (import.meta.env?.DEV) {
+      console.error('[ErrorBoundary] Module render failed:', error, info.componentStack);
+    }
   }
 
   handleReset = () => {
-    this.setState({ hasError: false, errorMessage: '' });
+    this.setState((prev) => ({
+      hasError: false,
+      errorMessage: '',
+      retryKey: prev.retryKey + 1,
+    }));
   };
 
   render() {
     if (this.state.hasError) {
+      const displayMsg = import.meta.env?.DEV
+        ? this.state.errorMessage
+        : 'This module could not be displayed right now. You can retry or continue using other departments.';
       return (
-        <div className="mx-auto my-8 max-w-xl rounded-xl border border-red-200 bg-white p-6 shadow-xs">
+        <div className="mx-auto my-8 max-w-xl rounded-xl border border-red-200 bg-white p-6 shadow-xs" role="alert">
           <div className="flex items-start gap-3">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-red-50 text-red-700">
               <AlertTriangle className="h-5 w-5" />
@@ -44,9 +67,7 @@ export class ErrorBoundary extends Component<Props, State> {
               <h2 className="text-sm font-bold text-[#020B2D]">
                 {this.props.fallbackTitle || 'Unable to display this module'}
               </h2>
-              <p className="text-xs text-slate-600">
-                {this.state.errorMessage}
-              </p>
+              <p className="text-xs text-slate-600">{displayMsg}</p>
               <div className="flex flex-wrap gap-2 pt-2">
                 <button
                   type="button"
@@ -69,6 +90,6 @@ export class ErrorBoundary extends Component<Props, State> {
         </div>
       );
     }
-    return this.props.children;
+    return <div key={this.state.retryKey}>{this.props.children}</div>;
   }
 }

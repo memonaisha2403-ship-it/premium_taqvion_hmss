@@ -386,21 +386,198 @@ export function broadcastOpdSync(): void {
   }
 }
 
+const REQUIRED_ARRAY_COLLECTIONS: (keyof HmsDatabase)[] = [
+  'tenants',
+  'hospitals',
+  'branches',
+  'departments',
+  'beds',
+  'roles',
+  'users',
+  'memberships',
+  'services',
+  'priceVersions',
+  'invoices',
+  'invoiceLines',
+  'numberingConfigs',
+  'patients',
+  'patientIdentifiers',
+  'consents',
+  'mergeRequests',
+  'doctorSchedules',
+  'doctorLeaves',
+  'appointments',
+  'waitlist',
+  'queueTokens',
+  'vitals',
+  'charges',
+  'specialtyTemplates',
+  'encounters',
+  'allergies',
+  'problems',
+  'vaccinations',
+  'healthReadings',
+  'clinicalOrders',
+  'prescriptions',
+  'prescriptionTemplates',
+  'clinicalDocuments',
+  'labResults',
+  'labTestCatalog',
+  'labWorkOrders',
+  'labReportVersions',
+  'labQcEntries',
+  'formularyDrugs',
+  'stockBatches',
+  'pharmacyDispenses',
+  'pharmacyReturns',
+  'narcoticRegister',
+  'vendors',
+  'storeItems',
+  'indents',
+  'purchaseOrders',
+  'grns',
+  'stockAdjustments',
+  'stockTakes',
+  'billingDocuments',
+  'paymentRecords',
+  'deposits',
+  'creditNotes',
+  'discountRequests',
+  'refundRequests',
+  'packages',
+  'cashierClosings',
+  'ipdStays',
+  'payers',
+  'insurancePolicies',
+  'insuranceClaims',
+  'ipdAdmissions',
+  'bedTransfers',
+  'ipdRoundNotes',
+  'nursingCarePlans',
+  'ipdVitalsIo',
+  'marSchedules',
+  'marAdminRecords',
+  'nursingRiskAssessments',
+  'sbarHandovers',
+  'dischargeClearances',
+  'dischargeSummaries',
+  'erEncounters',
+  'icuFlowsheets',
+  'news2Alerts',
+  'otRooms',
+  'otBookings',
+  'radReportTemplates',
+  'radOrders',
+  'bloodDonors',
+  'bloodUnits',
+  'bloodCrossmatches',
+  'transfusionReactions',
+  'cssdSets',
+  'cssdCycles',
+  'dietOrders',
+  'hkTasks',
+  'linenLogs',
+  'bmwLogs',
+  'facilityTickets',
+  'biomedAssets',
+  'biomedServiceLogs',
+  'biomedBreakdowns',
+  'ambulanceVehicles',
+  'ambulanceTrips',
+  'mortuaryRecords',
+  'haiCases',
+  'handHygieneAudits',
+  'qualityIndicators',
+  'qualityIncidents',
+  'qualityChecklists',
+  'controlledDocuments',
+  'grievanceTickets',
+  'hrEmployees',
+  'hrRosterShifts',
+  'hrAttendance',
+  'hrLeaves',
+  'hrPayrollRuns',
+  'aiFeatureConfigs',
+  'aiInteractionLogs',
+  'scheduledReports',
+  'patientPortalPrefs',
+  'otpChallenges',
+  'teleconsultSchedules',
+  'teleconsultPolicies',
+  'teleconsultSessions',
+  'teleconsultMessages',
+  'teleconsultSharedFiles',
+  'teleconsultNotifications',
+  'abdmCareContexts',
+  'abdmConsentArtefacts',
+  'dpdpRequests',
+  'dpdpBreachLogs',
+  'dpdpRetentionRules',
+  'offlineSyncQueue',
+  'breakGlassEvents',
+  'auditEvents',
+  'nursingNotes',
+  'nursingTasks',
+  'whatsappLogs',
+  'doctorAvailability',
+];
+
+export const CURRENT_DB_SCHEMA_VERSION = 11;
+
 export function normalizeDbShape(db: HmsDatabase): HmsDatabase {
-  if (!Array.isArray(db.nursingNotes)) db.nursingNotes = [];
-  if (!Array.isArray(db.nursingTasks)) db.nursingTasks = [];
-  if (!Array.isArray(db.whatsappLogs)) db.whatsappLogs = [];
-  if (!Array.isArray(db.doctorAvailability)) db.doctorAvailability = [];
-  if (!Array.isArray(db.ipdAdmissions)) db.ipdAdmissions = [];
-  if (!Array.isArray(db.beds)) db.beds = [];
-  if (!Array.isArray(db.marSchedules)) db.marSchedules = [];
-  if (!Array.isArray(db.marAdminRecords)) db.marAdminRecords = [];
-  if (!Array.isArray(db.sbarHandovers)) db.sbarHandovers = [];
-  if (!Array.isArray(db.ipdVitalsIo)) db.ipdVitalsIo = [];
-  if (!Array.isArray(db.nursingCarePlans)) db.nursingCarePlans = [];
-  if (!Array.isArray(db.nursingRiskAssessments)) db.nursingRiskAssessments = [];
-  if (!Array.isArray(db.dischargeClearances)) db.dischargeClearances = [];
-  if (!Array.isArray(db.bedTransfers)) db.bedTransfers = [];
+  const rec = db as unknown as Record<string, unknown>;
+  for (const key of REQUIRED_ARRAY_COLLECTIONS) {
+    if (!Array.isArray(rec[key as string])) {
+      rec[key as string] = [];
+    }
+  }
+  if (typeof db.auditSequence !== 'number' || !Number.isFinite(db.auditSequence)) {
+    db.auditSequence = db.auditEvents.length;
+  }
+
+  // Migrate legacy patient records safely without deleting or inventing clinical facts
+  for (const p of db.patients) {
+    if (!p || typeof p !== 'object') continue;
+    if (!Array.isArray(p.allergies)) {
+      p.allergies = [];
+      if (!p.allergyStatus) {
+        p.allergyStatus = 'unverified';
+      }
+    } else {
+      p.allergies = p.allergies.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+      if (p.allergies.length > 0) {
+        p.allergyStatus = 'recorded';
+      }
+    }
+    if (!Array.isArray(p.alerts)) {
+      p.alerts = [];
+    } else {
+      p.alerts = p.alerts.filter((item): item is string => typeof item === 'string');
+    }
+  }
+
+  // Migrate legacy diet orders safely
+  for (const o of db.dietOrders) {
+    if (!o || typeof o !== 'object') continue;
+    if (!Array.isArray(o.mealItems)) {
+      o.mealItems = [];
+    } else {
+      o.mealItems = o.mealItems.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+    }
+    if (typeof o.createdAt !== 'string') {
+      o.createdAt = typeof o.updatedAt === 'string' ? o.updatedAt : '';
+    }
+    if (typeof o.isNpo !== 'boolean') {
+      o.isNpo = o.dietType === 'NPO';
+    }
+    if (typeof o.billableMeal !== 'boolean') {
+      o.billableMeal = false;
+    }
+    if (typeof o.mealChargePaise !== 'number' || !Number.isFinite(o.mealChargePaise)) {
+      o.mealChargePaise = 0;
+    }
+  }
+
   return db;
 }
 
@@ -411,14 +588,26 @@ export function getDb(): HmsDatabase {
   const storage = getStorageAdapter();
   const raw = storage.getItem(DB_STORAGE_KEY);
   if (raw) {
+    let parsed: HmsDatabase | null = null;
     try {
-      const parsed = JSON.parse(raw) as HmsDatabase;
-      if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
-        cachedDb = normalizeDbShape(parsed);
-        return cachedDb;
-      }
+      parsed = JSON.parse(raw) as HmsDatabase;
     } catch {
-      // Fall back to fresh seed if corrupted
+      parsed = null;
+    }
+    if (parsed && typeof parsed === 'object' && Array.isArray(parsed.tenants)) {
+      try {
+        const migrated = normalizeDbShape(parsed);
+        if (typeof migrated.schemaVersion !== 'number' || migrated.schemaVersion < CURRENT_DB_SCHEMA_VERSION) {
+          migrated.schemaVersion = CURRENT_DB_SCHEMA_VERSION;
+        }
+        cachedDb = migrated;
+        return cachedDb;
+      } catch (err) {
+        // Preserve the original stored data instead of wiping localStorage on migration error
+        throw new Error(
+          `Database migration failed; original data preserved. ${err instanceof Error ? err.message : 'Unknown error'}`
+        );
+      }
     }
   }
   cachedDb = normalizeDbShape(buildSeedDatabase());
@@ -427,12 +616,12 @@ export function getDb(): HmsDatabase {
 }
 
 export function persistDb(db: HmsDatabase): void {
-  cachedDb = db;
-  getStorageAdapter().setItem(DB_STORAGE_KEY, JSON.stringify(db));
+  cachedDb = normalizeDbShape(db);
+  getStorageAdapter().setItem(DB_STORAGE_KEY, JSON.stringify(cachedDb));
   broadcastOpdSync();
   notifyDbListeners();
   if (cloudSyncHook) {
-    cloudSyncHook(db);
+    cloudSyncHook(cachedDb);
   }
 }
 

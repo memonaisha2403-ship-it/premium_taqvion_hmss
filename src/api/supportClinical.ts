@@ -24,7 +24,7 @@ import type {
   TherapeuticDietType,
   TransfusionReaction,
 } from '../types/support';
-import { allocateNumber, generateId, getDb, persistDb, type HmsDatabase } from './store';
+import { allocateNumber, generateId, getDb, normalizeDbShape, persistDb, type HmsDatabase } from './store';
 import { assertTenantScope, filterTenantRecords, recordAudit, requirePermission } from './guard';
 import {
   BLOOD_UNIT_TRANSITIONS,
@@ -847,14 +847,25 @@ export const cssdApi = {
   },
 };
 
+const DIET_ORDER_TRANSITIONS: Record<DietOrderStatus, DietOrderStatus[]> = {
+  ordered: ['ticket_generated', 'cancelled'],
+  ticket_generated: ['preparing', 'dispatched', 'delivered', 'cancelled'],
+  preparing: ['dispatched', 'delivered', 'cancelled'],
+  dispatched: ['delivered'],
+  delivered: [],
+  cancelled: [],
+};
+
 export const dietaryApi = {
   getWorkspace(session: SessionContext) {
-    const db = getDb();
+    const db = normalizeDbShape(getDb());
     requirePermission(db, session, 'dietary.view', 'dietary');
     const orders = filterTenantRecords(session, db.dietOrders)
-      .filter((o) => o.branchId === session.branchId)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    const activeAdmissions = filterTenantRecords(session, db.ipdAdmissions).filter((a) => a.status !== 'discharged');
+      .filter((o) => o && (!session.branchId || o.branchId === session.branchId))
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    const activeAdmissions = filterTenantRecords(session, db.ipdAdmissions).filter(
+      (a) => a && a.status !== 'discharged' && (!session.branchId || a.branchId === session.branchId)
+    );
     return { orders, activeAdmissions };
   },
 
@@ -873,15 +884,33 @@ export const dietaryApi = {
       mealChargePaise?: number;
     }
   ): DietOrder {
-    const db = getDb();
+    const db = normalizeDbShape(getDb());
     requirePermission(db, session, 'dietary.create', 'dietary');
+    if (!input.patientId || !input.patientId.trim()) {
+      throw new ValidationError('Please select a patient for the diet order.');
+    }
     const patient = db.patients.find((p) => p.id === input.patientId && p.deletedAt === null);
     if (!patient) throw new NotFoundError('Patient not found.');
     assertTenantScope(db, session, patient.tenantId, 'patients', patient.id);
 
     const isNpo = input.dietType === 'NPO';
+    const cleanedItems = Array.isArray(input.mealItems)
+      ? input.mealItems.map((s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean)
+      : [];
+    if (!isNpo && cleanedItems.length === 0) {
+      throw new ValidationError('Enter at least one meal item for a non-NPO diet order.');
+    }
+
+    const admission = input.admissionId
+      ? db.ipdAdmissions.find((a) => a.id === input.admissionId && a.deletedAt === null)
+      : undefined;
+    if (admission) {
+      assertTenantScope(db, session, admission.tenantId, 'ipd', admission.id);
+    }
+
     const ts = nowISO();
     const seq = db.dietOrders.filter((o) => o.tenantId === session.tenantId).length + 1;
+    const billableMeal = !isNpo && Boolean(input.billableMeal);
     const order: DietOrder = {
       id: generateId('diet'),
       tenantId: session.tenantId,
@@ -891,17 +920,17 @@ export const dietaryApi = {
       patientId: patient.id,
       patientName: patient.fullName,
       patientUhid: patient.uhid,
-      admissionId: input.admissionId,
-      wardBed: input.wardBed.trim() || 'Ward Bed',
+      admissionId: admission?.id,
+      wardBed: input.wardBed.trim() || admission?.bedCode || 'Ward Bed',
       dietType: input.dietType,
       isNpo,
       mealSlot: input.mealSlot,
-      mealItems: isNpo ? ['NPO — Nil Per Oral'] : input.mealItems,
+      mealItems: isNpo ? ['NPO — Nil Per Oral'] : cleanedItems,
       calorieTarget: input.calorieTarget,
-      specialInstructions: input.specialInstructions?.trim(),
+      specialInstructions: input.specialInstructions?.trim() || undefined,
       status: 'ordered',
-      billableMeal: Boolean(input.billableMeal),
-      mealChargePaise: input.billableMeal ? Math.max(0, input.mealChargePaise ?? 25000) : 0,
+      billableMeal,
+      mealChargePaise: billableMeal ? Math.max(0, input.mealChargePaise ?? 25000) : 0,
       createdAt: ts,
       createdBy: session.userId,
       updatedAt: ts,
@@ -910,12 +939,18 @@ export const dietaryApi = {
       deletedAt: null,
     };
     db.dietOrders.unshift(order);
+    recordAudit(db, session, {
+      action: 'create',
+      resource: 'dietary',
+      recordId: order.id,
+      summary: `Created ${order.dietType} diet order ${order.orderNumber} (${order.mealSlot}) for ${patient.uhid}`,
+    });
     persistDb(db);
     return order;
   },
 
   generateKitchenTicket(session: SessionContext, orderId: string): DietOrder {
-    const db = getDb();
+    const db = normalizeDbShape(getDb());
     requirePermission(db, session, 'dietary.update', 'dietary');
     const order = db.dietOrders.find((o) => o.id === orderId && o.deletedAt === null);
     if (!order) throw new NotFoundError('Diet order not found.');
@@ -940,20 +975,34 @@ export const dietaryApi = {
       );
     }
 
-    // Check 2: Food / ingredient allergy conflict
-    const patient = db.patients.find((p) => p.id === order.patientId);
+    // Check 2: Food / ingredient allergy conflict (recorded patient + EMR allergies)
+    const patient = db.patients.find((p) => p.id === order.patientId && p.deletedAt === null);
+    const patientAllergies = Array.isArray(patient?.allergies) ? patient.allergies : [];
     const emrAllergies = db.allergies
-      .filter((a) => a.patientId === order.patientId && a.status === 'active' && a.deletedAt === null)
+      .filter(
+        (a) =>
+          a.tenantId === session.tenantId &&
+          a.patientId === order.patientId &&
+          a.status === 'active' &&
+          a.deletedAt === null
+      )
       .map((a) => a.substance);
-    const allAllergens = [...(patient?.allergies ?? []), ...emrAllergies]
+    const allAllergens = [...patientAllergies, ...emrAllergies]
+      .filter((x): x is string => typeof x === 'string')
       .map((x) => x.trim().toLowerCase())
       .filter(Boolean);
 
+    const safeMealItems = Array.isArray(order.mealItems) ? order.mealItems : [];
     const conflicts: string[] = [];
-    for (const item of order.mealItems) {
+    for (const item of safeMealItems) {
+      if (typeof item !== 'string') continue;
       const lower = item.toLowerCase();
       for (const allergen of allAllergens) {
-        if (lower.includes(allergen) || (allergen.includes('dairy') && lower.includes('milk')) || (allergen.includes('nut') && lower.includes('peanut'))) {
+        if (
+          lower.includes(allergen) ||
+          (allergen.includes('dairy') && lower.includes('milk')) ||
+          (allergen.includes('nut') && lower.includes('peanut'))
+        ) {
           conflicts.push(`"${item}" conflicts with recorded allergy "${allergen}"`);
         }
       }
@@ -967,6 +1016,7 @@ export const dietaryApi = {
     order.ticketGeneratedAt = ts;
     order.status = 'ticket_generated';
     order.updatedAt = ts;
+    order.updatedBy = session.userId;
     order.version += 1;
 
     if (order.billableMeal && order.mealChargePaise > 0) {
@@ -982,12 +1032,18 @@ export const dietaryApi = {
       order.chargeId = chg.id;
     }
 
+    recordAudit(db, session, {
+      action: 'update',
+      resource: 'dietary',
+      recordId: order.id,
+      summary: `Generated KOT ${order.kitchenTicketNumber} for diet order ${order.orderNumber} (${order.patientUhid})`,
+    });
     persistDb(db);
     return order;
   },
 
   advanceStatus(session: SessionContext, orderId: string, nextStatus: DietOrderStatus): DietOrder {
-    const db = getDb();
+    const db = normalizeDbShape(getDb());
     requirePermission(db, session, 'dietary.update', 'dietary');
     const order = db.dietOrders.find((o) => o.id === orderId && o.deletedAt === null);
     if (!order) throw new NotFoundError('Diet order not found.');
@@ -997,6 +1053,7 @@ export const dietaryApi = {
       return this.generateKitchenTicket(session, orderId);
     }
 
+    assertTransition('Diet Order', DIET_ORDER_TRANSITIONS, order.status, nextStatus);
     const ts = nowISO();
     order.status = nextStatus;
     if (nextStatus === 'delivered') {
@@ -1004,7 +1061,14 @@ export const dietaryApi = {
       order.deliveredByName = session.userName;
     }
     order.updatedAt = ts;
+    order.updatedBy = session.userId;
     order.version += 1;
+    recordAudit(db, session, {
+      action: 'update',
+      resource: 'dietary',
+      recordId: order.id,
+      summary: `Diet order ${order.orderNumber} transitioned to ${nextStatus}`,
+    });
     persistDb(db);
     return order;
   },

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useLocation } from 'react-router-dom';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import { useIdleTimeout } from '../../hooks/useIdleTimeout';
@@ -11,8 +12,10 @@ import { OfflineIndicator } from './OfflineIndicator';
 import { ErrorBoundary } from './ErrorBoundary';
 
 export function AppShell({ children }: { children: ReactNode }) {
+  const location = useLocation();
   const { session, logout } = useAuthStore();
   const pushToast = useToastStore((s) => s.push);
+  const routeKey = `${location.pathname}:${session?.tenantId ?? ''}:${session?.branchId ?? ''}`;
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [syncRenderTick, setSyncRenderTick] = useState(0);
   const [remoteRefreshKey, setRemoteRefreshKey] = useState(0);
@@ -101,8 +104,8 @@ export function AppShell({ children }: { children: ReactNode }) {
           data-sync-tick={syncRenderTick}
           className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto outline-none"
         >
-          <ErrorBoundary>
-            <div key={remoteRefreshKey}>{children}</div>
+          <ErrorBoundary resetKey={routeKey}>
+            <div key={`${routeKey}:${remoteRefreshKey}`}>{children}</div>
           </ErrorBoundary>
         </main>
       </div>

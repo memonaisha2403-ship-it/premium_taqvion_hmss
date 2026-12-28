@@ -75,12 +75,17 @@ export function PatientBanner({ patient, isBreakGlass }: PatientBannerProps) {
 
       <div className="flex flex-wrap items-center gap-2">
         {isBreakGlass && <StatusChip tone="amber" label="Break-Glass Session" />}
-        {patient.allergies.length > 0 ? (
-          <StatusChip tone="red" label={`Allergy: ${patient.allergies.join(', ')}`} />
-        ) : (
-          <StatusChip tone="green" label="No Known Allergies" />
-        )}
-        {patient.alerts.length > 0 && (
+        {(() => {
+          const allergyList = Array.isArray(patient.allergies) ? patient.allergies : [];
+          if (allergyList.length > 0) {
+            return <StatusChip tone="red" label={`Allergy: ${allergyList.join(', ')}`} />;
+          }
+          if (patient.allergyStatus === 'unverified') {
+            return <StatusChip tone="amber" label="Allergy Info Unverified" />;
+          }
+          return <StatusChip tone="green" label="No Known Allergies" />;
+        })()}
+        {Array.isArray(patient.alerts) && patient.alerts.length > 0 && (
           <span className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800">
             <AlertTriangle className="h-3.5 w-3.5" />
             {patient.alerts[0]}
