@@ -13,8 +13,20 @@ function lazyNamed<T extends Record<string, ComponentType<any>>, K extends keyof
   key: K
 ) {
   return lazy(async () => {
-    const mod = await loader();
-    return { default: mod[key] as ComponentType<Record<string, never>> };
+    try {
+      const mod = await loader();
+      return { default: mod[key] as ComponentType<Record<string, never>> };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      const isFetchFailure =
+        msg.includes('Failed to fetch dynamically imported module') ||
+        msg.includes('Importing a module script failed') ||
+        msg.includes('error loading dynamically imported module');
+      if (!isFetchFailure) throw err;
+      await new Promise((resolve) => window.setTimeout(resolve, 250));
+      const mod = await loader();
+      return { default: mod[key] as ComponentType<Record<string, never>> };
+    }
   });
 }
 

@@ -342,9 +342,13 @@ export function DigitalWaitingRoomPage() {
         <div className="flex items-center gap-3.5 min-w-0">
           <HospitalBrandMark size="md" showName={false} />
           <div className="min-w-0">
-            <h1 className="text-xl font-bold text-[#020B2D] truncate">Digital Waiting Room</h1>
+            <h1 className="text-xl font-bold text-[#020B2D] truncate">
+              {isPatientRole ? 'My Appointment Status' : 'Digital Waiting Room'}
+            </h1>
             <p className="text-xs text-slate-600">
-              Live reception queue, doctor availability &amp; teleconsultation waiting area · Auto-refreshes every 15s
+              {isPatientRole
+                ? 'Your live queue position, estimated wait time & consultation status · Auto-refreshes every 15s'
+                : 'Live reception queue, doctor availability & teleconsultation waiting area · Auto-refreshes every 15s'}
             </p>
           </div>
         </div>
@@ -418,25 +422,27 @@ export function DigitalWaitingRoomPage() {
         </div>
       )}
 
-      {/* KPI Summary Strip */}
-      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
-        {[
-          { label: 'Total Queue', value: overview.summary.total, accent: 'text-[#020B2D]' },
-          { label: 'Waiting', value: overview.summary.waiting, accent: 'text-amber-700' },
-          { label: 'Checked-In', value: overview.summary.checkedIn, accent: 'text-cyan-700' },
-          { label: 'In Consultation', value: overview.summary.inConsultation, accent: 'text-blue-700' },
-          { label: 'Completed', value: overview.summary.completed, accent: 'text-emerald-700' },
-          { label: 'Online Video', value: overview.summary.online, accent: 'text-[#020B2D]' },
-        ].map((k) => (
-          <div key={k.label} className="rounded-xl border border-slate-200 bg-white p-3.5">
-            <div className="text-[11px] font-medium text-slate-500">{k.label}</div>
-            <div className={`mt-1 text-2xl font-bold tabular-nums ${k.accent}`}>{k.value}</div>
-          </div>
-        ))}
-      </div>
+      {/* KPI Summary Strip (Staff only — never show hospital-wide queue stats to patients) */}
+      {!isPatientRole && (
+        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
+          {[
+            { label: 'Total Queue', value: overview.summary.total, accent: 'text-[#020B2D]' },
+            { label: 'Waiting', value: overview.summary.waiting, accent: 'text-amber-700' },
+            { label: 'Checked-In', value: overview.summary.checkedIn, accent: 'text-cyan-700' },
+            { label: 'In Consultation', value: overview.summary.inConsultation, accent: 'text-blue-700' },
+            { label: 'Completed', value: overview.summary.completed, accent: 'text-emerald-700' },
+            { label: 'Online Video', value: overview.summary.online, accent: 'text-[#020B2D]' },
+          ].map((k) => (
+            <div key={k.label} className="rounded-xl border border-slate-200 bg-white p-3.5">
+              <div className="text-[11px] font-medium text-slate-500">{k.label}</div>
+              <div className={`mt-1 text-2xl font-bold tabular-nums ${k.accent}`}>{k.value}</div>
+            </div>
+          ))}
+        </div>
+      )}
 
-      {/* Doctor Availability Strip (Visible in Receptionist & Patient Views) */}
-      {overview.doctors.length > 0 && viewMode !== 'doctor' && (
+      {/* Doctor Availability Strip (Visible in Receptionist view only) */}
+      {!isPatientRole && overview.doctors.length > 0 && viewMode !== 'doctor' && (
         <section className="space-y-2.5">
           <h2 className="text-sm font-bold text-[#020B2D]">Doctor Availability &amp; Current Token</h2>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">

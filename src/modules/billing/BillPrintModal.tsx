@@ -1,7 +1,9 @@
-import { api } from '../../api';
+import { api, getDb } from '../../api';
 import { useAuthStore } from '../../store/useAuthStore';
 import type { BillingDocument, CreditNote, PaymentRecord } from '../../types/billing';
 import { formatINR, formatISTDateTime } from '../../utils/format';
+import { buildBillWhatsAppMessage } from '../../utils/whatsappLink';
+import { WhatsAppShareButton } from '../../components/common/WhatsAppShareButton';
 import { PrintPreview } from '../../components/ui';
 
 interface BillPrintModalProps {
@@ -72,6 +74,8 @@ export function BillPrintModal({
   if (!bill) return null;
 
   const billPayments = payments.filter((p) => p.billId === bill.id);
+  const patientRecord = api.patients.search(session, bill.patientUhid).find((p) => p.id === bill.patientId);
+  const hospitalRecord = getDb().hospitals.find((h) => h.id === bill.hospitalId && h.deletedAt === null);
 
   return (
     <PrintPreview
@@ -81,6 +85,26 @@ export function BillPrintModal({
       letterhead={letterhead}
     >
       <div className="space-y-4 text-xs">
+        <div className="no-print flex flex-wrap items-center justify-end gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+          <WhatsAppShareButton
+            variant="primary"
+            size="sm"
+            phone={patientRecord?.mobile}
+            label="Send Bill via WhatsApp"
+            message={buildBillWhatsAppMessage({
+              hospitalName: hospitalRecord?.name || letterhead?.headerTitle,
+              hospitalPhone: hospitalRecord?.phone,
+              patientName: bill.patientName,
+              patientUhid: bill.patientUhid,
+              billNumber: bill.billNumber,
+              billedDate: bill.billedAt.slice(0, 10),
+              netPayableFormatted: formatINR(bill.netPayablePaise),
+              paidFormatted: formatINR(bill.paidPaise),
+              balanceDueFormatted: formatINR(bill.balanceDuePaise),
+              statusLabel: bill.status.replace(/_/g, ' ').toUpperCase(),
+            })}
+          />
+        </div>
         <div className="flex items-start justify-between border-b border-slate-200 pb-3">
           <div>
             <div className="text-base font-bold text-[#020B2D]">

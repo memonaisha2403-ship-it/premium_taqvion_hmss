@@ -319,3 +319,164 @@ export function buildAppointmentWhatsAppMessage(input: {
   });
   return lines.join('\n').trim();
 }
+
+export function buildBillWhatsAppMessage(input: {
+  hospitalName?: string;
+  hospitalPhone?: string;
+  patientName: string;
+  patientUhid?: string;
+  billNumber: string;
+  billedDate?: string;
+  netPayableFormatted: string;
+  paidFormatted: string;
+  balanceDueFormatted: string;
+  statusLabel: string;
+  portalHint?: string;
+  language?: SupportedMessageLang;
+}): string {
+  const hosp = (input.hospitalName || 'TAQVION Care Hospital').trim();
+  const lang = input.language || 'en';
+  const dateText = input.billedDate ? formatDateForMessage(input.billedDate) : '';
+
+  if (lang === 'hi') {
+    return [
+      `*${hosp}*`,
+      '',
+      `प्रिय ${input.patientName},`,
+      '',
+      `आपका अस्पताल बिल विवरण नीचे दिया गया है:`,
+      `बिल नंबर: ${input.billNumber}`,
+      dateText ? `तारीख: ${dateText}` : '',
+      input.patientUhid ? `रोगी आईडी: ${input.patientUhid}` : '',
+      `कुल राशि: ${input.netPayableFormatted}`,
+      `भुगतान प्राप्त: ${input.paidFormatted}`,
+      `बकाया राशि: ${input.balanceDueFormatted}`,
+      `स्थिति: ${input.statusLabel}`,
+      '',
+      input.portalHint || 'बिल देखने या अस्पताल QR से भुगतान करने के लिए अपने रोगी पोर्टल में लॉगिन करें।',
+      input.hospitalPhone ? `सहायता: ${input.hospitalPhone}` : '',
+      '',
+      `सादर, ${hosp}`,
+    ].filter(Boolean).join('\n').trim();
+  }
+
+  if (lang === 'gu') {
+    return [
+      `*${hosp}*`,
+      '',
+      `પ્રિય ${input.patientName},`,
+      '',
+      `તમારા હોસ્પિટલ બિલની વિગત નીચે મુજબ છે:`,
+      `બિલ નંબર: ${input.billNumber}`,
+      dateText ? `તારીખ: ${dateText}` : '',
+      input.patientUhid ? `દર્દી આઈડી: ${input.patientUhid}` : '',
+      `કુલ રકમ: ${input.netPayableFormatted}`,
+      `ચૂકવેલ રકમ: ${input.paidFormatted}`,
+      `બાકી રકમ: ${input.balanceDueFormatted}`,
+      `સ્થિતિ: ${input.statusLabel}`,
+      '',
+      input.portalHint || 'બિલ જોવા અથવા હોસ્પિટલ QR થી ચૂકવણી કરવા દર્દી પોર્ટલમાં લૉગિન કરો.',
+      input.hospitalPhone ? `સહાય: ${input.hospitalPhone}` : '',
+      '',
+      `આભાર, ${hosp}`,
+    ].filter(Boolean).join('\n').trim();
+  }
+
+  return [
+    `*${hosp}*`,
+    '',
+    `Hello ${input.patientName},`,
+    '',
+    `Here are your hospital bill details:`,
+    `Bill Number: ${input.billNumber}`,
+    dateText ? `Date: ${dateText}` : '',
+    input.patientUhid ? `Patient ID: ${input.patientUhid}` : '',
+    `Total Amount: ${input.netPayableFormatted}`,
+    `Amount Paid: ${input.paidFormatted}`,
+    `Balance Due: ${input.balanceDueFormatted}`,
+    `Status: ${input.statusLabel}`,
+    '',
+    input.portalHint || 'Please sign in to your Patient Portal to view your invoice or pay via the hospital QR code.',
+    input.hospitalPhone ? `Billing Help: ${input.hospitalPhone}` : '',
+    '',
+    `Thank you,`,
+    hosp,
+  ].filter(Boolean).join('\n').trim();
+}
+
+export function buildPrescriptionWhatsAppMessage(input: {
+  hospitalName?: string;
+  hospitalPhone?: string;
+  patientName: string;
+  doctorName: string;
+  rxNumber: string;
+  prescribedDate?: string;
+  followUpDate?: string;
+  verificationUrl?: string;
+  language?: SupportedMessageLang;
+}): string {
+  const hosp = (input.hospitalName || 'TAQVION Care Hospital').trim();
+  const doc = formatDoctorDisplayName(input.doctorName);
+  const lang = input.language || 'en';
+  const dateText = input.prescribedDate ? formatDateForMessage(input.prescribedDate) : '';
+  const followText = input.followUpDate ? formatDateForMessage(input.followUpDate) : '';
+
+  if (lang === 'hi') {
+    return [
+      `*${hosp}*`,
+      '',
+      `प्रिय ${input.patientName},`,
+      '',
+      `आपका हस्ताक्षरित ई-प्रिस्क्रिप्शन तैयार है।`,
+      `पर्चा नंबर: ${input.rxNumber}`,
+      `डॉक्टर: ${doc}`,
+      dateText ? `तारीख: ${dateText}` : '',
+      followText ? `अगली फॉलो-अप तिथि: ${followText}` : '',
+      input.verificationUrl ? `सत्यापन लिंक: ${input.verificationUrl}` : '',
+      '',
+      'कृपया पूरा पर्चा देखने और डाउनलोड करने के लिए अपने रोगी पोर्टल में लॉगिन करें।',
+      input.hospitalPhone ? `संपर्क: ${input.hospitalPhone}` : '',
+      '',
+      `सादर, ${hosp}`,
+    ].filter(Boolean).join('\n').trim();
+  }
+
+  if (lang === 'gu') {
+    return [
+      `*${hosp}*`,
+      '',
+      `પ્રિય ${input.patientName},`,
+      '',
+      `તમારું સહી થયેલ ઈ-પ્રિસ્ક્રિપ્શન તૈયાર છે.`,
+      `પ્રિસ્ક્રિપ્શન નંબર: ${input.rxNumber}`,
+      `ડોક્ટર: ${doc}`,
+      dateText ? `તારીખ: ${dateText}` : '',
+      followText ? `ફોલો-અપ તારીખ: ${followText}` : '',
+      input.verificationUrl ? `ચકાસણી લિંક: ${input.verificationUrl}` : '',
+      '',
+      'સંપૂર્ણ પ્રિસ્ક્રિપ્શન જોવા અને ડાઉનલોડ કરવા માટે તમારા દર્દી પોર્ટલમાં લૉગિન કરો.',
+      input.hospitalPhone ? `સંપર્ક: ${input.hospitalPhone}` : '',
+      '',
+      `આભાર, ${hosp}`,
+    ].filter(Boolean).join('\n').trim();
+  }
+
+  return [
+    `*${hosp}*`,
+    '',
+    `Hello ${input.patientName},`,
+    '',
+    `Your signed prescription from ${hosp} is ready.`,
+    `Prescription No: ${input.rxNumber}`,
+    `Doctor: ${doc}`,
+    dateText ? `Date: ${dateText}` : '',
+    followText ? `Follow-up Date: ${followText}` : '',
+    input.verificationUrl ? `Verify Prescription: ${input.verificationUrl}` : '',
+    '',
+    'For your privacy, full medicine details are available inside your Patient Portal.',
+    input.hospitalPhone ? `Reception: ${input.hospitalPhone}` : '',
+    '',
+    `Thank you,`,
+    hosp,
+  ].filter(Boolean).join('\n').trim();
+}

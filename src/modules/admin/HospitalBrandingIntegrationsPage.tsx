@@ -34,7 +34,7 @@ import {
 } from '../../utils/whatsappLink';
 import { Button, EmptyState, Input, Select, StatusChip } from '../../components/ui';
 import { DoctorMeetingLinksManager } from '../../components/telemedicine/DoctorMeetingLinksManager';
-import { HospitalPaymentQrSettingsPanel } from '../../components/billing/HospitalPaymentQrSettingsPanel';
+import { HospitalPaymentQrSettings } from '../../components/billing/HospitalPaymentQrSettings';
 
 type SettingsTab = 'branding' | 'payment_qr' | 'whatsapp' | 'google' | 'doctor_links';
 
@@ -554,7 +554,7 @@ export function HospitalBrandingIntegrationsPage() {
       <div className="inline-flex flex-wrap rounded-xl border border-slate-200 bg-white p-1 gap-1">
         {[
           { id: 'branding' as SettingsTab, label: 'Logo & Branding', icon: Building2 },
-          { id: 'payment_qr' as SettingsTab, label: 'Hospital UPI QR', icon: QrCode },
+          { id: 'payment_qr' as SettingsTab, label: 'Billing & Payment QR', icon: QrCode },
           { id: 'whatsapp' as SettingsTab, label: 'WhatsApp Sharing & Telemedicine', icon: MessageSquare },
           { id: 'google' as SettingsTab, label: 'Telemedicine & Video Settings', icon: Video },
           { id: 'doctor_links' as SettingsTab, label: 'Doctor Meeting Links', icon: ShieldCheck },
@@ -1404,21 +1404,6 @@ export function HospitalBrandingIntegrationsPage() {
         </div>
       )}
 
-      {/* HOSPITAL UPI QR PAYMENT TAB */}
-      {tab === 'payment_qr' && (
-        <HospitalPaymentQrSettingsPanel
-          hospitalId={hospital.id}
-          hospitalName={hospital.name}
-          canEdit={
-            can('hospitals.update') ||
-            can('billing.approve') ||
-            session?.activeRoleCode === 'hospital_owner' ||
-            session?.activeRoleCode === 'hospital_admin' ||
-            Boolean(session?.isSuperAdmin)
-          }
-        />
-      )}
-
       {/* DOCTOR-WISE GOOGLE MEET LINKS TAB */}
       {tab === 'doctor_links' && (
         <DoctorMeetingLinksManager
@@ -1426,6 +1411,15 @@ export function HospitalBrandingIntegrationsPage() {
           hospitalName={hospital.name}
           contextLabel="Hospital Admin → Telemedicine Settings → Doctor Meeting Links"
           onUpdated={loadIntegrations}
+        />
+      )}
+
+      {/* HOSPITAL-SPECIFIC PAYMENT QR TAB */}
+      {tab === 'payment_qr' && (
+        <HospitalPaymentQrSettings
+          hospitalId={hospital.id}
+          hospitalName={hospital.name}
+          canEdit={canEditBranding}
         />
       )}
     </div>

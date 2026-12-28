@@ -1,17 +1,21 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   CalendarPlus,
-  Clock,
+  CheckCircle2,
   Copy,
   CreditCard,
   ExternalLink,
   FileCheck2,
   HeartHandshake,
+  HelpCircle,
+  ImageOff,
   MessageSquarePlus,
+  Phone,
   Pill,
+  Printer,
   QrCode,
-  Search,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
@@ -22,6 +26,7 @@ import {
   WifiOff,
   XCircle,
 } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import { api } from '../../api';
 import { pullServerSnapshot } from '../../api/cloudSync';
 import { doctorMeetingLinksClient } from '../../api/doctorMeetingLinksClient';
@@ -31,16 +36,15 @@ import { DPDP_STANDALONE_NOTICES } from '../../api/seedStep10';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import type { LanguageCode } from '../../types/auth';
-import type { PaymentQrSubmission } from '../../types/billing';
 import type { DpdpRequestType } from '../../types/compliance';
 import type { ConsentType } from '../../types/patient';
+import type { ManualPaymentSubmission, PatientPaymentQrPublic } from '../../types/paymentQr';
 import { formatINR, formatISTDateTime } from '../../utils/format';
 import { normalizeGoogleMeetHref } from '../../utils/whatsappLink';
 import { Button, ErrorState, Input, Modal, Select, StatusChip, Textarea } from '../../components/ui';
 import { HospitalBrandMark } from '../../components/common/HospitalBrandMark';
 import { PWAInstallButton } from '../../components/layout/PWAInstallButton';
 import { OfflineIndicator } from '../../components/layout/OfflineIndicator';
-import { PayHospitalQrModal } from '../../components/billing/PayHospitalQrModal';
 import { TelemedicineRoomModal } from '../telemedicine/TelemedicineRoomModal';
 
 type PortalTab = 'home' | 'appointments' | 'records' | 'bills' | 'consent';
@@ -63,46 +67,47 @@ const PORTAL_COPY: Record<
 > = {
   en: {
     title: 'Patient & Family Health Portal',
-    home: 'Home',
-    appointments: 'My Appointments',
-    records: 'My Health Records',
-    bills: 'Bills & Payments',
-    consent: 'Privacy & Feedback',
+    home: 'Home & Status',
+    appointments: 'Appointments',
+    records: 'Records & Rx',
+    bills: 'Bills & Pay',
+    consent: 'Profile & Privacy',
     largeText: 'Large Text',
     lowBandwidth: 'Low Bandwidth',
-    queueHeading: 'Today’s Token Status',
-    noQueue: 'You do not have an active visit token today.',
-    releasedNotice: 'For your safety, only verified laboratory reports, final scans, signed prescriptions, and signed discharge summaries are shown here.',
+    queueHeading: 'My Appointment Status',
+    noQueue: 'No active OPD queue token today.',
+    releasedNotice: 'Only hospital-released Lab/Imaging reports and Doctor-signed Prescriptions & Discharge summaries are shown here.',
   },
   hi: {
     title: 'रोगी एवं परिवार स्वास्थ्य पोर्टल',
-    home: 'होम',
-    appointments: 'मेरी अपॉइंटमेंट',
-    records: 'मेरे स्वास्थ्य रिकॉर्ड',
+    home: 'होम और स्थिति',
+    appointments: 'अपॉइंटमेंट',
+    records: 'रिपोर्ट और दवा',
     bills: 'बिल और भुगतान',
-    consent: 'गोपनीयता और राय',
+    consent: 'प्रोफ़ाइल और सहमति',
     largeText: 'बड़ा फ़ॉन्ट',
     lowBandwidth: 'लो-बैंडविड्थ मोड',
-    queueHeading: 'आज का टोकन स्टेटस',
-    noQueue: 'आज आपका कोई सक्रिय टोकन नहीं है।',
-    releasedNotice: 'आपकी सुरक्षा के लिए यहाँ केवल सत्यापित लैब रिपोर्ट, फाइनल स्कैन, हस्ताक्षरित पर्चे और डिस्चार्ज सारांश दिखाए जाते हैं।',
+    queueHeading: 'मेरी अपॉइंटमेंट स्थिति',
+    noQueue: 'आज कोई सक्रिय ओपीडी टोकन नहीं है।',
+    releasedNotice: 'सुरक्षा फ़िल्टर सक्रिय: केवल रिलीज़ की गई रिपोर्ट और हस्ताक्षरित पर्चे ही दिखते हैं।',
   },
   gu: {
     title: 'દર્દી અને પરિવાર આરોગ્ય પોર્ટલ',
-    home: 'હોમ',
-    appointments: 'મારી એપોઇન્ટમેન્ટ',
-    records: 'મારા આરોગ્ય રેકોર્ડ',
+    home: 'હોમ અને સ્થિતિ',
+    appointments: 'એપોઇન્ટમેન્ટ',
+    records: 'રિપોર્ટ અને દવા',
     bills: 'બિલ અને ચુકવણી',
-    consent: 'ગોપનીયતા અને પ્રતિસાદ',
+    consent: 'પ્રોફાઇલ અને સંમતિ',
     largeText: 'મોટા અક્ષર',
     lowBandwidth: 'લો-બેન્ડવિડ્થ મોડ',
-    queueHeading: 'આજનું ટોકન સ્ટેટસ',
-    noQueue: 'આજે તમારો કોઈ સક્રિય ટોકન નથી.',
-    releasedNotice: 'તમારી સુરક્ષા માટે અહીં માત્ર ચકાસાયેલા લેબ રિપોર્ટ, ફાઇનલ સ્કેન, સહી થયેલ પ્રિસ્ક્રિપ્શન અને ડિસ્ચાર્જ સારાંશ જ દેખાય છે.',
+    queueHeading: 'મારી એપોઇન્ટમેન્ટ સ્થિતિ',
+    noQueue: 'આજે કોઈ સક્રિય ઓપીડી ટોકન નથી.',
+    releasedNotice: 'સુરક્ષા ફિલ્ટર સક્રિય: માત્ર રિલીઝ થયેલા રિપોર્ટ્સ અને સહી થયેલ પ્રિસ્ક્રિપ્શન જ દેખાય છે.',
   },
 };
 
 export function PatientPortalPage() {
+  const navigate = useNavigate();
   const { session, setLanguage } = useAuthStore();
   const pushToast = useToastStore((s) => s.push);
 
@@ -118,23 +123,17 @@ export function PatientPortalPage() {
   const [complaint, setComplaint] = useState('');
   const [activeTeleRoomId, setActiveTeleRoomId] = useState<string | null>(null);
 
-  // Hospital UPI QR Payment Modal (no demo simulation)
-  const [qrPayTarget, setQrPayTarget] = useState<{
-    targetType: 'bill' | 'teleconsult';
-    billId?: string;
-    billNumber?: string;
-    teleconsultId?: string;
-    appointmentId?: string;
-    serviceDescription: string;
-    totalPaise: number;
-    paidPaise: number;
-    outstandingPaise: number;
-  } | null>(null);
-  const [qrSubmissions, setQrSubmissions] = useState<PaymentQrSubmission[]>([]);
-
-  // My Health Records filters
-  const [recordSearch, setRecordSearch] = useState('');
-  const [recordTypeFilter, setRecordTypeFilter] = useState<'all' | 'lab' | 'rad' | 'rx' | 'discharge'>('all');
+  // Hospital QR Payment Modal & Submissions
+  const [payBillId, setPayBillId] = useState<string | null>(null);
+  const [payAmountInr, setPayAmountInr] = useState('');
+  const [payMethod, setPayMethod] = useState<'upi_qr' | 'bank_transfer'>('upi_qr');
+  const [payUtr, setPayUtr] = useState('');
+  const [payProofNote, setPayProofNote] = useState('');
+  const [paySubmitting, setPaySubmitting] = useState(false);
+  const [hospitalQr, setHospitalQr] = useState<PatientPaymentQrPublic | null>(null);
+  const [qrLoading, setQrLoading] = useState(false);
+  const [mySubmissions, setMySubmissions] = useState<ManualPaymentSubmission[]>([]);
+  const [recordFilter, setRecordFilter] = useState<'all' | 'lab' | 'imaging' | 'rx' | 'discharge'>('all');
 
   // Consent revoke modal
   const [revokeConsentId, setRevokeConsentId] = useState<string | null>(null);
@@ -184,10 +183,30 @@ export function PatientPortalPage() {
 
   useEffect(() => {
     if (!session?.hospitalId || !session?.sessionToken) return;
+    let active = true;
+    setQrLoading(true);
+    paymentQrClient
+      .getPatientHospitalQr(session.hospitalId)
+      .then((res) => {
+        if (active) setHospitalQr(res.paymentQr || null);
+      })
+      .catch(() => {
+        if (active) setHospitalQr(null);
+      })
+      .finally(() => {
+        if (active) setQrLoading(false);
+      });
     paymentQrClient
       .listSubmissions(session.hospitalId)
-      .then(setQrSubmissions)
-      .catch(() => setQrSubmissions([]));
+      .then((res) => {
+        if (active) setMySubmissions(res.submissions || []);
+      })
+      .catch(() => {
+        if (active) setMySubmissions([]);
+      });
+    return () => {
+      active = false;
+    };
   }, [session?.hospitalId, session?.sessionToken, tick]);
 
   if (!session) return null;
@@ -331,20 +350,24 @@ export function PatientPortalPage() {
     }
   };
 
-  const handleOpenTeleQrPay = (tc: {
-    id: string;
-    appointmentId: string;
-    doctorName: string;
-    feePaise: number;
-  }) => {
-    setQrPayTarget({
-      targetType: 'teleconsult',
-      teleconsultId: tc.id,
-      appointmentId: tc.appointmentId,
-      serviceDescription: `Video Consultation with ${tc.doctorName}`,
-      totalPaise: tc.feePaise,
-      paidPaise: 0,
-      outstandingPaise: tc.feePaise,
+  const handlePayTeleUpi = (teleconsultId: string) => {
+    const tc = (data.tele?.sessions ?? []).find((s) => s.id === teleconsultId);
+    const linkedBill = tc?.billId ? dash.bills.find((b) => b.id === tc.billId) : dash.bills.find((b) => b.balanceDuePaise > 0);
+    if (linkedBill) {
+      setPayBillId(linkedBill.id);
+      setPayAmountInr((linkedBill.balanceDuePaise / 100).toFixed(2));
+      setPayUtr('');
+      setPayProofNote('');
+      setTab('bills');
+      return;
+    }
+    setTab('bills');
+    pushToast({
+      variant: 'info',
+      title: 'Pay at Bills & Payments',
+      message: tc
+        ? `Scan the hospital QR or contact reception to complete your ${formatINR(tc.feePaise)} consultation fee.`
+        : 'Open Bills & Payments to pay using your hospital QR code.',
     });
   };
 
@@ -368,6 +391,63 @@ export function PatientPortalPage() {
       refresh();
     } catch (err) {
       pushToast({ variant: 'error', title: 'Cancel failed', message: err instanceof Error ? err.message : '' });
+    }
+  };
+
+  const handleSubmitQrPayment = async () => {
+    if (!payBillId) return;
+    const targetBill = dash.bills.find((b) => b.id === payBillId);
+    if (!targetBill) return;
+    const amtPaise = Math.round((Number(payAmountInr) || 0) * 100);
+    if (amtPaise <= 0 || amtPaise > targetBill.balanceDuePaise) {
+      pushToast({
+        variant: 'error',
+        title: 'Invalid payment amount',
+        message: `Enter an amount between ₹1 and ${formatINR(targetBill.balanceDuePaise)}.`,
+      });
+      return;
+    }
+    const cleanUtr = payUtr.trim();
+    if (cleanUtr.length < 6) {
+      pushToast({
+        variant: 'error',
+        title: 'Transaction reference required',
+        message: 'Enter the UTR / reference number shown in your UPI or bank app (minimum 6 characters).',
+      });
+      return;
+    }
+    setPaySubmitting(true);
+    try {
+      await paymentQrClient.submitManualPayment({
+        hospitalId: targetBill.hospitalId,
+        branchId: targetBill.branchId,
+        billId: targetBill.id,
+        billNumber: targetBill.billNumber,
+        patientId: targetBill.patientId,
+        patientName: targetBill.patientName,
+        patientUhid: targetBill.patientUhid,
+        amountPaise: amtPaise,
+        paymentMethod: payMethod,
+        utrReference: cleanUtr,
+        proofNote: payProofNote.trim() || undefined,
+      });
+      setPayBillId(null);
+      setPayUtr('');
+      setPayProofNote('');
+      pushToast({
+        variant: 'success',
+        title: 'Payment reference submitted',
+        message: 'Status is now Payment Verification Pending. Your receipt will appear after hospital billing staff confirms it.',
+      });
+      refresh();
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Submission failed',
+        message: err instanceof Error ? err.message : 'Unable to submit payment reference.',
+      });
+    } finally {
+      setPaySubmitting(false);
     }
   };
 
@@ -584,32 +664,29 @@ export function PatientPortalPage() {
               <p className="text-slate-600">{copy.noQueue}</p>
             )}
             <div className="mt-3 pt-2 border-t border-slate-100 flex justify-end">
-              <Button variant="outline" size="sm" onClick={() => setTab('appointments')}>
-                View My Appointments
+              <Button variant="outline" size="sm" onClick={() => navigate('/waiting-room')}>
+                Open Digital Waiting Room
               </Button>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="grid grid-cols-2 gap-3">
             <div className={cardCls}>
-              <div className="text-slate-500">Verified Health Records</div>
+              <div className="text-slate-500">Released Reports</div>
               <div className="mt-1 text-2xl font-bold tabular-nums text-[#020B2D]">
-                {dash.releasedLabReports.length +
-                  dash.releasedRadReports.length +
-                  dash.signedPrescriptions.length +
-                  dash.signedDischargeSummaries.length}
+                {dash.releasedLabReports.length + dash.releasedRadReports.length}
               </div>
               <Button variant="outline" size="sm" className="mt-2 w-full" onClick={() => setTab('records')}>
-                Open My Health Records
+                View Reports &amp; Rx
               </Button>
             </div>
             <div className={cardCls}>
-              <div className="text-slate-500">Outstanding Balance</div>
+              <div className="text-slate-500">Outstanding Dues</div>
               <div className="mt-1 text-2xl font-bold tabular-nums text-[#020B2D]">
                 {formatINR(dash.bills.reduce((s, b) => s + b.balanceDuePaise, 0))}
               </div>
               <Button variant="primary" size="sm" className="mt-2 w-full" onClick={() => setTab('bills')}>
-                View Bills &amp; Pay
+                Pay via Hospital QR
               </Button>
             </div>
           </div>
@@ -624,6 +701,26 @@ export function PatientPortalPage() {
               {dash.activePatient.guardianName && (
                 <div className="col-span-2">Guardian: <strong>{dash.activePatient.guardianName}</strong></div>
               )}
+            </div>
+          </div>
+
+          <div className={cardCls}>
+            <div className="flex items-start gap-2.5">
+              <HelpCircle className="h-4 w-4 text-[#020B2D] shrink-0 mt-0.5" />
+              <div className="space-y-1 text-xs">
+                <div className="font-bold text-[#020B2D]">Hospital Contact &amp; Help</div>
+                <p className="text-slate-600">
+                  For appointment changes, billing verification, or urgent care assistance, please contact <strong>{dash.hospitalName}</strong> ({dash.branchName}).
+                </p>
+                {hospitalQr?.contactPhone && (
+                  <div className="inline-flex items-center gap-1.5 font-mono font-semibold text-[#020B2D] pt-0.5">
+                    <Phone className="h-3.5 w-3.5" />
+                    <a href={`tel:${hospitalQr.contactPhone}`} className="hover:underline">
+                      {hospitalQr.contactPhone}
+                    </a>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         </div>
@@ -715,24 +812,9 @@ export function PatientPortalPage() {
                           }
                         />
                         {tc.paymentStatus === 'pending' && tc.status !== 'cancelled' && (
-                          (() => {
-                            const pendingSub = qrSubmissions.find(
-                              (s) => s.teleconsultId === tc.id && s.status === 'awaiting_verification'
-                            );
-                            if (pendingSub) {
-                              return <StatusChip tone="amber" label="Awaiting Verification" />;
-                            }
-                            return (
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                leftIcon={<QrCode className="h-3.5 w-3.5" />}
-                                onClick={() => handleOpenTeleQrPay(tc)}
-                              >
-                                Pay {formatINR(tc.feePaise)} via QR
-                              </Button>
-                            );
-                          })()
+                          <Button variant="outline" size="sm" leftIcon={<QrCode className="h-3.5 w-3.5" />} onClick={() => handlePayTeleUpi(tc.id)}>
+                            Pay {formatINR(tc.feePaise)} via QR
+                          </Button>
                         )}
                         {(tc.status === 'booked' || tc.status === 'patient_waiting' || tc.status === 'in_consultation') && (
                           directGoogleMeetUrl ? (
@@ -899,236 +981,235 @@ export function PatientPortalPage() {
         </div>
       )}
 
-      {/* TAB 3: MY HEALTH RECORDS */}
-      {tab === 'records' && (() => {
-        const q = recordSearch.trim().toLowerCase();
-        const matchQ = (...fields: (string | undefined)[]) =>
-          !q || fields.some((f) => (f || '').toLowerCase().includes(q));
-        const filteredLabs = (recordTypeFilter === 'all' || recordTypeFilter === 'lab')
-          ? dash.releasedLabReports.filter((rep) => matchQ(rep.testName, rep.accessionNumber, rep.validatedByName))
-          : [];
-        const filteredRads = (recordTypeFilter === 'all' || recordTypeFilter === 'rad')
-          ? dash.releasedRadReports.filter((rad) => matchQ(rad.studyName, rad.modality))
-          : [];
-        const filteredRxs = (recordTypeFilter === 'all' || recordTypeFilter === 'rx')
-          ? dash.signedPrescriptions.filter((rx) => matchQ(rx.rxNumber, rx.doctorName, ...rx.items.map((i) => i.genericName)))
-          : [];
-        const filteredDischarges = (recordTypeFilter === 'all' || recordTypeFilter === 'discharge')
-          ? dash.signedDischargeSummaries.filter((ds) => matchQ(ds.ipdNumber, ds.diagnosisSummary, ds.advice))
-          : [];
-        return (
-          <div className="space-y-4">
-            <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-emerald-900 flex items-center gap-2">
+      {/* TAB 3: RELEASED REPORTS & SIGNED RX ONLY */}
+      {tab === 'records' && (
+        <div className="space-y-4">
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-emerald-900 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
               <ShieldCheck className="h-4 w-4 shrink-0" />
               <span>{copy.releasedNotice}</span>
             </div>
+            <Button
+              variant="outline"
+              size="sm"
+              leftIcon={<Printer className="h-3.5 w-3.5" />}
+              onClick={() => window.print()}
+            >
+              Print / Save PDF
+            </Button>
+          </div>
 
-            <div className={`${cardCls} space-y-3`}>
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="relative flex-1 min-w-[200px]">
-                  <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={recordSearch}
-                    onChange={(e) => setRecordSearch(e.target.value)}
-                    placeholder="Search reports, medicines, doctors..."
-                    aria-label="Search health records"
-                    className="hms-focus h-9 w-full rounded-lg border border-slate-300 bg-white pl-8 pr-3 text-xs text-slate-900"
-                  />
-                </div>
-                <div className="flex flex-wrap gap-1">
-                  {[
-                    { id: 'all' as const, label: 'All' },
-                    { id: 'lab' as const, label: 'Lab Reports' },
-                    { id: 'rad' as const, label: 'Scans' },
-                    { id: 'rx' as const, label: 'Prescriptions' },
-                    { id: 'discharge' as const, label: 'Discharge' },
-                  ].map((f) => (
-                    <button
-                      key={f.id}
-                      type="button"
-                      onClick={() => setRecordTypeFilter(f.id)}
-                      className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold cursor-pointer ${
-                        recordTypeFilter === f.id
-                          ? 'bg-[#020B2D] text-white'
-                          : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-                      }`}
-                    >
-                      {f.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
+          <div className="flex flex-wrap gap-1.5 bg-slate-100 rounded-lg p-1 text-xs font-semibold">
+            {(
+              [
+                ['all', 'All Records'],
+                ['lab', `Lab (${dash.releasedLabReports.length})`],
+                ['imaging', `Imaging (${dash.releasedRadReports.length})`],
+                ['rx', `Prescriptions (${dash.signedPrescriptions.length})`],
+                ['discharge', `Discharge (${dash.signedDischargeSummaries.length})`],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setRecordFilter(id)}
+                className={`px-3 py-1.5 rounded-md cursor-pointer transition-colors ${
+                  recordFilter === id ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600 hover:text-[#020B2D]'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
 
-            {(recordTypeFilter === 'all' || recordTypeFilter === 'lab') && (
-              <div className={`${cardCls} space-y-2.5`}>
-                <h2 className={headingCls}>Lab Reports ({filteredLabs.length})</h2>
-                {filteredLabs.length === 0 ? (
-                  <p className="text-slate-500">No verified laboratory reports match your filter.</p>
-                ) : (
-                  <div className="space-y-2.5">
-                    {filteredLabs.map((rep) => (
-                      <div key={rep.id} className="rounded-lg border border-slate-200 p-3 space-y-1.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="font-bold text-[#020B2D]">
-                            {rep.testName} (v{rep.versionNumber} · {rep.accessionNumber})
-                          </div>
-                          <StatusChip tone="green" label="Verified" />
-                        </div>
-                        <div className="text-[11px] text-slate-500">
-                          Validated by {rep.validatedByName} · Released {formatISTDateTime(rep.releasedAt)}
-                        </div>
-                        <ul className="text-xs space-y-0.5 pt-1 border-t border-slate-100">
-                          {rep.resultValues.map((p) => (
-                            <li key={p.code} className="flex justify-between">
-                              <span>{p.name}</span>
-                              <span className="font-mono font-semibold">
-                                {p.valueText} {p.unit} ({p.flag.replace('_', ' ')})
-                              </span>
-                            </li>
-                          ))}
-                        </ul>
+          {(recordFilter === 'all' || recordFilter === 'lab') && (
+          <div className={`${cardCls} space-y-2.5`}>
+            <h2 className={headingCls}>Released Lab Reports ({dash.releasedLabReports.length})</h2>
+            {dash.releasedLabReports.length === 0 ? (
+              <p className="text-slate-500">No released lab reports available.</p>
+            ) : (
+              <div className="space-y-2.5">
+                {dash.releasedLabReports.map((rep) => (
+                  <div key={rep.id} className="rounded-lg border border-slate-200 p-3 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="font-bold text-[#020B2D]">
+                        {rep.testName} (v{rep.versionNumber} · {rep.accessionNumber})
                       </div>
-                    ))}
+                      <StatusChip tone="green" label="RELEASED" />
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      Validated by {rep.validatedByName} · Released {formatISTDateTime(rep.releasedAt)}
+                    </div>
+                    <ul className="text-xs space-y-0.5 pt-1 border-t border-slate-100">
+                      {rep.resultValues.map((p) => (
+                        <li key={p.code} className="flex justify-between">
+                          <span>{p.name}</span>
+                          <span className="font-mono font-semibold">
+                            {p.valueText} {p.unit} ({p.flag.replace('_', ' ')})
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
                   </div>
-                )}
-              </div>
-            )}
-
-            {(recordTypeFilter === 'all' || recordTypeFilter === 'rad') && (
-              <div className={`${cardCls} space-y-2.5`}>
-                <h2 className={headingCls}>Scans &amp; X-Ray Reports ({filteredRads.length})</h2>
-                {filteredRads.length === 0 ? (
-                  <p className="text-slate-500">No final scan or X-ray reports match your filter.</p>
-                ) : (
-                  filteredRads.map((rad) => {
-                    const fin = rad.reportVersions[rad.reportVersions.length - 1];
-                    return (
-                      <div key={rad.id} className="rounded-lg border border-slate-200 p-3">
-                        <div className="flex justify-between">
-                          <strong className="text-[#020B2D]">{rad.studyName} ({rad.modality})</strong>
-                          <StatusChip tone="green" label="Final" />
-                        </div>
-                        {fin && <p className="mt-1 text-slate-700">Summary: {fin.impression}</p>}
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            )}
-
-            {(recordTypeFilter === 'all' || recordTypeFilter === 'rx') && (
-              <div className={`${cardCls} space-y-2.5`}>
-                <h2 className={headingCls}>Prescriptions ({filteredRxs.length})</h2>
-                {filteredRxs.length === 0 ? (
-                  <p className="text-slate-500">No signed prescriptions match your filter.</p>
-                ) : (
-                  filteredRxs.map((rx) => (
-                    <div key={rx.id} className="rounded-lg border border-slate-200 p-3 space-y-1">
-                      <div className="flex justify-between items-center">
-                        <strong className="font-mono text-[#020B2D] flex items-center gap-1.5">
-                          {!isLowBw && <Pill className="h-3.5 w-3.5" />} {rx.rxNumber}
-                        </strong>
-                        <StatusChip tone="green" label="Signed" />
-                      </div>
-                      <div className="text-[11px] text-slate-500">
-                        Prescribed by {rx.doctorName} · Signed {rx.signedAt ? formatISTDateTime(rx.signedAt) : ''}
-                      </div>
-                      <ul className="list-disc pl-4 text-slate-700 pt-1">
-                        {rx.items.map((item) => (
-                          <li key={item.id}>
-                            {item.genericName} {item.dose} — {item.frequency} × {item.durationDays}d
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  ))
-                )}
-              </div>
-            )}
-
-            {(recordTypeFilter === 'all' || recordTypeFilter === 'discharge') && (
-              <div className={`${cardCls} space-y-2`}>
-                <h2 className={headingCls}>Discharge Summaries ({filteredDischarges.length})</h2>
-                {filteredDischarges.length === 0 ? (
-                  <p className="text-slate-500">No signed discharge summaries on file.</p>
-                ) : (
-                  filteredDischarges.map((ds) => (
-                    <div key={ds.id} className="rounded-lg border border-slate-200 p-3">
-                      <div className="flex justify-between">
-                        <strong className="text-[#020B2D]">Visit {ds.ipdNumber} · {ds.diagnosisSummary}</strong>
-                        <StatusChip tone="green" label="Signed" />
-                      </div>
-                      <p className="mt-1 text-slate-700">{ds.advice}</p>
-                    </div>
-                  ))
-                )}
+                ))}
               </div>
             )}
           </div>
-        );
-      })()}
+          )}
 
-      {/* TAB 4: BILLS & HOSPITAL UPI QR PAYMENTS */}
+          {(recordFilter === 'all' || recordFilter === 'imaging') && (
+          <div className={`${cardCls} space-y-2.5`}>
+            <h2 className={headingCls}>Final Radiology Reports ({dash.releasedRadReports.length})</h2>
+            {dash.releasedRadReports.length === 0 ? (
+              <p className="text-slate-500">No final radiology reports available.</p>
+            ) : (
+              dash.releasedRadReports.map((rad) => {
+                const fin = rad.reportVersions[rad.reportVersions.length - 1];
+                return (
+                  <div key={rad.id} className="rounded-lg border border-slate-200 p-3">
+                    <div className="flex justify-between">
+                      <strong className="text-[#020B2D]">{rad.studyName} ({rad.modality})</strong>
+                      <StatusChip tone="green" label="FINAL" />
+                    </div>
+                    {fin && <p className="mt-1 text-slate-700">Impression: {fin.impression}</p>}
+                  </div>
+                );
+              })
+            )}
+          </div>
+          )}
+
+          {(recordFilter === 'all' || recordFilter === 'rx') && (
+          <div className={`${cardCls} space-y-2.5`}>
+            <h2 className={headingCls}>Signed Prescriptions ({dash.signedPrescriptions.length})</h2>
+            {dash.signedPrescriptions.length === 0 ? (
+              <p className="text-slate-500">No signed prescriptions available.</p>
+            ) : (
+              dash.signedPrescriptions.map((rx) => (
+                <div key={rx.id} className="rounded-lg border border-slate-200 p-3 space-y-1">
+                  <div className="flex justify-between items-center">
+                    <strong className="font-mono text-[#020B2D] flex items-center gap-1.5">
+                      {!isLowBw && <Pill className="h-3.5 w-3.5" />} {rx.rxNumber}
+                    </strong>
+                    <StatusChip tone="green" label="SIGNED" />
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Prescribed by {rx.doctorName} · Signed {rx.signedAt ? formatISTDateTime(rx.signedAt) : ''}
+                  </div>
+                  <ul className="list-disc pl-4 text-slate-700 pt-1">
+                    {rx.items.map((item) => (
+                      <li key={item.id}>
+                        {item.genericName} {item.dose} — {item.frequency} × {item.durationDays}d
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))
+            )}
+          </div>
+          )}
+
+          {(recordFilter === 'all' || recordFilter === 'discharge') && (
+          <div className={`${cardCls} space-y-2`}>
+            <h2 className={headingCls}>Signed Discharge Summaries ({dash.signedDischargeSummaries.length})</h2>
+            {dash.signedDischargeSummaries.length === 0 ? (
+              <p className="text-slate-500">No signed discharge summaries on file.</p>
+            ) : (
+              dash.signedDischargeSummaries.map((ds) => (
+                <div key={ds.id} className="rounded-lg border border-slate-200 p-3">
+                  <div className="flex justify-between">
+                    <strong className="text-[#020B2D]">IPD {ds.ipdNumber} · {ds.diagnosisSummary}</strong>
+                    <StatusChip tone="green" label="SIGNED" />
+                  </div>
+                  <p className="mt-1 text-slate-700">{ds.advice}</p>
+                </div>
+              ))
+            )}
+          </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 4: BILLS & HOSPITAL QR PAYMENTS */}
       {tab === 'bills' && (
         <div className="space-y-4">
           <div className={`${cardCls} space-y-3`}>
-            <h2 className={headingCls}>Hospital Bills ({dash.bills.length})</h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className={headingCls}>Hospital Bills &amp; Payments ({dash.bills.length})</h2>
+              <Button variant="outline" size="sm" leftIcon={<Printer className="h-3.5 w-3.5" />} onClick={() => window.print()}>
+                Print / Download
+              </Button>
+            </div>
             {dash.bills.length === 0 ? (
               <p className="text-slate-500">No bills found for {dash.activePatient.fullName}.</p>
             ) : (
               <div className="space-y-3">
                 {dash.bills.map((bill) => {
-                  const billSubs = qrSubmissions.filter((s) => s.billId === bill.id);
-                  const pendingSub = billSubs.find((s) => s.status === 'awaiting_verification');
+                  const billSubs = mySubmissions.filter((s) => s.billId === bill.id);
+                  const hasPending = billSubs.some((s) => s.status === 'pending_verification');
+                  const statusLabel =
+                    bill.balanceDuePaise === 0
+                      ? 'Paid'
+                      : hasPending
+                        ? 'Verification Pending'
+                        : bill.paidPaise > 0
+                          ? 'Partially Paid'
+                          : bill.status === 'cancelled_by_credit_note'
+                            ? 'Cancelled'
+                            : 'Unpaid';
+                  const statusTone =
+                    bill.balanceDuePaise === 0
+                      ? 'green'
+                      : hasPending
+                        ? 'blue'
+                        : bill.status === 'cancelled_by_credit_note'
+                          ? 'red'
+                          : 'amber';
                   return (
-                    <div key={bill.id} className="rounded-lg border border-slate-200 p-3 space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div>
-                          <div className="font-mono font-bold text-[#020B2D]">{bill.billNumber}</div>
-                          <div className="text-slate-600">
-                            Total: {formatINR(bill.netPayablePaise)} · Paid: {formatINR(bill.paidPaise)} ·{' '}
-                            <strong className={bill.balanceDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'}>
-                              Due: {formatINR(bill.balanceDuePaise)}
-                            </strong>
+                    <div key={bill.id} className="rounded-lg border border-slate-200 p-3 flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="font-mono font-bold text-[#020B2D]">{bill.billNumber}</div>
+                        <div className="text-slate-600 tabular-nums">
+                          Total: {formatINR(bill.netPayablePaise)} · Paid: {formatINR(bill.paidPaise)} ·{' '}
+                          <strong className={bill.balanceDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'}>
+                            Due: {formatINR(bill.balanceDuePaise)}
+                          </strong>
+                        </div>
+                        {billSubs.length > 0 && (
+                          <div className="mt-1 text-[11px] text-slate-600 space-y-0.5">
+                            {billSubs.slice(0, 2).map((sub) => (
+                              <div key={sub.id}>
+                                Ref <span className="font-mono font-semibold">{sub.utrReference}</span> ({formatINR(sub.amountPaise)}) —{' '}
+                                <span className={sub.status === 'verified' ? 'text-emerald-700 font-semibold' : sub.status === 'rejected' ? 'text-red-700 font-semibold' : 'text-blue-700 font-semibold'}>
+                                  {sub.status === 'pending_verification'
+                                    ? 'Pending billing verification'
+                                    : sub.status === 'verified'
+                                      ? `Verified${sub.receiptNumber ? ` · Receipt ${sub.receiptNumber}` : ''}`
+                                      : `Rejected${sub.reviewNote ? ` (${sub.reviewNote})` : ''}`}
+                                </span>
+                              </div>
+                            ))}
                           </div>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <StatusChip tone={bill.balanceDuePaise === 0 ? 'green' : 'amber'} label={bill.status.replace(/_/g, ' ')} />
-                          {pendingSub && (
-                            <StatusChip tone="amber" label="Awaiting Verification" />
-                          )}
-                          {bill.balanceDuePaise > 0 && !pendingSub && (
-                            <Button
-                              variant="primary"
-                              size="sm"
-                              leftIcon={<QrCode className="h-3.5 w-3.5" />}
-                              onClick={() =>
-                                setQrPayTarget({
-                                  targetType: 'bill',
-                                  billId: bill.id,
-                                  billNumber: bill.billNumber,
-                                  serviceDescription: `Hospital Bill ${bill.billNumber}`,
-                                  totalPaise: bill.netPayablePaise,
-                                  paidPaise: bill.paidPaise,
-                                  outstandingPaise: bill.balanceDuePaise,
-                                })
-                              }
-                            >
-                              Pay Hospital
-                            </Button>
-                          )}
-                        </div>
+                        )}
                       </div>
-                      {pendingSub && (
-                        <div className="rounded-md bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[11px] text-amber-900 flex items-center gap-1.5">
-                          <Clock className="h-3.5 w-3.5 shrink-0" />
-                          <span>
-                            Reference <strong className="font-mono">{pendingSub.utrReference}</strong> ({formatINR(pendingSub.amountPaise)}) submitted — waiting for hospital billing confirmation.
-                          </span>
-                        </div>
-                      )}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <StatusChip tone={statusTone} label={statusLabel} />
+                        {bill.balanceDuePaise > 0 && bill.status !== 'cancelled_by_credit_note' && (
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            leftIcon={<QrCode className="h-3.5 w-3.5" />}
+                            onClick={() => {
+                              setPayBillId(bill.id);
+                              setPayAmountInr((bill.balanceDuePaise / 100).toFixed(2));
+                              setPayUtr('');
+                              setPayProofNote('');
+                            }}
+                          >
+                            Pay via Hospital QR
+                          </Button>
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -1136,40 +1217,10 @@ export function PatientPortalPage() {
             )}
           </div>
 
-          {qrSubmissions.filter((s) => s.patientId === dash.activePatient.id).length > 0 && (
-            <div className={`${cardCls} space-y-2`}>
-              <h3 className={headingCls}>UPI Payment Submissions</h3>
-              <ul className="divide-y divide-slate-100">
-                {qrSubmissions
-                  .filter((s) => s.patientId === dash.activePatient.id)
-                  .map((s) => (
-                    <li key={s.id} className="py-2 flex flex-wrap justify-between items-center gap-2">
-                      <div>
-                        <div className="font-mono font-bold text-[#020B2D]">{s.utrReference}</div>
-                        <div className="text-[11px] text-slate-500">
-                          {s.billNumber || s.serviceDescription} · {formatISTDateTime(s.submittedAt)}
-                        </div>
-                        {s.rejectionReason && (
-                          <div className="text-[11px] text-red-700">Note: {s.rejectionReason}</div>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <strong className="tabular-nums text-[#020B2D]">{formatINR(s.amountPaise)}</strong>
-                        <StatusChip
-                          tone={s.status === 'paid' || s.status === 'verified' ? 'green' : s.status === 'rejected' ? 'red' : 'amber'}
-                          label={s.status.replace(/_/g, ' ')}
-                        />
-                      </div>
-                    </li>
-                  ))}
-              </ul>
-            </div>
-          )}
-
           <div className={`${cardCls} space-y-2`}>
-            <h3 className={headingCls}>Receipts History ({dash.payments.length})</h3>
+            <h3 className={headingCls}>Verified Receipts ({dash.payments.length})</h3>
             {dash.payments.length === 0 ? (
-              <p className="text-slate-500">No receipts yet.</p>
+              <p className="text-slate-500">Receipts appear here once hospital billing confirms your payment.</p>
             ) : (
               <ul className="divide-y divide-slate-100">
                 {dash.payments.map((p) => (
@@ -1378,28 +1429,139 @@ export function PatientPortalPage() {
         })}
       </nav>
 
-      {/* Real Hospital-Specific UPI QR Payment Modal */}
-      {qrPayTarget && (
-        <PayHospitalQrModal
-          open={Boolean(qrPayTarget)}
-          onClose={() => setQrPayTarget(null)}
-          hospitalId={session.hospitalId}
-          hospitalName={dash.hospitalName}
-          targetType={qrPayTarget.targetType}
-          billId={qrPayTarget.billId}
-          billNumber={qrPayTarget.billNumber}
-          teleconsultId={qrPayTarget.teleconsultId}
-          appointmentId={qrPayTarget.appointmentId}
-          patientId={dash.activePatient.id}
-          patientName={dash.activePatient.fullName}
-          patientPhone={dash.activePatient.mobile}
-          serviceDescription={qrPayTarget.serviceDescription}
-          totalPaise={qrPayTarget.totalPaise}
-          paidPaise={qrPayTarget.paidPaise}
-          outstandingPaise={qrPayTarget.outstandingPaise}
-          onSubmitted={refresh}
-        />
-      )}
+      {/* Hospital-Specific QR Payment Modal (Zero Demo Placeholders) */}
+      {(() => {
+        const activeBill = payBillId ? dash.bills.find((b) => b.id === payBillId) : null;
+        return (
+          <Modal
+            open={Boolean(activeBill)}
+            onClose={() => !paySubmitting && setPayBillId(null)}
+            title="Pay Hospital Bill"
+            subtitle={activeBill ? `${dash.hospitalName} · Invoice ${activeBill.billNumber}` : undefined}
+            maxWidthClass="max-w-lg"
+            footer={
+              <div className="flex flex-wrap justify-end gap-2">
+                <Button variant="outline" onClick={() => setPayBillId(null)} disabled={paySubmitting}>
+                  Close
+                </Button>
+                {hospitalQr?.qrEnabled && (
+                  <Button
+                    variant="primary"
+                    isLoading={paySubmitting}
+                    leftIcon={<CheckCircle2 className="h-4 w-4" />}
+                    onClick={() => void handleSubmitQrPayment()}
+                  >
+                    I Have Paid / Submit Reference
+                  </Button>
+                )}
+              </div>
+            }
+          >
+            {activeBill && (
+              <div className="space-y-4 text-xs">
+                <div className="grid grid-cols-3 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 tabular-nums">
+                  <div>
+                    <div className="text-slate-500">Bill Total</div>
+                    <div className="font-bold text-[#020B2D]">{formatINR(activeBill.netPayablePaise)}</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500">Already Paid</div>
+                    <div className="font-bold text-emerald-700">{formatINR(activeBill.paidPaise)}</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500">Balance Due</div>
+                    <div className="font-bold text-red-700">{formatINR(activeBill.balanceDuePaise)}</div>
+                  </div>
+                </div>
+
+                {qrLoading ? (
+                  <div className="py-6 text-center text-slate-500">Loading hospital payment QR...</div>
+                ) : hospitalQr?.qrEnabled && hospitalQr.qrImageDataUrl ? (
+                  <div className="rounded-xl border border-slate-200 bg-white p-4 text-center space-y-2.5">
+                    <div className="font-bold text-[#020B2D]">{hospitalQr.displayName}</div>
+                    <img
+                      src={hospitalQr.qrImageDataUrl}
+                      alt={`Payment QR for ${hospitalQr.displayName}`}
+                      referrerPolicy="no-referrer"
+                      className="h-52 w-52 object-contain mx-auto border border-slate-200 rounded-lg p-1.5"
+                    />
+                    {hospitalQr.upiId && (
+                      <div className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-xs font-semibold text-[#020B2D]">
+                        <span>UPI: {hospitalQr.upiId}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(hospitalQr.upiId || '');
+                            pushToast({ variant: 'success', title: 'UPI ID copied' });
+                          }}
+                          className="text-cyan-700 hover:underline cursor-pointer"
+                        >
+                          Copy
+                        </button>
+                      </div>
+                    )}
+                    {hospitalQr.instructions && (
+                      <p className="text-[11px] text-slate-600 text-left leading-relaxed">
+                        {hospitalQr.instructions}
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-5 text-center space-y-2">
+                    <ImageOff className="h-6 w-6 text-slate-400 mx-auto" />
+                    <div className="font-semibold text-[#020B2D]">Online QR payment is not configured for this hospital yet</div>
+                    <p className="text-slate-600">
+                      Please pay at the hospital billing counter or contact reception for payment help
+                      {hospitalQr?.contactPhone ? ` (${hospitalQr.contactPhone})` : ''}.
+                    </p>
+                  </div>
+                )}
+
+                {hospitalQr?.qrEnabled && (
+                  <div className="space-y-3 border-t border-slate-100 pt-3">
+                    <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-[11px] text-blue-950 flex items-start gap-2">
+                      <AlertTriangle className="h-4 w-4 text-blue-700 shrink-0 mt-0.5" />
+                      <span>
+                        Payments made via static QR are verified manually by hospital billing staff before a bill is marked <strong>Paid</strong> and a receipt is issued.
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <Select
+                        label="Payment Method"
+                        value={payMethod}
+                        onChange={(e) => setPayMethod(e.target.value as 'upi_qr' | 'bank_transfer')}
+                        options={[
+                          { value: 'upi_qr', label: 'Hospital UPI QR' },
+                          { value: 'bank_transfer', label: 'Bank Transfer (NEFT/IMPS)' },
+                        ]}
+                      />
+                      <Input
+                        label="Amount Paid (INR)"
+                        type="number"
+                        min="1"
+                        value={payAmountInr}
+                        onChange={(e) => setPayAmountInr(e.target.value)}
+                      />
+                    </div>
+                    <Input
+                      label="UTR / Transaction Reference Number"
+                      value={payUtr}
+                      onChange={(e) => setPayUtr(e.target.value)}
+                      placeholder="e.g., 436128945612"
+                    />
+                    <Input
+                      label="Note / Sender Name (Optional)"
+                      value={payProofNote}
+                      onChange={(e) => setPayProofNote(e.target.value)}
+                      placeholder="Optional note for billing desk verification"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+          </Modal>
+        );
+      })()}
 
       {/* Revoke Consent Modal */}
       <Modal

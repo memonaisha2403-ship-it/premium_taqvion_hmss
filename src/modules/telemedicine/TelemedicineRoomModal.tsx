@@ -60,6 +60,8 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
   const [doctorManualUrl, setDoctorManualUrl] = useState<string | null>(null);
   const [manualResolveBusy, setManualResolveBusy] = useState(false);
   const [liveVideoOpen, setLiveVideoOpen] = useState(false);
+  const [manualMeetUrl, setManualMeetUrl] = useState('');
+  const [showManualInput, setShowManualInput] = useState(false);
 
   // Doctor identity confirmation inputs
   const [idName, setIdName] = useState('');
@@ -81,8 +83,6 @@ export function TelemedicineRoomModal({ teleconsultId, open, onClose, onRefresh 
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const [meetBusy, setMeetBusy] = useState(false);
   const [meetError, setMeetError] = useState<string | null>(null);
-  const [manualMeetUrl, setManualMeetUrl] = useState('');
-  const [showManualInput, setShowManualInput] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [roomState, setRoomState] = useState<RoomRuntimeState>({
     connected: false,

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ExternalLink, MessageCircle } from 'lucide-react';
-import { api } from '../../api';
+import { ExternalLink } from 'lucide-react';
+import { api, getDb } from '../../api';
 import { useAuthStore } from '../../store/useAuthStore';
 import type { LanguageCode } from '../../types/auth';
 import type { Encounter, Prescription } from '../../types/emr';
@@ -9,8 +9,9 @@ import type { Patient } from '../../types/patient';
 import { RX_PRINT_LABELS } from '../../i18n/rxPrintStrings';
 import { buildVerificationUrl, generateQrDataUrl } from '../../utils/qr';
 import { formatISTDateTime } from '../../utils/format';
+import { buildPrescriptionWhatsAppMessage } from '../../utils/whatsappLink';
+import { WhatsAppShareButton } from '../../components/common/WhatsAppShareButton';
 import { Button, PrintPreview } from '../../components/ui';
-import { WhatsAppShareModal } from '../../components/common/WhatsAppShareModal';
 
 interface Props {
   open: boolean;
@@ -25,7 +26,6 @@ export function RxPrintModal({ open, onClose, rx, patient, encounter }: Props) {
   const session = useAuthStore((s) => s.session);
   const [lang, setLang] = useState<LanguageCode>(rx.printLanguage || 'en');
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
-  const [shareOpen, setShareOpen] = useState(false);
 
   const verifyUrl = buildVerificationUrl(rx.verificationToken);
 
@@ -37,6 +37,7 @@ export function RxPrintModal({ open, onClose, rx, patient, encounter }: Props) {
   if (!session) return null;
 
   const letterhead = api.emr.getLetterhead(session, rx.hospitalId);
+  const hospitalRecord = getDb().hospitals.find((h) => h.id === rx.hospitalId && h.deletedAt === null);
   const lbl = RX_PRINT_LABELS[lang];
 
   return (
@@ -51,7 +52,7 @@ export function RxPrintModal({ open, onClose, rx, patient, encounter }: Props) {
         {/* Language selector (hidden during print) */}
         <div className="no-print flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
           <span className="text-xs font-semibold text-[#020B2D]">Print Language:</span>
-          <div className="flex items-center gap-1">
+          <div className="flex flex-wrap items-center gap-2">
             {(
               [
                 ['en', 'English'],
@@ -70,15 +71,26 @@ export function RxPrintModal({ open, onClose, rx, patient, encounter }: Props) {
                 {name}
               </button>
             ))}
+            {rx.status === 'signed' && (
+              <WhatsAppShareButton
+                variant="primary"
+                size="sm"
+                phone={patient.mobile}
+                label="Send Rx via WhatsApp"
+                message={buildPrescriptionWhatsAppMessage({
+                  hospitalName: hospitalRecord?.name || letterhead?.headerTitle,
+                  hospitalPhone: hospitalRecord?.phone,
+                  patientName: patient.fullName,
+                  doctorName: rx.doctorName,
+                  rxNumber: rx.rxNumber,
+                  prescribedDate: (rx.signedAt ?? rx.createdAt).slice(0, 10),
+                  followUpDate: rx.followUpDate,
+                  verificationUrl: verifyUrl,
+                  language: lang,
+                })}
+              />
+            )}
           </div>
-          <Button
-            variant="outline"
-            size="sm"
-            leftIcon={<MessageCircle className="h-3.5 w-3.5 text-[#16A34A]" />}
-            onClick={() => setShareOpen(true)}
-          >
-            Share via WhatsApp
-          </Button>
         </div>
 
         {/* Heading & Metadata */}
@@ -232,34 +244,6 @@ export function RxPrintModal({ open, onClose, rx, patient, encounter }: Props) {
           </div>
         </div>
       </div>
-
-      <WhatsAppShareModal
-        open={shareOpen}
-        onClose={() => setShareOpen(false)}
-        hospitalId={rx.hospitalId}
-        hospitalName={letterhead?.headerTitle || session.availableHospitals?.find((h) => h.hospitalId === rx.hospitalId)?.hospitalName || 'Hospital'}
-        senderDepartment="Doctor / OPD"
-        patientName={patient.fullName}
-        initialPhone={patient.mobile}
-        documentType="Prescription"
-        documentName={rx.rxNumber}
-        initialMessage={[
-          `*${letterhead?.headerTitle || session.availableHospitals?.find((h) => h.hospitalId === rx.hospitalId)?.hospitalName || 'Hospital'}*`,
-          `Dear ${patient.fullName},`,
-          '',
-          `Your prescription (${rx.rxNumber}) from ${rx.doctorName} is ready.`,
-          rx.followUpDate ? `Follow-up date: ${rx.followUpDate}` : '',
-          '',
-          `Verify document authenticity: ${verifyUrl}`,
-          'For privacy, medicine details are not included in this message. Please view or download your full prescription from the Patient Portal or ask reception for a printed copy.',
-        ]
-          .filter(Boolean)
-          .join('\n')}
-        onDownloadDocument={() => {
-          setShareOpen(false);
-          window.print();
-        }}
-      />
     </PrintPreview>
   );
 }
