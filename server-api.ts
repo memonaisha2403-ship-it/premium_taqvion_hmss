@@ -44,9 +44,17 @@ import {
 } from './server/videoProviders';
 import { createDemoAccessController } from './server/demoAccess';
 import { CANONICAL_TELEMEDICINE_LABEL, normalizeDepartmentLabel } from './src/api/doctorDirectory';
+import { ROLE_TEMPLATES } from './src/api/permissions';
 import { buildSeedDatabase } from './src/api/seed';
 import type { HmsDatabase } from './src/api/store';
 import { DEMO_TENANT_ID } from './src/data/demoPanels';
+import type {
+  HmsModuleKey,
+  NumberingEntityType,
+  SubscriptionStatus,
+  Tenant,
+  TenantEdition,
+} from './src/types/tenant';
 
 const DJANGO_BACKEND_URL = (process.env.DJANGO_BACKEND_URL || '').trim().replace(/\/+$/, '');
 const IS_VERCEL = Boolean(process.env.VERCEL);
@@ -101,6 +109,10 @@ interface ServerMeta {
   revision: number;
   updatedAt: string;
   processedMutations: string[];
+  provisionedKeys?: Record<
+    string,
+    { tenantId: string; hospitalId: string; branchId: string; ownerUserId: string; createdAt: string }
+  >;
   tombstones?: Record<string, Record<string, string>>;
   lastBackupAt?: string | null;
   lastBackupFile?: string | null;
@@ -2510,7 +2522,13 @@ export async function createApiApp(): Promise<express.Express> {
           );
       }
       if (!target) {
-        res.status(404).json({ code: 'NOT_FOUND', message: 'User not found.' });
+        const who = targetEmail || targetUserId;
+        res.status(404).json({
+          code: 'NOT_FOUND',
+          message: claims.isSuperAdmin
+            ? `User account (${who}) was not found on the central server. Please ensure the account is synced or provisioned before setting its password.`
+            : 'User not found.',
+        });
         return;
       }
       if (target.id === FOUNDER_USER_ID && !claims.isSuperAdmin) {
@@ -3991,6 +4009,541 @@ export async function createApiApp(): Promise<express.Express> {
         lastBackupChecksum: backup.lastBackupChecksum,
         db: filterDbForAllowedTenants(serverDb, allowed),
       });
+    });
+
+    // Atomic, transactional, idempotent Founder tenant onboarding endpoint
+    app.post('/api/v1/platform/tenants/provision', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const liveActor = (serverDb.users || []).find(
+        (u) => u.id === claims.sub && u.deletedAt === null && u.isActive
+      );
+      if (!claims.isSuperAdmin || claims.isDemoAccess || !isFounderAccount(liveActor)) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Only TAQVION Founder / Platform Super Admin can onboard a new hospital tenant.',
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as Record<string, unknown>;
+      const idempotencyKey = String(body.idempotencyKey || '').trim().slice(0, 128);
+      const sourceClientId = String(req.headers['x-client-id'] || body.clientId || '').trim();
+
+      // Idempotent replay check: never create duplicate tenants on double-click or retry
+      if (idempotencyKey && serverMeta.provisionedKeys?.[idempotencyKey]) {
+        const prev = serverMeta.provisionedKeys[idempotencyKey];
+        const prevTenant = (serverDb.tenants || []).find((t) => t.id === prev.tenantId && t.deletedAt === null);
+        const prevHospital = (serverDb.hospitals || []).find((h) => h.id === prev.hospitalId && h.deletedAt === null);
+        const prevBranch = (serverDb.branches || []).find((b) => b.id === prev.branchId && b.deletedAt === null);
+        const prevOwner = (serverDb.users || []).find((u) => u.id === prev.ownerUserId && u.deletedAt === null);
+        if (prevTenant && prevHospital && prevBranch && prevOwner) {
+          res.status(200).json({
+            ok: true,
+            deduplicated: true,
+            revision: serverMeta.revision,
+            updatedAt: serverMeta.updatedAt,
+            tenant: prevTenant,
+            hospital: prevHospital,
+            branch: prevBranch,
+            owner: {
+              id: prevOwner.id,
+              fullName: prevOwner.fullName,
+              email: prevOwner.email,
+              username: prevOwner.username,
+              requirePasswordChange: Boolean(prevOwner.passwordResetRequired),
+              founderPasswordPreserved: isFounderAccount(prevOwner),
+            },
+            db: filterDbForAllowedTenants(serverDb, null),
+          });
+          return;
+        }
+      }
+
+      const organizationName = String(body.organizationName || '').trim();
+      const legalName = String(body.legalName || '').trim();
+      const edition = String(body.edition || 'growth').trim() as TenantEdition;
+      const subscriptionStatus = String(body.subscriptionStatus || 'active').trim() as SubscriptionStatus;
+      const hospitalName = String(body.hospitalName || '').trim();
+      const hospitalCode = String(body.hospitalCode || '').trim().toUpperCase();
+      const registrationNumber = String(body.registrationNumber || '').trim();
+      const gstin = String(body.gstin || '').trim().toUpperCase();
+      const branchName = String(body.branchName || '').trim();
+      const branchCode = String(body.branchCode || '').trim().toUpperCase();
+      const city = String(body.city || '').trim();
+      const state = String(body.state || '').trim();
+      const pinCode = String(body.pinCode || '').trim();
+      const hospitalPhone = String(body.hospitalPhone || '').trim();
+      const hospitalEmail = String(body.hospitalEmail || '').trim().toLowerCase();
+      const ownerName = String(body.ownerName || '').trim();
+      const ownerEmail = String(body.ownerEmail || '').trim().toLowerCase();
+      const rawOwnerUsername = String(body.ownerUsername || '').trim().toLowerCase();
+      const ownerUsername = rawOwnerUsername || undefined;
+      const ownerMobile = String(body.ownerMobile || '').trim();
+      const ownerPassword = String(body.ownerPassword || '');
+      const requirePasswordChange = body.requirePasswordChange !== false;
+
+      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+      if (organizationName.length < 3 || legalName.length < 3) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Organisation display name and registered legal name (min 3 chars) are required.' });
+        return;
+      }
+      if (!['starter', 'growth', 'enterprise'].includes(edition)) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Invalid subscription edition.' });
+        return;
+      }
+      if (!['trial', 'active'].includes(subscriptionStatus)) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Initial subscription status must be trial or active.' });
+        return;
+      }
+      if (hospitalName.length < 3 || hospitalCode.length < 2 || hospitalCode.length > 6) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Hospital name (min 3 chars) and hospital short code (2-6 chars) are required.' });
+        return;
+      }
+      if (registrationNumber.length < 4) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Clinical establishment registration number (min 4 chars) is required.' });
+        return;
+      }
+      if (gstin.length !== 15) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'GSTIN must be exactly 15 characters.' });
+        return;
+      }
+      if (branchName.length < 3 || branchCode.length < 2 || branchCode.length > 6) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Main branch name (min 3 chars) and branch code (2-6 chars) are required.' });
+        return;
+      }
+      if (city.length < 2 || state.length < 2 || !/^\d{6}$/.test(pinCode)) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Valid city, state, and 6-digit PIN code are required.' });
+        return;
+      }
+      if (hospitalPhone.length < 8 || !emailRegex.test(hospitalEmail || ownerEmail)) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Valid hospital phone (min 8 chars) and official email are required.' });
+        return;
+      }
+      if (ownerName.length < 3 || !emailRegex.test(ownerEmail)) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Owner full name (min 3 chars) and valid work email are required.' });
+        return;
+      }
+      if (ownerUsername && !/^[a-z0-9._-]{3,40}$/.test(ownerUsername)) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Owner username must be 3-40 characters using letters, numbers, dots, underscores, or hyphens.' });
+        return;
+      }
+      if (!/^\d{10}$/.test(ownerMobile)) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Owner mobile number must be exactly 10 digits.' });
+        return;
+      }
+
+      const existingOwner = (serverDb.users || []).find(
+        (u) => u.email.trim().toLowerCase() === ownerEmail
+      );
+      const isLinkingFounder = Boolean(existingOwner && isFounderAccount(existingOwner)) || ownerEmail === getFounderEmail();
+      if (!isLinkingFounder && ownerPassword.length < 8) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Initial owner password must be at least 8 characters.' });
+        return;
+      }
+      if (existingOwner && existingOwner.deletedAt !== null) {
+        res.status(409).json({ code: 'OWNER_ARCHIVED', message: `An archived user account already exists for ${ownerEmail}. Please use a different owner email.` });
+        return;
+      }
+      if (existingOwner && !existingOwner.isActive) {
+        res.status(409).json({ code: 'OWNER_INACTIVE', message: `Owner account ${ownerEmail} is deactivated and cannot be assigned to a new hospital.` });
+        return;
+      }
+      if (existingOwner && existingOwner.isDemoAccount && !isLinkingFounder) {
+        res.status(409).json({ code: 'OWNER_IS_DEMO', message: `${ownerEmail} belongs to a demo account and cannot own a real hospital tenant.` });
+        return;
+      }
+      if (ownerUsername) {
+        const takenUsername = (serverDb.users || []).find(
+          (u) => u.deletedAt === null && u.username?.trim().toLowerCase() === ownerUsername
+        );
+        if (takenUsername && takenUsername.email.trim().toLowerCase() !== ownerEmail) {
+          res.status(409).json({ code: 'USERNAME_TAKEN', message: `Username "${ownerUsername}" is already in use by another account.` });
+          return;
+        }
+      }
+
+      // Duplicate tenant / hospital protection
+      const activeTenants = (serverDb.tenants || []).filter((t) => t.deletedAt === null);
+      const dupTenant = activeTenants.find((t) => t.name.trim().toLowerCase() === organizationName.toLowerCase());
+      if (dupTenant) {
+        res.status(409).json({
+          code: 'DUPLICATE_TENANT',
+          message: `An organisation named "${dupTenant.name}" already exists. Please open Tenants & Modules or choose a unique name.`,
+        });
+        return;
+      }
+      const activeHospitals = (serverDb.hospitals || []).filter((h) => h.deletedAt === null);
+      const dupHosp = activeHospitals.find(
+        (h) =>
+          h.code.trim().toUpperCase() === hospitalCode ||
+          h.registrationNumber.trim().toLowerCase() === registrationNumber.toLowerCase()
+      );
+      if (dupHosp) {
+        res.status(409).json({
+          code: 'DUPLICATE_HOSPITAL',
+          message: `A hospital with code "${dupHosp.code}" or registration number "${dupHosp.registrationNumber}" already exists (${dupHosp.name}).`,
+        });
+        return;
+      }
+
+      // Sanitize modules
+      const MODULE_KEYS: HmsModuleKey[] = [
+        'opd',
+        'emr',
+        'lab',
+        'pharmacy',
+        'store',
+        'billing',
+        'insurance',
+        'ipd',
+        'er_icu_ot',
+        'support',
+        'portal',
+        'ai_assistant',
+      ];
+      const rawModules = (body.modules && typeof body.modules === 'object' ? body.modules : {}) as Record<string, unknown>;
+      const modules = {} as Record<HmsModuleKey, boolean>;
+      for (const key of MODULE_KEYS) {
+        modules[key] = Boolean(rawModules[key]);
+      }
+
+      // Snapshot affected state for atomic rollback on any failure
+      const prevDbSnapshot = {
+        tenants: serverDb.tenants,
+        hospitals: serverDb.hospitals,
+        branches: serverDb.branches,
+        departments: serverDb.departments,
+        roles: serverDb.roles,
+        users: serverDb.users,
+        memberships: serverDb.memberships,
+        numberingConfigs: serverDb.numberingConfigs,
+        auditEvents: serverDb.auditEvents,
+        auditSequence: serverDb.auditSequence,
+      };
+      const prevCredsSnapshot = { ...serverCreds };
+      const prevMetaSnapshot = {
+        ...serverMeta,
+        provisionedKeys: serverMeta.provisionedKeys ? { ...serverMeta.provisionedKeys } : undefined,
+      };
+
+      const genId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+      const ts = new Date().toISOString();
+      const tenantId = genId('ten');
+      const hospitalId = genId('hosp');
+      const branchId = genId('br');
+      const resolvedOwnerEmail = isLinkingFounder ? getFounderEmail() : ownerEmail;
+      const founderRecord = isLinkingFounder
+        ? (serverDb.users || []).find((u) => u.id === FOUNDER_USER_ID && u.deletedAt === null)
+        : undefined;
+      if (isLinkingFounder && !founderRecord) {
+        res.status(409).json({
+          code: 'FOUNDER_MISSING',
+          message: 'Founder account record could not be verified on the server.',
+        });
+        return;
+      }
+      const ownerUserId = founderRecord ? founderRecord.id : existingOwner ? existingOwner.id : genId('usr');
+      const effectiveHospitalEmail = hospitalEmail || resolvedOwnerEmail;
+
+      try {
+        const tenant: Tenant = {
+          id: tenantId,
+          tenantId,
+          name: organizationName,
+          legalName,
+          edition,
+          subscriptionStatus,
+          primaryContactName: ownerName,
+          primaryContactEmail: resolvedOwnerEmail,
+          primaryContactMobile: ownerMobile,
+          modules,
+          createdAt: ts,
+          createdBy: liveActor!.id,
+          updatedAt: ts,
+          updatedBy: liveActor!.id,
+          version: 1,
+          deletedAt: null,
+        };
+
+        const hospital = {
+          id: hospitalId,
+          tenantId,
+          name: hospitalName,
+          code: hospitalCode,
+          registrationNumber,
+          gstin,
+          phone: hospitalPhone,
+          email: effectiveHospitalEmail,
+          address: {
+            line1: `${branchName} Campus`,
+            city,
+            state,
+            pinCode,
+          },
+          letterhead: {
+            headerTitle: hospitalName,
+            headerSubtitle: `${organizationName} · ${city}`,
+            registrationLine: `Reg. No: ${registrationNumber} | GSTIN: ${gstin}`,
+            footerLine: `${city}, ${state} - ${pinCode} | Ph: ${hospitalPhone}`,
+          },
+          createdAt: ts,
+          createdBy: liveActor!.id,
+          updatedAt: ts,
+          updatedBy: liveActor!.id,
+          version: 1,
+          deletedAt: null,
+        };
+
+        const branch = {
+          id: branchId,
+          tenantId,
+          hospitalId,
+          name: branchName,
+          code: branchCode,
+          phone: hospitalPhone,
+          email: effectiveHospitalEmail,
+          address: {
+            line1: `${branchName} Campus`,
+            city,
+            state,
+            pinCode,
+          },
+          isMain: true,
+          isActive: true,
+          createdAt: ts,
+          createdBy: liveActor!.id,
+          updatedAt: ts,
+          updatedBy: liveActor!.id,
+          version: 1,
+          deletedAt: null,
+        };
+
+        const department = {
+          id: genId('dept'),
+          tenantId,
+          hospitalId,
+          branchId,
+          name: 'General Medicine',
+          code: 'GM',
+          type: 'clinical' as const,
+          isActive: true,
+          createdAt: ts,
+          createdBy: liveActor!.id,
+          updatedAt: ts,
+          updatedBy: liveActor!.id,
+          version: 1,
+          deletedAt: null,
+        };
+
+        let ownerRoleId = '';
+        let adminRoleId = '';
+        const newRoles = Object.entries(ROLE_TEMPLATES)
+          .filter(([k]) => k !== 'super_admin')
+          .map(([key, tpl]) => {
+            const roleId = genId(`role-${key}`);
+            if (key === 'hospital_owner') ownerRoleId = roleId;
+            if (key === 'hospital_admin') adminRoleId = roleId;
+            return {
+              id: roleId,
+              tenantId,
+              code: tpl.code,
+              name: tpl.name,
+              description: tpl.description,
+              isSystem: true,
+              permissions: [...tpl.permissions],
+              createdAt: ts,
+              createdBy: liveActor!.id,
+              updatedAt: ts,
+              updatedBy: liveActor!.id,
+              version: 1,
+              deletedAt: null,
+            };
+          });
+
+        const nextUsers = [...(serverDb.users || [])];
+        let ownerRecordOut: HmsDatabase['users'][number];
+        if (founderRecord) {
+          ownerRecordOut = founderRecord;
+        } else if (existingOwner) {
+          const updatedOwner: HmsDatabase['users'][number] = {
+            ...existingOwner,
+            fullName: ownerName || existingOwner.fullName,
+            username: ownerUsername || existingOwner.username,
+            mobile: ownerMobile || existingOwner.mobile,
+            passwordDemo: '__SERVER_MANAGED__',
+            passwordResetRequired: requirePasswordChange,
+            lastPasswordResetAt: ts,
+            updatedAt: ts,
+            updatedBy: liveActor!.id,
+            version: (existingOwner.version || 1) + 1,
+          };
+          const idx = nextUsers.findIndex((u) => u.id === existingOwner.id);
+          nextUsers[idx] = updatedOwner;
+          ownerRecordOut = updatedOwner;
+        } else {
+          const newOwner: HmsDatabase['users'][number] = {
+            id: ownerUserId,
+            tenantId,
+            fullName: ownerName,
+            email: resolvedOwnerEmail,
+            username: ownerUsername,
+            mobile: ownerMobile,
+            passwordDemo: '__SERVER_MANAGED__',
+            designation: 'Hospital Owner',
+            isSuperAdmin: false,
+            isActive: true,
+            isDemoAccount: false,
+            passwordResetRequired: requirePasswordChange,
+            lastPasswordResetAt: ts,
+            createdAt: ts,
+            createdBy: liveActor!.id,
+            updatedAt: ts,
+            updatedBy: liveActor!.id,
+            version: 1,
+            deletedAt: null,
+          };
+          nextUsers.push(newOwner);
+          ownerRecordOut = newOwner;
+        }
+
+        const membership = {
+          id: genId('mem'),
+          tenantId,
+          userId: ownerUserId,
+          hospitalId,
+          branchId,
+          allowedBranchIds: [branchId],
+          roleIds: [ownerRoleId, adminRoleId].filter(Boolean),
+          isActive: true,
+          status: 'active' as const,
+          createdAt: ts,
+          createdBy: liveActor!.id,
+          updatedAt: ts,
+          updatedBy: liveActor!.id,
+          version: 1,
+          deletedAt: null,
+        };
+
+        const numTypes: { type: NumberingEntityType; prefix: string }[] = [
+          { type: 'uhid', prefix: branchCode },
+          { type: 'bill', prefix: `INV-${branchCode}` },
+          { type: 'receipt', prefix: `RCPT-${branchCode}` },
+          { type: 'lab_accession', prefix: `LAB-${branchCode}` },
+          { type: 'ipd', prefix: `IPD-${branchCode}` },
+        ];
+        const newNumberingConfigs = numTypes.map((nt) => ({
+          id: genId('num'),
+          tenantId,
+          hospitalId,
+          branchId,
+          entityType: nt.type,
+          prefix: nt.prefix,
+          financialYear: '2026-27',
+          padding: 5,
+          nextSequence: 1,
+          createdAt: ts,
+          createdBy: liveActor!.id,
+          updatedAt: ts,
+          updatedBy: liveActor!.id,
+          version: 1,
+          deletedAt: null,
+        }));
+
+        // Apply all changes cleanly using new array references (atomic swap)
+        serverDb.tenants = [...(serverDb.tenants || []), tenant];
+        serverDb.hospitals = [...(serverDb.hospitals || []), hospital];
+        serverDb.branches = [...(serverDb.branches || []), branch];
+        serverDb.departments = [...(serverDb.departments || []), department];
+        serverDb.roles = [...(serverDb.roles || []), ...newRoles];
+        serverDb.users = nextUsers;
+        serverDb.memberships = [...(serverDb.memberships || []), membership];
+        serverDb.numberingConfigs = [...(serverDb.numberingConfigs || []), ...newNumberingConfigs];
+
+        if (!isLinkingFounder) {
+          const { salt, hash } = hashPasswordScrypt(ownerPassword);
+          serverCreds[ownerUserId] = {
+            userId: ownerUserId,
+            email: resolvedOwnerEmail,
+            salt,
+            hash,
+            source: 'changed',
+            updatedAt: ts,
+          };
+          writeFileAtomic(CREDS_FILE, JSON.stringify(serverCreds, null, 2));
+        }
+
+        if (idempotencyKey) {
+          serverMeta.provisionedKeys = {
+            ...(serverMeta.provisionedKeys || {}),
+            [idempotencyKey]: { tenantId, hospitalId, branchId, ownerUserId, createdAt: ts },
+          };
+        }
+
+        appendServerAudit(
+          {
+            userId: liveActor!.id,
+            userName: liveActor!.fullName,
+            actorRole: 'Platform Super Admin',
+            tenantId: 'platform',
+            hospitalId: 'platform',
+          },
+          'create',
+          'platform_tenants',
+          tenantId,
+          `Onboarded tenant "${tenant.name}" (${tenant.edition}, hospital ${hospitalCode}, branch ${branchCode}, owner ${resolvedOwnerEmail})`
+        );
+
+        persistServerState(sourceClientId, null, true);
+
+        res.status(201).json({
+          ok: true,
+          deduplicated: false,
+          revision: serverMeta.revision,
+          updatedAt: serverMeta.updatedAt,
+          tenant,
+          hospital,
+          branch,
+          owner: {
+            id: ownerRecordOut.id,
+            fullName: ownerRecordOut.fullName,
+            email: ownerRecordOut.email,
+            username: ownerRecordOut.username,
+            requirePasswordChange: isLinkingFounder ? false : requirePasswordChange,
+            founderPasswordPreserved: isLinkingFounder,
+          },
+          db: filterDbForAllowedTenants(serverDb, null),
+        });
+      } catch (err) {
+        // Full rollback on any failure so zero partial tenant/owner records survive
+        serverDb.tenants = prevDbSnapshot.tenants;
+        serverDb.hospitals = prevDbSnapshot.hospitals;
+        serverDb.branches = prevDbSnapshot.branches;
+        serverDb.departments = prevDbSnapshot.departments;
+        serverDb.roles = prevDbSnapshot.roles;
+        serverDb.users = prevDbSnapshot.users;
+        serverDb.memberships = prevDbSnapshot.memberships;
+        serverDb.numberingConfigs = prevDbSnapshot.numberingConfigs;
+        serverDb.auditEvents = prevDbSnapshot.auditEvents;
+        serverDb.auditSequence = prevDbSnapshot.auditSequence;
+        serverCreds = prevCredsSnapshot;
+        serverMeta = prevMetaSnapshot;
+        pendingPgDirty.delete('db');
+        pendingPgDirty.delete('creds');
+        pendingPgDirty.delete('meta');
+        if (!isLinkingFounder) {
+          try {
+            writeFileAtomic(CREDS_FILE, JSON.stringify(prevCredsSnapshot, null, 2));
+          } catch {
+            // ignore rollback disk restore error
+          }
+        }
+        console.error('[taqvion] tenant provision rollback:', err);
+        res.status(500).json({
+          code: 'PROVISION_FAILED',
+          message: err instanceof Error ? err.message : 'Tenant provisioning failed and all changes were rolled back.',
+        });
+      }
     });
 
     app.get('/api/v1/backups/status', (req, res) => {

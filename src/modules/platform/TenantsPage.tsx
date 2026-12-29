@@ -1,7 +1,8 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Plus, Sliders, RefreshCw } from 'lucide-react';
 import { api } from '../../api';
+import { subscribeCloudSync } from '../../api/cloudSync';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import type { HmsModuleKey, SubscriptionStatus, Tenant } from '../../types/tenant';
@@ -44,6 +45,16 @@ export function TenantsPage() {
   const [nextStatus, setNextStatus] = useState<SubscriptionStatus>('active');
   const [statusReason, setStatusReason] = useState('');
   const [statusError, setStatusError] = useState('');
+
+  useEffect(() => {
+    let lastTick = -1;
+    return subscribeCloudSync((st) => {
+      if (lastTick !== -1 && st.remoteSyncTick !== lastTick) {
+        setRefreshTick((t) => t + 1);
+      }
+      lastTick = st.remoteSyncTick;
+    });
+  }, []);
 
   const tenants = useMemo(() => {
     void refreshTick;

@@ -93,6 +93,7 @@ let retryAttempt = 0;
 let pushing = false;
 let pulling = false;
 let activeAuthToken: string | null = null;
+let memoryOfflineQueue: QueuedSyncMutation[] | null = null;
 const statusListeners = new Set<(s: CloudSyncStatus) => void>();
 
 function emitStatus(patch: Partial<CloudSyncStatus>): void {
@@ -152,42 +153,68 @@ function authHeaders(extra?: Record<string, string>): Record<string, string> {
 
 function loadOfflineQueue(): QueuedSyncMutation[] {
   if (typeof window === 'undefined') return [];
+  if (memoryOfflineQueue && memoryOfflineQueue.length > 0) {
+    return memoryOfflineQueue;
+  }
   try {
     const raw = window.localStorage.getItem(SYNC_QUEUE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
   } catch {
-    return [];
+    return memoryOfflineQueue ?? [];
   }
 }
 
 function saveOfflineQueue(queue: QueuedSyncMutation[]): void {
   if (typeof window === 'undefined') return;
-  try {
-    if (queue.length === 0) {
+  if (queue.length === 0) {
+    memoryOfflineQueue = null;
+    try {
       window.localStorage.removeItem(SYNC_QUEUE_KEY);
-    } else {
-      // Always preserve the latest full snapshot merged with all accumulated tombstones
-      const combinedTombstones: Record<string, Record<string, string>> = {};
-      for (const q of queue) {
-        if (!q.tombstones) continue;
-        for (const [col, map] of Object.entries(q.tombstones)) {
-          if (!combinedTombstones[col]) combinedTombstones[col] = {};
-          Object.assign(combinedTombstones[col], map);
-        }
-      }
-      const latest = queue[queue.length - 1];
-      const compacted: QueuedSyncMutation = {
-        ...latest,
-        tombstones: Object.keys(combinedTombstones).length > 0 ? combinedTombstones : latest.tombstones,
-      };
-      window.localStorage.setItem(SYNC_QUEUE_KEY, JSON.stringify([compacted]));
+    } catch {
+      // ignore storage cleanup errors
     }
-  } catch {
-    // ignore storage quota errors gracefully
+    emitStatus({ pendingMutations: 0 });
+    return;
   }
-  emitStatus({ pendingMutations: queue.length });
+  // Always preserve the latest full snapshot merged with all accumulated tombstones
+  const combinedTombstones: Record<string, Record<string, string>> = {};
+  for (const q of queue) {
+    if (!q.tombstones) continue;
+    for (const [col, map] of Object.entries(q.tombstones)) {
+      if (!combinedTombstones[col]) combinedTombstones[col] = {};
+      Object.assign(combinedTombstones[col], map);
+    }
+  }
+  const latest = queue[queue.length - 1];
+  const compacted: QueuedSyncMutation = {
+    ...latest,
+    tombstones: Object.keys(combinedTombstones).length > 0 ? combinedTombstones : latest.tombstones,
+  };
+  memoryOfflineQueue = [compacted];
+  try {
+    window.localStorage.setItem(SYNC_QUEUE_KEY, JSON.stringify([compacted]));
+    memoryOfflineQueue = null;
+  } catch {
+    // Keep the compacted mutation in memory so flushSyncNow still uploads it reliably
+  }
+  emitStatus({ pendingMutations: 1 });
+}
+
+/** Apply an authoritative server snapshot returned by an atomic server mutation (e.g. tenant provisioning). */
+export function applyServerSnapshot(db: HmsDatabase, revision?: number, updatedAt?: string): void {
+  if (!db || db.schemaVersion !== 11) return;
+  replaceDbFromServer(db);
+  saveOfflineQueue([]);
+  clearPendingTombstones();
+  emitStatus({
+    state: 'synced',
+    revision: typeof revision === 'number' ? revision : status.revision,
+    lastSyncedAt: updatedAt ?? new Date().toISOString(),
+    lastError: null,
+    remoteSyncTick: status.remoteSyncTick + 1,
+  });
 }
 
 function makeMutationId(): string {

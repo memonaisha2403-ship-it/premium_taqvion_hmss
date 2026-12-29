@@ -1,14 +1,14 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { ArrowLeft, ArrowRight, CheckCircle2 } from 'lucide-react';
-import { api, getDb } from '../../api';
-import { flushSyncNow, pullServerSnapshot, syncLocalChangesToServerNow } from '../../api/cloudSync';
+import { applyServerSnapshot } from '../../api/cloudSync';
+import type { HmsDatabase } from '../../api/store';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
-import type { HmsModuleKey } from '../../types/tenant';
+import type { HmsModuleKey, Tenant } from '../../types/tenant';
 import { Button, Input, Select } from '../../components/ui';
 
 const wizardSchema = z.object({
@@ -65,6 +65,10 @@ export function CreateTenantWizard() {
   const [step, setStep] = useState(0);
   const [modules, setModules] = useState<Record<HmsModuleKey, boolean>>(DEFAULT_MODULES);
   const [submitError, setSubmitError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const idempotencyKeyRef = useRef(
+    `prov-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+  );
 
   const [requirePasswordChange, setRequirePasswordChange] = useState(true);
   const [createdSummary, setCreatedSummary] = useState<{
@@ -106,71 +110,98 @@ export function CreateTenantWizard() {
   };
 
   const onSubmit = async (data: WizardForm) => {
+    if (submitting) return;
     setSubmitError('');
+    if (!session?.sessionToken) {
+      setSubmitError('Your Founder session token is missing or expired. Please sign in again.');
+      return;
+    }
+
+    setSubmitting(true);
     try {
       const normalizedOwnerEmail = data.ownerEmail.trim().toLowerCase();
-      const created = api.tenants.createFromWizard(session, {
-        ...data,
-        ownerUsername: data.ownerUsername?.trim() || undefined,
-        requirePasswordChange,
-        modules,
+      const res = await fetch('/api/v1/platform/tenants/provision', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${session.sessionToken}`,
+        },
+        body: JSON.stringify({
+          idempotencyKey: idempotencyKeyRef.current,
+          organizationName: data.organizationName.trim(),
+          legalName: data.legalName.trim(),
+          edition: data.edition,
+          subscriptionStatus: data.subscriptionStatus,
+          hospitalName: data.hospitalName.trim(),
+          hospitalCode: data.hospitalCode.trim().toUpperCase(),
+          registrationNumber: data.registrationNumber.trim(),
+          gstin: data.gstin.trim().toUpperCase(),
+          branchName: data.branchName.trim(),
+          branchCode: data.branchCode.trim().toUpperCase(),
+          city: data.city.trim(),
+          state: data.state.trim(),
+          pinCode: data.pinCode.trim(),
+          hospitalPhone: data.hospitalPhone.trim(),
+          hospitalEmail: data.hospitalEmail.trim().toLowerCase(),
+          ownerName: data.ownerName.trim(),
+          ownerEmail: normalizedOwnerEmail,
+          ownerUsername: data.ownerUsername?.trim() || undefined,
+          ownerMobile: data.ownerMobile.trim(),
+          ownerPassword: data.ownerPassword,
+          requirePasswordChange,
+          modules,
+        }),
       });
 
-      const ownerUser = getDb().users.find(
-        (u) => u.deletedAt === null && u.email.trim().toLowerCase() === normalizedOwnerEmail
-      );
+      const ct = res.headers.get('content-type') || '';
+      const payload = (ct.includes('application/json') ? await res.json().catch(() => null) : null) as {
+        ok?: boolean;
+        message?: string;
+        revision?: number;
+        updatedAt?: string;
+        tenant?: Tenant;
+        owner?: {
+          email?: string;
+          username?: string;
+          requirePasswordChange?: boolean;
+          founderPasswordPreserved?: boolean;
+        };
+        db?: HmsDatabase;
+      } | null;
 
-      const flushed = await flushSyncNow();
-      if (!flushed) {
-        const synced = await syncLocalChangesToServerNow();
-        if (!synced) {
-          throw new Error(
-            'Hospital created locally, but could not confirm central server sync. Check connection and sync from Cloud Status before sharing login credentials.'
-          );
-        }
+      if (!res.ok || !payload?.ok) {
+        throw new Error(
+          payload?.message || `Failed to provision hospital tenant (HTTP ${res.status}). No partial records were created.`
+        );
       }
 
-      const isFounderEmail = normalizedOwnerEmail === 'taqvion91@gmail.com';
-      if (!isFounderEmail && session.sessionToken) {
-        const credRes = await fetch('/api/v1/auth/admin-reset-password', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${session.sessionToken}`,
-          },
-          body: JSON.stringify({
-            userId: ownerUser?.id,
-            email: normalizedOwnerEmail,
-            newPassword: data.ownerPassword,
-            requireChangeOnNextLogin: requirePasswordChange,
-          }),
-        });
-        if (!credRes.ok) {
-          const errBody = (await credRes.json().catch(() => ({}))) as { message?: string };
-          throw new Error(
-            errBody.message ||
-              'Hospital was created, but setting the owner password on the central server failed. Please try resetting the password.'
-          );
-        }
-        await pullServerSnapshot(false);
+      if (payload.db) {
+        applyServerSnapshot(payload.db, payload.revision, payload.updatedAt);
       }
 
+      const founderPasswordPreserved = Boolean(payload.owner?.founderPasswordPreserved);
+      const savedOwnerEmail = payload.owner?.email || normalizedOwnerEmail;
       pushToast({
         variant: 'success',
-        title: `Hospital "${created.name}" provisioned`,
-        message: isFounderEmail
-          ? `Linked to founder account (${normalizedOwnerEmail}). Your existing founder password remains unchanged.`
-          : `Owner account ${normalizedOwnerEmail} and password saved on central server.`,
+        title: `Hospital "${data.hospitalName.trim()}" provisioned`,
+        message: founderPasswordPreserved
+          ? `Linked to founder account (${savedOwnerEmail}). Your existing founder password remains unchanged.`
+          : `Owner account ${savedOwnerEmail} and password saved on central server.`,
       });
       setCreatedSummary({
-        hospitalName: data.hospitalName,
-        ownerEmail: normalizedOwnerEmail,
-        ownerUsername: data.ownerUsername?.trim() || undefined,
-        requirePasswordChange: isFounderEmail ? false : requirePasswordChange,
-        founderPasswordPreserved: isFounderEmail,
+        hospitalName: data.hospitalName.trim(),
+        ownerEmail: savedOwnerEmail,
+        ownerUsername: payload.owner?.username || data.ownerUsername?.trim() || undefined,
+        requirePasswordChange: founderPasswordPreserved ? false : requirePasswordChange,
+        founderPasswordPreserved,
       });
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : 'Unable to create tenant');
+      setSubmitError(
+        err instanceof Error ? err.message : 'Unable to provision hospital tenant. Please retry.'
+      );
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -489,9 +520,11 @@ export function CreateTenantWizard() {
             <Button
               type="submit"
               variant="primary"
+              isLoading={submitting}
+              disabled={submitting}
               leftIcon={<CheckCircle2 className="h-4 w-4" />}
             >
-              Provision Tenant
+              {submitting ? 'Provisioning...' : 'Provision Tenant'}
             </Button>
           )}
         </div>
