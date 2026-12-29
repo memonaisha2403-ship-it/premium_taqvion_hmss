@@ -1507,7 +1507,13 @@ function filterDbForPatientSession(db: HmsDatabase, claims: AuthClaims): HmsData
     appointments: (sanitized.appointments || []).filter((a) => a.tenantId === tid && allowedPatientIds.has(a.patientId) && a.deletedAt === null),
     queueTokens: (sanitized.queueTokens || []).filter((q) => q.tenantId === tid && allowedPatientIds.has(q.patientId) && q.deletedAt === null),
     labReportVersions: (sanitized.labReportVersions || []).filter(
-      (r) => r.tenantId === tid && allowedPatientIds.has(r.patientId) && r.status === 'released' && r.deletedAt === null
+      (r) =>
+        r.tenantId === tid &&
+        allowedPatientIds.has(r.patientId) &&
+        allowedPatients.some((p) => p.id === r.patientId && p.hospitalId === r.hospitalId) &&
+        r.status === 'released' &&
+        !r.isDraftPreview &&
+        r.deletedAt === null
     ),
     radOrders: (sanitized.radOrders || []).filter(
       (r) => r.tenantId === tid && allowedPatientIds.has(r.patientId) && r.status === 'final' && r.deletedAt === null

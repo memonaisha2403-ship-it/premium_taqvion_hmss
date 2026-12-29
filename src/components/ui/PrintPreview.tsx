@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { Printer, X } from 'lucide-react';
+import { Download, Printer, X } from 'lucide-react';
 import { Button } from './Button';
 import type { LetterheadConfig } from '../../types/tenant';
 
@@ -11,9 +11,12 @@ interface PrintPreviewProps {
   onClose: () => void;
   title: string;
   letterhead?: LetterheadConfig;
+  headerContactLine?: string;
   defaultPaperSize?: PrintPaperSize;
   showPaperSelector?: boolean;
   onBeforePrint?: () => void;
+  onDownloadPdf?: () => void;
+  downloadLabel?: string;
   children: ReactNode;
 }
 
@@ -34,9 +37,12 @@ export function PrintPreview({
   onClose,
   title,
   letterhead,
+  headerContactLine,
   defaultPaperSize = 'a4',
   showPaperSelector = true,
   onBeforePrint,
+  onDownloadPdf,
+  downloadLabel = 'Download PDF',
   children,
 }: PrintPreviewProps) {
   const [paperSize, setPaperSize] = useState<PrintPaperSize>(defaultPaperSize);
@@ -124,6 +130,16 @@ export function PrintPreview({
                 ))}
               </div>
             )}
+            {onDownloadPdf && (
+              <Button
+                variant="outline"
+                size="sm"
+                leftIcon={<Download className="h-4 w-4" />}
+                onClick={onDownloadPdf}
+              >
+                {downloadLabel}
+              </Button>
+            )}
             <Button
               variant="primary"
               size="sm"
@@ -186,6 +202,11 @@ export function PrintPreview({
                   <p className={`${paperSize === 'thermal80' ? 'text-[9px]' : 'text-[11px]'} font-mono text-slate-500 mt-0.5`}>
                     {letterhead.registrationLine}
                   </p>
+                  {headerContactLine && (
+                    <p className={`${paperSize === 'thermal80' ? 'text-[9px]' : 'text-[11px]'} text-slate-500 mt-0.5`}>
+                      {headerContactLine}
+                    </p>
+                  )}
                 </div>
               </div>
             </div>

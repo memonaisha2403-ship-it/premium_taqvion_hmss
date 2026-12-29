@@ -5,7 +5,9 @@ import {
   CheckCircle2,
   ClipboardPlus,
   Clock,
+  Download,
   FileEdit,
+  Eye,
   FlaskConical,
   Plus,
   Printer,
@@ -14,11 +16,13 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api } from '../../api';
+import { subscribeCloudSync } from '../../api/cloudSync';
 import { useAuthStore } from '../../store/useAuthStore';
 import { toast } from '../../store/useToastStore';
 import type { LabReportVersion, LabSpecimenStatus, LabWorkOrder } from '../../types/lis';
 import { Button, Input, Modal, StatusChip, type StatusTone } from '../../components/ui';
 import { formatISTDateTime } from '../../utils/format';
+import { downloadLabReportPdf } from '../../utils/labReportPdf';
 import { LabBarcodeModal } from './LabBarcodeModal';
 import { LabReportPrintModal } from './LabReportPrintModal';
 import { LabCataloguePanel } from './LabCataloguePanel';
@@ -63,6 +67,7 @@ export function LabWorkspacePage() {
   const [readBackPerson, setReadBackPerson] = useState('');
   const [readBackNote, setReadBackNote] = useState('');
   const [printReport, setPrintReport] = useState<LabReportVersion | null>(null);
+  const [printAutoPrint, setPrintAutoPrint] = useState(false);
   const [correctionReport, setCorrectionReport] = useState<LabReportVersion | null>(null);
 
   useEffect(() => {
@@ -70,7 +75,43 @@ export function LabWorkspacePage() {
     return () => window.clearInterval(id);
   }, []);
 
+  useEffect(() => {
+    let lastTick = 0;
+    return subscribeCloudSync((sync) => {
+      if (sync.remoteSyncTick !== lastTick) {
+        lastTick = sync.remoteSyncTick;
+        setVersionTick((v) => v + 1);
+      }
+    });
+  }, []);
+
   const refresh = () => setVersionTick((v) => v + 1);
+
+  const openReportModal = (report: LabReportVersion, autoPrint = false) => {
+    setPrintAutoPrint(autoPrint);
+    setPrintReport(report);
+  };
+
+  const handleOpenDraftPreview = (wo: LabWorkOrder) => {
+    if (!session) return;
+    try {
+      const preview = api.lis.getReportPreview(session, wo.id);
+      openReportModal(preview, false);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to preview report');
+    }
+  };
+
+  const handleDownloadPdf = (report: LabReportVersion) => {
+    if (!session) return;
+    try {
+      const hospitalMeta = api.lis.getHospitalInfo(session, report.hospitalId);
+      const filename = downloadLabReportPdf(report, hospitalMeta);
+      toast.success(`Downloaded ${filename}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to download PDF');
+    }
+  };
 
   const data = useMemo(() => {
     if (!session) return null;
@@ -371,7 +412,11 @@ export function LabWorkspacePage() {
               const relatedReports = data.reportVersions
                 .filter((r) => r.labWorkOrderId === wo.id)
                 .sort((a, b) => b.versionNumber - a.versionNumber);
-              const latestReport = relatedReports[0];
+              const latestReleasedReport =
+                relatedReports.find((r) => r.status === 'released') ?? relatedReports[0];
+              const isSameUserAsTech =
+                wo.verifiedBy === session.userId || wo.enteredBy === session.userId;
+              const hasSavedResults = wo.resultValues.length > 0;
 
               return (
                 <div
@@ -388,7 +433,12 @@ export function LabWorkspacePage() {
                         {wo.priority !== 'routine' && (
                           <StatusChip tone="red" label={wo.priority.toUpperCase()} />
                         )}
-                        {wo.isOutsourced && <StatusChip tone="amber" label="Outsourced" />}
+                        {wo.isOutsourced && (
+                          <StatusChip
+                            tone="amber"
+                            label={wo.outsourcedLabName ? `Outsourced · ${wo.outsourcedLabName}` : 'Outsourced'}
+                          />
+                        )}
                       </div>
                       <h3 className="text-sm font-bold text-[#020B2D] mt-1">
                         {wo.testName}{' '}
@@ -400,6 +450,11 @@ export function LabWorkspacePage() {
                         <strong>{wo.patientName}</strong> ·{' '}
                         <span className="font-mono">{wo.patientUhid}</span> · {wo.patientAgeYears}Y/{wo.patientSex} ·{' '}
                         Ordered by {wo.orderingDoctorName}
+                        {wo.barcodeValue && (
+                          <>
+                            {' '}· Barcode: <span className="font-mono">{wo.barcodeValue}</span>
+                          </>
+                        )}
                         {wo.recollectCount > 0 && ` · Recollect #${wo.recollectCount}`}
                       </div>
                     </div>
@@ -495,18 +550,24 @@ export function LabWorkspacePage() {
                         <Button
                           size="sm"
                           variant="primary"
+                          disabled={isSameUserAsTech}
+                          title={
+                            isSameUserAsTech
+                              ? 'A different authorized pathologist must validate results you entered or verified.'
+                              : 'Validate verified results before releasing the final report'
+                          }
                           leftIcon={<ShieldCheck className="h-3.5 w-3.5" />}
                           onClick={() => {
                             try {
                               api.lis.validateByPathologist(session, wo.id);
-                              toast.success(`Pathologist validated ${wo.accessionNumber}.`);
+                              toast.success(`Pathologist validated ${wo.accessionNumber}. Ready to release.`);
                               refresh();
                             } catch (err) {
                               toast.error(err instanceof Error ? err.message : 'Validation failed');
                             }
                           }}
                         >
-                          Pathologist Validate
+                          Validate Report
                         </Button>
                       )}
                       {can('lab.sign') && wo.status === 'validated' && (
@@ -516,7 +577,7 @@ export function LabWorkspacePage() {
                           onClick={() => {
                             try {
                               const rpt = api.lis.releaseReport(session, wo.id);
-                              toast.success(`Released ${rpt.reportNumber} to clinician inbox.`);
+                              toast.success(`Released ${rpt.reportNumber} to clinician inbox & Patient Portal.`);
                               refresh();
                             } catch (err) {
                               toast.error(err instanceof Error ? err.message : 'Release failed');
@@ -526,18 +587,67 @@ export function LabWorkspacePage() {
                           Release Report
                         </Button>
                       )}
-                      {latestReport && (
+                      {wo.status !== 'released' && hasSavedResults && (
                         <Button
                           size="sm"
                           variant="outline"
-                          leftIcon={<Printer className="h-3.5 w-3.5" />}
-                          onClick={() => setPrintReport(latestReport)}
+                          leftIcon={<Eye className="h-3.5 w-3.5" />}
+                          onClick={() => handleOpenDraftPreview(wo)}
                         >
-                          Print PDF
+                          {wo.status === 'resulted'
+                            ? 'Preview Draft PDF'
+                            : wo.status === 'validated'
+                            ? 'View Validated PDF'
+                            : 'Preview PDF'}
                         </Button>
+                      )}
+                      {wo.status === 'released' && latestReleasedReport && (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            leftIcon={<Printer className="h-3.5 w-3.5" />}
+                            onClick={() => openReportModal(latestReleasedReport, false)}
+                          >
+                            Print PDF
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            leftIcon={<Download className="h-3.5 w-3.5" />}
+                            onClick={() => handleDownloadPdf(latestReleasedReport)}
+                          >
+                            Download PDF
+                          </Button>
+                        </>
                       )}
                     </div>
                   </div>
+
+                  {/* Role / Approval Status Guidance (never leave reports silently stuck) */}
+                  {wo.status === 'resulted' && (
+                    <div className="rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-2 text-[11px] text-blue-950">
+                      <strong>Draft Results Saved:</strong> Preview Draft PDF is watermarked and hidden from the Patient Portal.
+                      {can('lab.update')
+                        ? ' Click Tech Verify to submit this investigation for Pathologist validation.'
+                        : ' Awaiting Lab Technician verification (requires lab.update permission).'}
+                    </div>
+                  )}
+                  {wo.status === 'verified' && !can('lab.sign') && (
+                    <div className="rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-[11px] text-amber-950">
+                      <strong>Awaiting Pathologist Validation:</strong> Results are technician-verified. Final PDF and Patient Portal release require an authorized Pathologist (<span className="font-mono">lab.sign</span>). Preview PDF is watermarked as NOT RELEASED.
+                    </div>
+                  )}
+                  {wo.status === 'verified' && can('lab.sign') && isSameUserAsTech && (
+                    <div className="rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-[11px] text-amber-950">
+                      <strong>Dual-User Check:</strong> You entered or verified this investigation. Sign in as a different authorized Pathologist to validate and release it.
+                    </div>
+                  )}
+                  {wo.status === 'validated' && !can('lab.sign') && (
+                    <div className="rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-[11px] text-emerald-950">
+                      <strong>Validated — Pending Release:</strong> Pathologist validation is complete. An authorized Pathologist (<span className="font-mono">lab.sign</span>) must click <strong>Release Report</strong> to publish the final PDF to the Results Inbox and Patient Portal.
+                    </div>
+                  )}
 
                   {wo.rejectionReason && (
                     <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-900">
@@ -622,9 +732,18 @@ export function LabWorkspacePage() {
                   )}
 
                   <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-500 border-t border-slate-100 pt-2">
-                    <span>Collected: {wo.collectedByName ?? 'Pending'}</span>
-                    <span>Tech Verified: {wo.verifiedByName ?? 'Pending'}</span>
-                    <span>Pathologist Validated: {wo.validatedByName ?? 'Pending'}</span>
+                    <span>
+                      Collected: {wo.collectedByName ? `${wo.collectedByName}${wo.collectedAt ? ` (${formatISTDateTime(wo.collectedAt)})` : ''}` : 'Pending'}
+                    </span>
+                    <span>
+                      Tech Verified: {wo.verifiedByName ? `${wo.verifiedByName}${wo.verifiedAt ? ` (${formatISTDateTime(wo.verifiedAt)})` : ''}` : 'Pending'}
+                    </span>
+                    <span>
+                      Pathologist Validated: {wo.validatedByName ? `${wo.validatedByName}${wo.validatedAt ? ` (${formatISTDateTime(wo.validatedAt)})` : ''}` : 'Pending'}
+                    </span>
+                    <span>
+                      Released: {wo.releasedAt ? `${wo.releasedByName ? `${wo.releasedByName} ` : ''}(${formatISTDateTime(wo.releasedAt)})` : 'Not released'}
+                    </span>
                   </div>
                 </div>
               );
@@ -720,14 +839,24 @@ export function LabWorkspacePage() {
                           </Button>
                         )}
                         {(ver.status === 'released' || ver.status === 'superseded') && (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            leftIcon={<Printer className="h-3.5 w-3.5" />}
-                            onClick={() => setPrintReport(ver)}
-                          >
-                            View / Print V{ver.versionNumber}
-                          </Button>
+                          <>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              leftIcon={<Printer className="h-3.5 w-3.5" />}
+                              onClick={() => openReportModal(ver, false)}
+                            >
+                              View / Print V{ver.versionNumber}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              leftIcon={<Download className="h-3.5 w-3.5" />}
+                              onClick={() => handleDownloadPdf(ver)}
+                            >
+                              Download PDF
+                            </Button>
+                          </>
                         )}
                       </div>
                     </div>
@@ -783,10 +912,14 @@ export function LabWorkspacePage() {
 
       <LabReportPrintModal
         open={Boolean(printReport)}
-        onClose={() => setPrintReport(null)}
+        onClose={() => {
+          setPrintReport(null);
+          setPrintAutoPrint(false);
+        }}
         report={printReport}
+        autoPrint={printAutoPrint}
         versionChain={
-          printReport
+          printReport && !printReport.isDraftPreview
             ? data.reportVersions
                 .filter((r) => r.labWorkOrderId === printReport.labWorkOrderId)
                 .sort((a, b) => a.versionNumber - b.versionNumber)

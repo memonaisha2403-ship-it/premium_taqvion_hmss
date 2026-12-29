@@ -8,6 +8,8 @@ import { allocateNumber, generateId, getDb, persistDb, saveStoredSession, type H
 import { recordAudit, requirePermission } from './guard';
 import { nowISO } from '../utils/format';
 import { isScheduleBookable } from './doctorDirectory';
+import { formatHospitalAddressLine } from './lis';
+import type { LabReportVersion } from '../types/lis';
 
 function isProductionRuntime(): boolean {
   const viteProd =
@@ -231,8 +233,10 @@ export const patientPortalApi = {
           .filter(
             (r) =>
               r.tenantId === session.tenantId &&
+              r.hospitalId === activePatient.hospitalId &&
               r.patientId === activePatient.id &&
               r.status === 'released' &&
+              !r.isDraftPreview &&
               r.deletedAt === null
           )
           .sort((a, b) => b.releasedAt.localeCompare(a.releasedAt));
@@ -330,6 +334,13 @@ export const patientPortalApi = {
       activePatient,
       guardianConsentBlocked,
       hospitalName: hospital?.name ?? 'Arogya Care Hospital',
+      hospitalMeta: {
+        name: hospital?.name ?? 'Arogya Care Hospital',
+        phone: hospital?.phone,
+        email: hospital?.email,
+        addressLine: formatHospitalAddressLine(hospital?.address),
+        letterhead: hospital?.letterhead,
+      },
       branchName: branch?.name ?? 'Ahmedabad Main',
       appointments,
       queueStatus: activeToken
@@ -353,6 +364,38 @@ export const patientPortalApi = {
       doctors,
       preferences,
     };
+  },
+
+  getPatientLabReportForPrint(
+    session: SessionContext,
+    selectedPatientId: string | undefined,
+    reportId: string
+  ): LabReportVersion {
+    const db = getDb();
+    requirePermission(db, session, 'patient_portal.view', 'patient_portal');
+    const { activePatient, guardianConsentBlocked } = assertPortalPatientAccess(
+      db,
+      session,
+      selectedPatientId
+    );
+    if (guardianConsentBlocked) {
+      throw new ForbiddenError('Guardian consent is required to view this minor family member’s lab report.');
+    }
+    const report = db.labReportVersions.find((r) => r.id === reportId && r.deletedAt === null);
+    if (!report) {
+      throw new NotFoundError('Released laboratory report not found.');
+    }
+    if (
+      report.tenantId !== session.tenantId ||
+      report.hospitalId !== activePatient.hospitalId ||
+      report.patientId !== activePatient.id
+    ) {
+      throw new ForbiddenError('Access denied: This laboratory report does not belong to the selected patient profile.');
+    }
+    if (report.status !== 'released' || report.isDraftPreview) {
+      throw new ForbiddenError('Access denied: Only hospital-released laboratory reports are accessible in the Patient Portal.');
+    }
+    return report;
   },
 
   bookAppointment(

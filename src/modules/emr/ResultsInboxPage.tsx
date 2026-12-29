@@ -1,7 +1,8 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AlertTriangle, CheckCircle2 } from 'lucide-react';
 import { api } from '../../api';
+import { subscribeCloudSync } from '../../api/cloudSync';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import type { LabDiagnosticResult } from '../../types/emr';
@@ -16,6 +17,16 @@ export function ResultsInboxPage() {
   const [tick, setTick] = useState(0);
   const [ackTarget, setAckTarget] = useState<LabDiagnosticResult | null>(null);
   const [ackNote, setAckNote] = useState('');
+
+  useEffect(() => {
+    let lastTick = 0;
+    return subscribeCloudSync((sync) => {
+      if (sync.remoteSyncTick !== lastTick) {
+        lastTick = sync.remoteSyncTick;
+        setTick((t) => t + 1);
+      }
+    });
+  }, []);
 
   const results = useMemo(() => {
     void tick;

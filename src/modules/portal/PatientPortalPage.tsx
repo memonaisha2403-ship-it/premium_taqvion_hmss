@@ -6,7 +6,9 @@ import {
   CheckCircle2,
   Copy,
   CreditCard,
+  Download,
   ExternalLink,
+  Eye,
   FileCheck2,
   HeartHandshake,
   HelpCircle,
@@ -39,7 +41,9 @@ import type { LanguageCode } from '../../types/auth';
 import type { DpdpRequestType } from '../../types/compliance';
 import type { ConsentType } from '../../types/patient';
 import type { ManualPaymentSubmission, PatientPaymentQrPublic } from '../../types/paymentQr';
+import type { LabReportVersion } from '../../types/lis';
 import { formatINR, formatISTDateTime } from '../../utils/format';
+import { downloadLabReportPdf } from '../../utils/labReportPdf';
 import { normalizeGoogleMeetHref } from '../../utils/whatsappLink';
 import { Button, ErrorState, Input, Modal, Select, StatusChip, Textarea } from '../../components/ui';
 import { HospitalBrandMark } from '../../components/common/HospitalBrandMark';
@@ -48,6 +52,7 @@ import { OfflineIndicator } from '../../components/layout/OfflineIndicator';
 import { TelemedicineRoomModal } from '../telemedicine/TelemedicineRoomModal';
 import { SmartPatientCardModal } from '../../components/patients/SmartPatientCardModal';
 import { PatientAfterCareCard } from '../../components/portal/PatientAfterCareCard';
+import { LabReportPrintModal } from '../lis/LabReportPrintModal';
 
 type PortalTab = 'home' | 'appointments' | 'records' | 'bills' | 'consent';
 
@@ -126,6 +131,8 @@ export function PatientPortalPage() {
   const [complaint, setComplaint] = useState('');
   const [activeTeleRoomId, setActiveTeleRoomId] = useState<string | null>(null);
   const [smartIdOpen, setSmartIdOpen] = useState(false);
+  const [selectedLabReportForPdf, setSelectedLabReportForPdf] = useState<LabReportVersion | null>(null);
+  const [labReportAutoPrint, setLabReportAutoPrint] = useState(false);
 
   // Hospital-wise patient-safe teleconsult doctors & slots
   const [teleDoctors, setTeleDoctors] = useState<
@@ -191,6 +198,45 @@ export function PatientPortalPage() {
   }, [session, selectedPatientId, tick]);
 
   const refresh = () => setTick((t) => t + 1);
+
+  const handleSwitchFamilyProfile = (patientId: string) => {
+    setSelectedPatientId(patientId);
+    setSelectedLabReportForPdf(null);
+    setLabReportAutoPrint(false);
+    setActiveTeleRoomId(null);
+    setPayBillId(null);
+    setRevokeConsentId(null);
+    setSmartIdOpen(false);
+    if (session?.sessionToken) {
+      void pullServerSnapshot(false).then((updated) => {
+        if (updated) setTick((t) => t + 1);
+      });
+    }
+  };
+
+  const handlePortalLabAction = (reportId: string, mode: 'view' | 'download' | 'print') => {
+    if (!session || !data.dash?.activePatient) return;
+    try {
+      const authorized = api.patientPortal.getPatientLabReportForPrint(
+        session,
+        data.dash.activePatient.id,
+        reportId
+      );
+      if (mode === 'download') {
+        const filename = downloadLabReportPdf(authorized, data.dash.hospitalMeta);
+        pushToast({ variant: 'success', title: 'Lab report downloaded', message: filename });
+      } else {
+        setLabReportAutoPrint(mode === 'print');
+        setSelectedLabReportForPdf(authorized);
+      }
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Unable to open lab report',
+        message: err instanceof Error ? err.message : 'Report access denied.',
+      });
+    }
+  };
 
   useEffect(() => {
     if (!session?.sessionToken) return;
@@ -722,7 +768,7 @@ export function PatientPortalPage() {
                 <button
                   key={member.id}
                   type="button"
-                  onClick={() => setSelectedPatientId(member.id)}
+                  onClick={() => handleSwitchFamilyProfile(member.id)}
                   className={`rounded-lg px-3 py-1.5 text-left text-xs font-semibold cursor-pointer transition-colors ${
                     active ? 'bg-white text-[#020B2D]' : 'bg-white/10 text-slate-200 hover:bg-white/20'
                   }`}
@@ -1243,19 +1289,27 @@ export function PatientPortalPage() {
             ) : (
               <div className="space-y-2.5">
                 {dash.releasedLabReports.map((rep) => (
-                  <div key={rep.id} className="rounded-lg border border-slate-200 p-3 space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="font-bold text-[#020B2D]">
-                        {rep.testName} (v{rep.versionNumber} · {rep.accessionNumber})
+                  <div key={rep.id} className="rounded-lg border border-slate-200 p-3 space-y-2">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-[#020B2D]">{rep.testName}</span>
+                          {rep.isOutsourced && (
+                            <StatusChip tone="amber" label={rep.outsourcedLabName ? `Outsourced · ${rep.outsourcedLabName}` : 'Outsourced'} />
+                          )}
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-600 mt-0.5">
+                          Report ID: {rep.reportNumber} · Lab ID: {rep.accessionNumber} · v{rep.versionNumber}
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          Validated by {rep.validatedByName} · Released {formatISTDateTime(rep.releasedAt)}
+                        </div>
                       </div>
-                      <StatusChip tone="green" label="RELEASED" />
+                      <StatusChip tone="green" label="Released" />
                     </div>
-                    <div className="text-[11px] text-slate-500">
-                      Validated by {rep.validatedByName} · Released {formatISTDateTime(rep.releasedAt)}
-                    </div>
-                    <ul className="text-xs space-y-0.5 pt-1 border-t border-slate-100">
+                    <ul className="text-xs space-y-0.5 pt-1.5 border-t border-slate-100">
                       {rep.resultValues.map((p) => (
-                        <li key={p.code} className="flex justify-between">
+                        <li key={p.code} className="flex justify-between gap-2">
                           <span>{p.name}</span>
                           <span className="font-mono font-semibold">
                             {p.valueText} {p.unit} ({p.flag.replace('_', ' ')})
@@ -1263,6 +1317,32 @@ export function PatientPortalPage() {
                         </li>
                       ))}
                     </ul>
+                    <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-slate-100 no-print">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        leftIcon={<Eye className="h-3.5 w-3.5" />}
+                        onClick={() => handlePortalLabAction(rep.id, 'view')}
+                      >
+                        View PDF
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        leftIcon={<Download className="h-3.5 w-3.5" />}
+                        onClick={() => handlePortalLabAction(rep.id, 'download')}
+                      >
+                        Download PDF
+                      </Button>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        leftIcon={<Printer className="h-3.5 w-3.5" />}
+                        onClick={() => handlePortalLabAction(rep.id, 'print')}
+                      >
+                        Print PDF
+                      </Button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -1816,6 +1896,18 @@ export function PatientPortalPage() {
           patientViewOnly
         />
       )}
+
+      <LabReportPrintModal
+        open={Boolean(selectedLabReportForPdf)}
+        onClose={() => {
+          setSelectedLabReportForPdf(null);
+          setLabReportAutoPrint(false);
+        }}
+        report={selectedLabReportForPdf}
+        hospitalMeta={dash.hospitalMeta}
+        isPortalView
+        autoPrint={labReportAutoPrint}
+      />
 
       <OfflineIndicator />
     </div>
