@@ -157,7 +157,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     saveStoredSession(session);
     await startAuthenticatedCloudSync(session.sessionToken, { forceOverwrite: true });
     set({ session });
-    return { session, defaultRoute: res.panel.defaultRoute };
+    return {
+      session,
+      defaultRoute: res.panel?.defaultRoute ?? res.defaultRoute ?? '/demo/panels',
+    };
   },
 
   refreshDemoSessionAsync: async () => {

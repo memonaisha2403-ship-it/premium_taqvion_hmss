@@ -712,6 +712,7 @@ export function createDemoAccessController(deps: DemoAccessDeps) {
         .filter((p): p is NonNullable<typeof p> => Boolean(p));
       res.json({
         activePanelId: claims.demoActivePanel,
+        expiresAt: account.expiresAt,
         panels: authorizedPanels,
       });
     });
@@ -767,6 +768,7 @@ export function createDemoAccessController(deps: DemoAccessDeps) {
       const panel = getDemoPanelById(panelId)!;
       res.json({
         activePanelId: panelId,
+        panel,
         defaultRoute: panel.defaultRoute,
         session,
       });
@@ -821,7 +823,7 @@ export function createDemoAccessController(deps: DemoAccessDeps) {
       const logs = state.auditLogs
         .filter((l) => (!accountId ? true : l.demoAccountId === accountId))
         .slice(0, limit);
-      res.json({ logs });
+      res.json({ auditLogs: logs, logs });
     });
 
     app.get('/api/admin/demo-accounts/:id', (req, res) => {
@@ -844,9 +846,17 @@ export function createDemoAccessController(deps: DemoAccessDeps) {
           expiresAt: s.expiresAt,
           lastSeenAt: s.lastSeenAt,
           revokedAt: s.revokedAt,
+          userAgent: s.userAgent || '',
           isActive: !s.revokedAt && Date.parse(s.expiresAt) > nowMs,
         }));
-      res.json({ account: toSummary(account, nowMs), logs, sessions });
+      const activeSessions = sessions.filter((s) => s.isActive);
+      res.json({
+        account: toSummary(account, nowMs),
+        auditLogs: logs,
+        logs,
+        activeSessions,
+        sessions,
+      });
     });
 
     app.post('/api/admin/demo-accounts', (req, res) => {
@@ -1175,12 +1185,30 @@ export function createDemoAccessController(deps: DemoAccessDeps) {
     persistState();
   };
 
+  const exportState = (): DemoStoreState => ({
+    accounts: state.accounts.map((a) => ({ ...a, allowedPanels: [...a.allowedPanels] })),
+    sessions: state.sessions.map((s) => ({ ...s })),
+    auditLogs: state.auditLogs.map((l) => ({ ...l })),
+  });
+
+  const hydrateState = (raw: unknown): void => {
+    if (!raw || typeof raw !== 'object') return;
+    const obj = raw as Partial<DemoStoreState>;
+    state = {
+      accounts: Array.isArray(obj.accounts) ? obj.accounts : [],
+      sessions: Array.isArray(obj.sessions) ? obj.sessions : [],
+      auditLogs: Array.isArray(obj.auditLogs) ? obj.auditLogs : [],
+    };
+  };
+
   return {
     registerRoutes,
     validateTokenClaims,
     requireDemoAuth,
     revokeSessionByParsed,
     computeStats,
+    exportState,
+    hydrateState,
     getAccountCount: () => state.accounts.length,
   };
 }

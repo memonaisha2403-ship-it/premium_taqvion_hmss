@@ -104,16 +104,27 @@ async function requestJson<T>(
   });
 
   const ct = res.headers.get('content-type') || '';
-  const data = ct.includes('application/json') ? await res.json().catch(() => null) : null;
+  const isJson = ct.includes('application/json');
+  const data = isJson ? await res.json().catch(() => null) : null;
 
   if (!res.ok) {
     const msg =
       (data as { message?: string } | null)?.message ||
       (res.status === 401
         ? 'Your demo session has expired. Please log in again.'
-        : `Request failed (HTTP ${res.status}).`);
+        : res.status === 403
+          ? 'You do not have permission to perform this action.'
+          : `Request failed (HTTP ${res.status}).`);
     const code = (data as { code?: string } | null)?.code || 'HTTP_ERROR';
     throw new DemoApiError(msg, code, res.status);
+  }
+
+  if (!isJson || data === null) {
+    throw new DemoApiError(
+      'Received an invalid response from the server. Please refresh and try again.',
+      'INVALID_RESPONSE',
+      res.status || 502
+    );
   }
 
   return data as T;
@@ -153,7 +164,8 @@ export const demoAccessClient = {
     token?: string
   ): Promise<{
     activePanelId: string;
-    panel: DemoPanelDefinition;
+    panel?: DemoPanelDefinition;
+    defaultRoute?: string;
     session: SessionContext;
   }> {
     return requestJson(
@@ -167,20 +179,72 @@ export const demoAccessClient = {
   },
 
   // Founder / Super Admin management
-  listAccounts(): Promise<DemoAdminListResponse> {
-    return requestJson<DemoAdminListResponse>('/api/admin/demo-accounts', { method: 'GET' });
-  },
-
-  listAuditLogs(): Promise<{ auditLogs: DemoAuditLogEntry[] }> {
-    return requestJson<{ auditLogs: DemoAuditLogEntry[] }>('/api/admin/demo-accounts-audit', {
+  async listAccounts(): Promise<DemoAdminListResponse> {
+    const data = await requestJson<Partial<DemoAdminListResponse>>('/api/admin/demo-accounts', {
       method: 'GET',
     });
+    const rawStats = data?.stats;
+    return {
+      accounts: Array.isArray(data?.accounts) ? data.accounts : [],
+      stats: {
+        totalAccounts: typeof rawStats?.totalAccounts === 'number' ? rawStats.totalAccounts : 0,
+        activeAccounts: typeof rawStats?.activeAccounts === 'number' ? rawStats.activeAccounts : 0,
+        expiredAccounts: typeof rawStats?.expiredAccounts === 'number' ? rawStats.expiredAccounts : 0,
+        inactiveOrRevokedAccounts:
+          typeof rawStats?.inactiveOrRevokedAccounts === 'number'
+            ? rawStats.inactiveOrRevokedAccounts
+            : 0,
+        activeSessions: typeof rawStats?.activeSessions === 'number' ? rawStats.activeSessions : 0,
+        expiringSoonAccounts:
+          typeof rawStats?.expiringSoonAccounts === 'number' ? rawStats.expiringSoonAccounts : 0,
+      },
+      panelCatalog: Array.isArray(data?.panelCatalog) ? data.panelCatalog : [],
+    };
   },
 
-  getAccountDetail(id: string): Promise<DemoAdminDetailResponse> {
-    return requestJson<DemoAdminDetailResponse>(`/api/admin/demo-accounts/${encodeURIComponent(id)}`, {
+  async listAuditLogs(): Promise<{ auditLogs: DemoAuditLogEntry[] }> {
+    const data = await requestJson<{
+      auditLogs?: DemoAuditLogEntry[];
+      logs?: DemoAuditLogEntry[];
+    }>('/api/admin/demo-accounts-audit', {
       method: 'GET',
     });
+    const list = Array.isArray(data?.auditLogs)
+      ? data.auditLogs
+      : Array.isArray(data?.logs)
+        ? data.logs
+        : [];
+    return { auditLogs: list };
+  },
+
+  async getAccountDetail(id: string): Promise<DemoAdminDetailResponse> {
+    const data = await requestJson<{
+      account: DemoAccountSummary;
+      auditLogs?: DemoAuditLogEntry[];
+      logs?: DemoAuditLogEntry[];
+      activeSessions?: DemoAdminDetailResponse['activeSessions'];
+      sessions?: (DemoAdminDetailResponse['activeSessions'][number] & { isActive?: boolean })[];
+    }>(`/api/admin/demo-accounts/${encodeURIComponent(id)}`, {
+      method: 'GET',
+    });
+    if (!data?.account) {
+      throw new DemoApiError('Demo account details could not be loaded.', 'INVALID_RESPONSE', 502);
+    }
+    const auditLogs = Array.isArray(data.auditLogs)
+      ? data.auditLogs
+      : Array.isArray(data.logs)
+        ? data.logs
+        : [];
+    const activeSessions = Array.isArray(data.activeSessions)
+      ? data.activeSessions
+      : Array.isArray(data.sessions)
+        ? data.sessions.filter((s) => s.isActive !== false)
+        : [];
+    return {
+      account: data.account,
+      auditLogs,
+      activeSessions,
+    };
   },
 
   createAccount(payload: CreateDemoAccountPayload): Promise<GeneratedDemoAccountResponse> {

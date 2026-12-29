@@ -6,7 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import express from 'express';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { createDemoAccessController } from '../server/demoAccess';
+import { demoAccessClient } from '../src/api/demoAccessClient';
+import { DemoAccessManagementPage } from '../src/modules/platform/DemoAccessManagementPage';
 import { buildSeedDatabase } from '../src/api/seed';
 import {
   ALL_DEMO_PANEL_IDS,
@@ -255,7 +259,40 @@ test('Full credential-based Demo Access lifecycle, isolation, revocation, and br
       403
     );
 
-    // 9. Unauthorized panel switch is blocked; authorized switch succeeds
+    // 8b. Verify exact admin list/audit/detail response contracts expected by frontend
+    const listAdminRes = await jsonReq(srv.baseUrl, 'GET', '/api/admin/demo-accounts', {
+      token: h.adminToken,
+    });
+    assert.equal(listAdminRes.status, 200);
+    assert.ok(Array.isArray(listAdminRes.data?.accounts));
+    assert.equal(typeof (listAdminRes.data?.stats as { totalAccounts?: number })?.totalAccounts, 'number');
+
+    const auditAdminRes = await jsonReq(srv.baseUrl, 'GET', '/api/admin/demo-accounts-audit', {
+      token: h.adminToken,
+    });
+    assert.equal(auditAdminRes.status, 200);
+    assert.ok(Array.isArray(auditAdminRes.data?.auditLogs), 'auditLogs must be an array');
+    assert.ok((auditAdminRes.data?.auditLogs as unknown[]).length >= 1);
+
+    const detailAdminRes = await jsonReq(
+      srv.baseUrl,
+      'GET',
+      `/api/admin/demo-accounts/${createdAccount.id}`,
+      { token: h.adminToken }
+    );
+    assert.equal(detailAdminRes.status, 200);
+    assert.ok(Array.isArray(detailAdminRes.data?.auditLogs), 'detail auditLogs must be an array');
+    assert.ok(Array.isArray(detailAdminRes.data?.activeSessions), 'detail activeSessions must be an array');
+    assert.equal((detailAdminRes.data?.activeSessions as unknown[]).length, 1);
+
+    const authPanelsRes = await jsonReq(srv.baseUrl, 'GET', '/api/demo/authorized-panels', {
+      token: demoToken,
+    });
+    assert.equal(authPanelsRes.status, 200);
+    assert.ok('expiresAt' in (authPanelsRes.data || {}), 'authorized-panels must include expiresAt');
+    assert.ok(Array.isArray(authPanelsRes.data?.panels));
+
+    // 9. Unauthorized panel switch is blocked; authorized switch succeeds and returns panel.defaultRoute
     assert.equal(
       (await jsonReq(srv.baseUrl, 'POST', '/api/demo/auth/switch-panel', {
         token: demoToken,
@@ -263,12 +300,15 @@ test('Full credential-based Demo Access lifecycle, isolation, revocation, and br
       })).status,
       403
     );
+    const switchOkRes = await jsonReq(srv.baseUrl, 'POST', '/api/demo/auth/switch-panel', {
+      token: demoToken,
+      body: { panelId: 'reception' },
+    });
+    assert.equal(switchOkRes.status, 200);
     assert.equal(
-      (await jsonReq(srv.baseUrl, 'POST', '/api/demo/auth/switch-panel', {
-        token: demoToken,
-        body: { panelId: 'reception' },
-      })).status,
-      200
+      typeof (switchOkRes.data?.panel as { defaultRoute?: string })?.defaultRoute,
+      'string',
+      'switch-panel must return panel.defaultRoute'
     );
 
     // 10. Updating authorized panels takes effect on the existing session immediately
@@ -372,8 +412,62 @@ test('Full credential-based Demo Access lifecycle, isolation, revocation, and br
       body: { email: 'logout@example.com', password: String(logoutAccount.data?.password || '') },
     });
     assert.equal(lockedRes.status, 429);
+
+    // 16. exportState / hydrateState round-trip preserves demo accounts & logs (PostgreSQL sync contract)
+    const exported = h.controller.exportState();
+    assert.ok(exported.accounts.length >= 2);
+    const h2 = setupTestHarness();
+    try {
+      h2.controller.hydrateState(exported);
+      assert.equal(h2.controller.getAccountCount(), exported.accounts.length);
+      assert.equal(h2.controller.computeStats().totalAccounts, exported.accounts.length);
+    } finally {
+      h2.cleanup();
+    }
   } finally {
     await srv.close();
     h.cleanup();
   }
 });
+
+test('DemoAccessManagementPage renders safely on initial load with zero exceptions', () => {
+  const html = renderToStaticMarkup(React.createElement(DemoAccessManagementPage));
+  assert.ok(html.includes('Demo Access Management'));
+  assert.ok(html.includes('Demo Accounts (0)'));
+  assert.ok(html.includes('Demo Activity &amp; Audit Log (0)'));
+});
+
+test('demoAccessClient normalizes legacy response shapes and rejects non-JSON HTML responses', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    // Non-JSON 200 (e.g. SPA HTML fallback) must throw DemoApiError
+    globalThis.fetch = (async () =>
+      new Response('<!doctype html><html></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      })) as typeof fetch;
+    await assert.rejects(() => demoAccessClient.listAccounts(), /invalid response/i);
+
+    // Legacy { logs } shape still normalizes cleanly to { auditLogs }
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ logs: [{ id: 'a1', action: 'login_success', clientEmail: 'a@b.com', actorName: 'A', details: 'ok', timestamp: new Date().toISOString(), demoAccountId: null }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })) as typeof fetch;
+    const audit = await demoAccessClient.listAuditLogs();
+    assert.equal(audit.auditLogs.length, 1);
+
+    // Partial list response defaults stats & arrays safely
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })) as typeof fetch;
+    const list = await demoAccessClient.listAccounts();
+    assert.deepEqual(list.accounts, []);
+    assert.equal(list.stats.totalAccounts, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+

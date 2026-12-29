@@ -59,6 +59,7 @@ const CREDS_FILE = path.resolve(DATA_DIR, 'taqvion_server_creds.json');
 const META_FILE = path.resolve(DATA_DIR, 'taqvion_server_meta.json');
 const INTEGRATIONS_FILE = path.resolve(DATA_DIR, 'taqvion_server_integrations.json');
 const OTP_STATE_FILE = path.resolve(DATA_DIR, 'taqvion_server_otp_state.json');
+const DEMO_ACCESS_FILE = path.resolve(DATA_DIR, 'taqvion_demo_access.json');
 const LOCAL_SECRET_FILE = path.resolve(DATA_DIR, '.local_signing_secret');
 
 const FOUNDER_USER_ID = 'usr-founder-super';
@@ -159,6 +160,7 @@ function writeFileAtomic(targetPath: string, content: string): void {
   else if (resolved === META_FILE) markPgDirty('meta');
   else if (resolved === INTEGRATIONS_FILE) markPgDirty('integrations');
   else if (resolved === OTP_STATE_FILE) markPgDirty('otp_state');
+  else if (resolved === DEMO_ACCESS_FILE) markPgDirty('demo_access');
 
   try {
     fs.mkdirSync(path.dirname(resolved), { recursive: true });
@@ -420,7 +422,9 @@ let serverIntegrations: Record<string, HospitalIntegrationSecretRecord> = {};
 let serverOtpState: OtpStateStore = createEmptyOtpState();
 let pgLoaded = false;
 let pgLastCredsUpdatedAt: string | null = null;
-const pendingPgDirty = new Set<'db' | 'creds' | 'meta' | 'integrations' | 'otp_state'>();
+let pgLastDemoAccessUpdatedAt: string | null = null;
+let pendingDemoAccessPgSnapshot: unknown = null;
+const pendingPgDirty = new Set<'db' | 'creds' | 'meta' | 'integrations' | 'otp_state' | 'demo_access'>();
 
 function getOtpHashSecret(): string {
   const fromEnv = normalizeEnvValue(process.env.OTP_HASH_SECRET);
@@ -433,7 +437,7 @@ function persistOtpState(): void {
   writeFileAtomic(OTP_STATE_FILE, JSON.stringify(serverOtpState));
 }
 
-function markPgDirty(key: 'db' | 'creds' | 'meta' | 'integrations' | 'otp_state'): void {
+function markPgDirty(key: 'db' | 'creds' | 'meta' | 'integrations' | 'otp_state' | 'demo_access'): void {
   if (isPgEnabled()) pendingPgDirty.add(key);
 }
 
@@ -441,14 +445,18 @@ async function flushPgWrites(): Promise<void> {
   if (!isPgEnabled() || pendingPgDirty.size === 0) return;
   const keys = [...pendingPgDirty];
   pendingPgDirty.clear();
-  const entries: { key: 'db' | 'creds' | 'meta' | 'integrations' | 'otp_state'; value: unknown }[] = [];
+  const entries: { key: 'db' | 'creds' | 'meta' | 'integrations' | 'otp_state' | 'demo_access'; value: unknown }[] = [];
   for (const k of keys) {
     if (k === 'db' && serverDb) entries.push({ key: 'db', value: serverDb });
     if (k === 'creds') entries.push({ key: 'creds', value: serverCreds });
     if (k === 'meta') entries.push({ key: 'meta', value: serverMeta });
     if (k === 'integrations') entries.push({ key: 'integrations', value: serverIntegrations });
     if (k === 'otp_state') entries.push({ key: 'otp_state', value: serverOtpState });
+    if (k === 'demo_access' && activeDemoAccessController) {
+      entries.push({ key: 'demo_access', value: activeDemoAccessController.exportState() });
+    }
   }
+  if (entries.length === 0) return;
   try {
     await savePgEntries(entries);
   } catch (err) {
@@ -1029,12 +1037,17 @@ async function ensurePgStateLoaded(forceCheck = true): Promise<void> {
           lastBackupChecksum: m.lastBackupChecksum ?? null,
           backupCount: m.backupCount ?? 0,
         };
+        if (bundle.demo_access && typeof bundle.demo_access === 'object') {
+          pendingDemoAccessPgSnapshot = bundle.demo_access;
+          activeDemoAccessController?.hydrateState(bundle.demo_access);
+        }
         const reconciled = reconcileFounderAccount();
         if (reconciled) {
           await flushPgWrites();
         }
         const info = await getPgMetaRevision();
         pgLastCredsUpdatedAt = info?.credsUpdatedAt ?? null;
+        pgLastDemoAccessUpdatedAt = info?.demoAccessUpdatedAt ?? null;
         pgLoaded = true;
         return;
       }
@@ -1051,12 +1064,18 @@ async function ensurePgStateLoaded(forceCheck = true): Promise<void> {
     await flushPgWrites();
     const info = await getPgMetaRevision();
     pgLastCredsUpdatedAt = info?.credsUpdatedAt ?? null;
+    pgLastDemoAccessUpdatedAt = info?.demoAccessUpdatedAt ?? null;
     pgLoaded = true;
     return;
   }
   if (forceCheck) {
     const info = await getPgMetaRevision();
-    if (info && (info.revision > serverMeta.revision || (info.credsUpdatedAt && info.credsUpdatedAt !== pgLastCredsUpdatedAt))) {
+    if (
+      info &&
+      (info.revision > serverMeta.revision ||
+        (info.credsUpdatedAt && info.credsUpdatedAt !== pgLastCredsUpdatedAt) ||
+        (info.demoAccessUpdatedAt && info.demoAccessUpdatedAt !== pgLastDemoAccessUpdatedAt))
+    ) {
       const bundle = await loadPgBundle();
       if (bundle) {
         const parsed = bundle.db as HmsDatabase;
@@ -1079,6 +1098,10 @@ async function ensurePgStateLoaded(forceCheck = true): Promise<void> {
                   : { dateKey: todayDateKey(), count: 0 },
             };
           }
+          if (bundle.demo_access && typeof bundle.demo_access === 'object') {
+            pendingDemoAccessPgSnapshot = bundle.demo_access;
+            activeDemoAccessController?.hydrateState(bundle.demo_access);
+          }
           const m = (bundle.meta || {}) as Partial<ServerMeta>;
           serverMeta = {
             ...serverMeta,
@@ -1087,11 +1110,13 @@ async function ensurePgStateLoaded(forceCheck = true): Promise<void> {
             tombstones: m.tombstones && typeof m.tombstones === 'object' ? m.tombstones : {},
           };
           pgLastCredsUpdatedAt = info.credsUpdatedAt ?? pgLastCredsUpdatedAt;
+          pgLastDemoAccessUpdatedAt = info.demoAccessUpdatedAt ?? pgLastDemoAccessUpdatedAt;
           const reconciled = reconcileFounderAccount();
           if (reconciled) {
             await flushPgWrites();
             const refreshed = await getPgMetaRevision();
             pgLastCredsUpdatedAt = refreshed?.credsUpdatedAt ?? pgLastCredsUpdatedAt;
+            pgLastDemoAccessUpdatedAt = refreshed?.demoAccessUpdatedAt ?? pgLastDemoAccessUpdatedAt;
           }
         }
       }
@@ -1870,7 +1895,7 @@ export async function createApiApp(): Promise<express.Express> {
 
   // Keep serverless instances synchronized with PostgreSQL and flush pending writes before response ends
   if (isPgEnabled() && !DJANGO_BACKEND_URL) {
-    app.use('/api/v1', async (req: Request, res: Response, next) => {
+    app.use(['/api/v1', '/api/admin', '/api/demo'], async (req: Request, res: Response, next) => {
       try {
         if (req.path !== '/sync/events') {
           await ensurePgStateLoaded(true);
@@ -1884,6 +1909,7 @@ export async function createApiApp(): Promise<express.Express> {
             .then(async () => {
               const info = await getPgMetaRevision().catch(() => null);
               if (info?.credsUpdatedAt) pgLastCredsUpdatedAt = info.credsUpdatedAt;
+              if (info?.demoAccessUpdatedAt) pgLastDemoAccessUpdatedAt = info.demoAccessUpdatedAt;
               origJson(body);
             })
             .catch((err) => {
@@ -1955,6 +1981,9 @@ export async function createApiApp(): Promise<express.Express> {
       },
       writeFileAtomic,
     });
+    if (pendingDemoAccessPgSnapshot) {
+      activeDemoAccessController.hydrateState(pendingDemoAccessPgSnapshot);
+    }
     activeDemoAccessController.registerRoutes(app);
 
     // Server-side guard: block Demo Access sessions from mutating live DB or triggering external services

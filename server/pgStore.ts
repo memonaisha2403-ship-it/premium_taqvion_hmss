@@ -8,6 +8,7 @@ export interface PgStateBundle {
   meta: Record<string, unknown>;
   integrations?: Record<string, unknown>;
   otp_state?: Record<string, unknown>;
+  demo_access?: Record<string, unknown>;
 }
 
 function getConnectionString(): string {
@@ -72,17 +73,22 @@ async function ensureSchema(): Promise<void> {
   schemaReady = true;
 }
 
-export async function getPgMetaRevision(): Promise<{ revision: number; credsUpdatedAt: string | null } | null> {
+export async function getPgMetaRevision(): Promise<{
+  revision: number;
+  credsUpdatedAt: string | null;
+  demoAccessUpdatedAt: string | null;
+} | null> {
   if (!isPgEnabled()) return null;
   await ensureSchema();
   const res = await getPool().query<{ key: string; revision: number | null; updated_at: string }>(
     `SELECT key, (value->>'revision')::int AS revision, updated_at::text AS updated_at
      FROM taqvion_hms_kv
-     WHERE key IN ('meta', 'creds')`
+     WHERE key IN ('meta', 'creds', 'demo_access')`
   );
   if (res.rows.length === 0) return null;
   let revision = 0;
   let credsUpdatedAt: string | null = null;
+  let demoAccessUpdatedAt: string | null = null;
   for (const row of res.rows) {
     if (row.key === 'meta' && typeof row.revision === 'number') {
       revision = row.revision;
@@ -90,15 +96,18 @@ export async function getPgMetaRevision(): Promise<{ revision: number; credsUpda
     if (row.key === 'creds') {
       credsUpdatedAt = row.updated_at;
     }
+    if (row.key === 'demo_access') {
+      demoAccessUpdatedAt = row.updated_at;
+    }
   }
-  return { revision, credsUpdatedAt };
+  return { revision, credsUpdatedAt, demoAccessUpdatedAt };
 }
 
 export async function loadPgBundle(): Promise<PgStateBundle | null> {
   if (!isPgEnabled()) return null;
   await ensureSchema();
   const res = await getPool().query<{ key: string; value: unknown }>(
-    `SELECT key, value FROM taqvion_hms_kv WHERE key IN ('db', 'creds', 'meta', 'integrations', 'otp_state')`
+    `SELECT key, value FROM taqvion_hms_kv WHERE key IN ('db', 'creds', 'meta', 'integrations', 'otp_state', 'demo_access')`
   );
   if (res.rows.length === 0) return null;
   let db: unknown = null;
@@ -106,6 +115,7 @@ export async function loadPgBundle(): Promise<PgStateBundle | null> {
   let meta: Record<string, unknown> = {};
   let integrations: Record<string, unknown> = {};
   let otp_state: Record<string, unknown> = {};
+  let demo_access: Record<string, unknown> | undefined;
   for (const row of res.rows) {
     if (row.key === 'db') db = row.value;
     if (row.key === 'creds' && row.value && typeof row.value === 'object') {
@@ -120,9 +130,12 @@ export async function loadPgBundle(): Promise<PgStateBundle | null> {
     if (row.key === 'otp_state' && row.value && typeof row.value === 'object') {
       otp_state = row.value as Record<string, unknown>;
     }
+    if (row.key === 'demo_access' && row.value && typeof row.value === 'object') {
+      demo_access = row.value as Record<string, unknown>;
+    }
   }
   if (!db) return null;
-  return { db, creds, meta, integrations, otp_state };
+  return { db, creds, meta, integrations, otp_state, demo_access };
 }
 
 export async function loadOrCreatePgSecret(key: string, generatedValue: string): Promise<string> {
@@ -143,7 +156,7 @@ export async function loadOrCreatePgSecret(key: string, generatedValue: string):
 }
 
 export async function savePgEntries(
-  entries: { key: 'db' | 'creds' | 'meta' | 'integrations' | 'otp_state'; value: unknown }[]
+  entries: { key: 'db' | 'creds' | 'meta' | 'integrations' | 'otp_state' | 'demo_access'; value: unknown }[]
 ): Promise<void> {
   if (!isPgEnabled() || entries.length === 0) return;
   await ensureSchema();

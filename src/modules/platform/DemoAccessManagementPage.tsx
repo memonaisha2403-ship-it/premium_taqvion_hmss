@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Ban,
   CalendarClock,
   Check,
@@ -198,6 +199,7 @@ export function DemoAccessManagementPage() {
 
   const [activeTab, setActiveTab] = useState<'accounts' | 'audit'>('accounts');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [accounts, setAccounts] = useState<DemoAccountSummary[]>([]);
   const [auditLogs, setAuditLogs] = useState<DemoAuditLogEntry[]>([]);
   const [stats, setStats] = useState<DemoDashboardStats>({
@@ -272,19 +274,31 @@ export function DemoAccessManagementPage() {
 
   const loadData = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const [listRes, auditRes] = await Promise.all([
         demoAccessClient.listAccounts(),
         demoAccessClient.listAuditLogs(),
       ]);
-      setAccounts(listRes.accounts);
-      setStats(listRes.stats);
-      setAuditLogs(auditRes.auditLogs);
+      setAccounts(Array.isArray(listRes?.accounts) ? listRes.accounts : []);
+      setStats(
+        listRes?.stats ?? {
+          totalAccounts: 0,
+          activeAccounts: 0,
+          expiredAccounts: 0,
+          inactiveOrRevokedAccounts: 0,
+          activeSessions: 0,
+          expiringSoonAccounts: 0,
+        }
+      );
+      setAuditLogs(Array.isArray(auditRes?.auditLogs) ? auditRes.auditLogs : []);
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to reach server.';
+      setLoadError(msg);
       pushToast({
         variant: 'error',
         title: 'Failed to load demo accounts',
-        message: err instanceof Error ? err.message : 'Unable to reach server.',
+        message: msg,
       });
     } finally {
       setLoading(false);
@@ -295,12 +309,15 @@ export function DemoAccessManagementPage() {
     void loadData();
   }, [loadData]);
 
+  const safeAccounts = Array.isArray(accounts) ? accounts : [];
+  const safeAuditLogs = Array.isArray(auditLogs) ? auditLogs : [];
+
   const filteredAccounts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const soonThreshold = Date.now() + 48 * 60 * 60_000;
-    return accounts.filter((acc) => {
+    return safeAccounts.filter((acc) => {
       if (q) {
-        const hay = `${acc.clientName} ${acc.organizationName} ${acc.email} ${acc.contactNumber}`.toLowerCase();
+        const hay = `${acc.clientName || ''} ${acc.organizationName || ''} ${acc.email || ''} ${acc.contactNumber || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       if (statusFilter !== 'all' && acc.effectiveStatus !== statusFilter) return false;
@@ -313,7 +330,7 @@ export function DemoAccessManagementPage() {
       }
       return true;
     });
-  }, [accounts, searchQuery, statusFilter, expiryFilter]);
+  }, [safeAccounts, searchQuery, statusFilter, expiryFilter]);
 
   const copyText = async (text: string, key: string, label: string) => {
     try {
@@ -581,14 +598,14 @@ export function DemoAccessManagementPage() {
     }
   };
 
-  const shareText = generatedCreds
+  const shareText = generatedCreds?.account
     ? formatDemoCredentialsShareText({
-        clientName: generatedCreds.account.clientName,
-        organizationName: generatedCreds.account.organizationName,
+        clientName: generatedCreds.account.clientName || '',
+        organizationName: generatedCreds.account.organizationName || '',
         loginUrl: generatedCreds.loginUrl || DEMO_PUBLIC_LOGIN_URL,
-        email: generatedCreds.account.email,
-        password: generatedCreds.password,
-        expiresAt: generatedCreds.account.expiresAt,
+        email: generatedCreds.account.email || '',
+        password: generatedCreds.password || '',
+        expiresAt: generatedCreds.account.expiresAt ?? null,
       })
     : '';
 
@@ -638,6 +655,31 @@ export function DemoAccessManagementPage() {
         </div>
       </div>
 
+      {/* Inline API Error Banner */}
+      {loadError && (
+        <div
+          role="alert"
+          className="flex flex-col gap-3 rounded-xl border border-rose-200 bg-rose-50 p-4 text-xs text-rose-900 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600 mt-0.5" />
+            <div>
+              <p className="font-bold">Unable to load demo access data</p>
+              <p className="mt-0.5 text-rose-800">{loadError}</p>
+            </div>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
+            onClick={() => void loadData()}
+          >
+            Retry
+          </Button>
+        </div>
+      )}
+
       {/* KPI Summary Cards */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
         <div className="rounded-xl border border-slate-200 bg-white p-4">
@@ -645,35 +687,35 @@ export function DemoAccessManagementPage() {
             <span>Total Demo Accounts</span>
             <Users className="h-4 w-4 text-[#020B2D]" />
           </div>
-          <p className="mt-2 text-2xl font-bold text-[#020B2D]">{stats.totalAccounts}</p>
+          <p className="mt-2 text-2xl font-bold text-[#020B2D]">{stats?.totalAccounts ?? 0}</p>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-4">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500">
             <span>Active Accounts</span>
             <CheckCircle2 className="h-4 w-4 text-emerald-600" />
           </div>
-          <p className="mt-2 text-2xl font-bold text-emerald-700">{stats.activeAccounts}</p>
+          <p className="mt-2 text-2xl font-bold text-emerald-700">{stats?.activeAccounts ?? 0}</p>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-4">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500">
             <span>Expired Accounts</span>
             <Clock className="h-4 w-4 text-amber-600" />
           </div>
-          <p className="mt-2 text-2xl font-bold text-amber-700">{stats.expiredAccounts}</p>
+          <p className="mt-2 text-2xl font-bold text-amber-700">{stats?.expiredAccounts ?? 0}</p>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-4">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500">
             <span>Active Demo Sessions</span>
             <Activity className="h-4 w-4 text-sky-600" />
           </div>
-          <p className="mt-2 text-2xl font-bold text-sky-700">{stats.activeSessions}</p>
+          <p className="mt-2 text-2xl font-bold text-sky-700">{stats?.activeSessions ?? 0}</p>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-4 col-span-2 lg:col-span-1">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500">
             <span>Expiring Soon (48h)</span>
             <CalendarClock className="h-4 w-4 text-rose-600" />
           </div>
-          <p className="mt-2 text-2xl font-bold text-rose-700">{stats.expiringSoonAccounts}</p>
+          <p className="mt-2 text-2xl font-bold text-rose-700">{stats?.expiringSoonAccounts ?? 0}</p>
         </div>
       </div>
 
@@ -686,7 +728,7 @@ export function DemoAccessManagementPage() {
             activeTab === 'accounts' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
           }`}
         >
-          Demo Accounts ({accounts.length})
+          Demo Accounts ({safeAccounts.length})
         </button>
         <button
           type="button"
@@ -695,7 +737,7 @@ export function DemoAccessManagementPage() {
             activeTab === 'audit' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
           }`}
         >
-          Demo Activity &amp; Audit Log ({auditLogs.length})
+          Demo Activity &amp; Audit Log ({safeAuditLogs.length})
         </button>
       </div>
 
@@ -762,11 +804,17 @@ export function DemoAccessManagementPage() {
                       Loading demo accounts...
                     </td>
                   </tr>
+                ) : safeAccounts.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="px-4 py-10 text-center text-slate-500">
+                      No demo credentials generated yet. Click{' '}
+                      <strong className="text-[#020B2D]">Generate Demo Credentials</strong> to create one.
+                    </td>
+                  </tr>
                 ) : filteredAccounts.length === 0 ? (
                   <tr>
                     <td colSpan={8} className="px-4 py-10 text-center text-slate-500">
-                      No demo accounts match your current filter. Click{' '}
-                      <strong className="text-[#020B2D]">Generate Demo Credentials</strong> to create one.
+                      No demo accounts match your current filter.
                     </td>
                   </tr>
                 ) : (
@@ -802,7 +850,7 @@ export function DemoAccessManagementPage() {
                       </td>
                       <td className="px-4 py-3">
                         <div className="flex flex-wrap gap-1 max-w-[210px]">
-                          {acc.allowedPanels.slice(0, 3).map((pid) => (
+                          {(Array.isArray(acc.allowedPanels) ? acc.allowedPanels : []).slice(0, 3).map((pid) => (
                             <span
                               key={pid}
                               className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700"
@@ -810,7 +858,7 @@ export function DemoAccessManagementPage() {
                               {getDemoPanelById(pid)?.shortLabel || pid}
                             </span>
                           ))}
-                          {acc.allowedPanels.length > 3 && (
+                          {Array.isArray(acc.allowedPanels) && acc.allowedPanels.length > 3 && (
                             <span className="rounded bg-[#020B2D]/5 px-1.5 py-0.5 text-[10px] font-bold text-[#020B2D]">
                               +{acc.allowedPanels.length - 3} more
                             </span>
@@ -944,14 +992,14 @@ export function DemoAccessManagementPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {auditLogs.length === 0 ? (
+              {safeAuditLogs.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="px-4 py-10 text-center text-slate-500">
                     No demo activity recorded yet.
                   </td>
                 </tr>
               ) : (
-                auditLogs.map((log) => (
+                safeAuditLogs.map((log) => (
                   <tr key={log.id} className="hover:bg-slate-50/60">
                     <td className="px-4 py-2.5 text-slate-500 whitespace-nowrap">
                       {formatDateTime(log.timestamp)}
@@ -959,7 +1007,7 @@ export function DemoAccessManagementPage() {
                     <td className="px-4 py-2.5 font-medium text-[#020B2D]">{log.clientEmail}</td>
                     <td className="px-4 py-2.5">
                       <span className="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-bold uppercase text-slate-700">
-                        {log.action.replace(/_/g, ' ')}
+                        {(log.action || '').replace(/_/g, ' ')}
                       </span>
                     </td>
                     <td className="px-4 py-2.5 text-slate-600">
@@ -1410,10 +1458,13 @@ export function DemoAccessManagementPage() {
 
             <div>
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">
-                Authorized Panels ({detailTarget.account.allowedPanels.length})
+                Authorized Panels ({(detailTarget.account.allowedPanels || []).length})
               </h3>
               <div className="flex flex-wrap gap-1.5">
-                {detailTarget.account.allowedPanels.map((pid) => (
+                {(Array.isArray(detailTarget.account.allowedPanels)
+                  ? detailTarget.account.allowedPanels
+                  : []
+                ).map((pid) => (
                   <span
                     key={pid}
                     className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-[#020B2D]"
@@ -1426,9 +1477,9 @@ export function DemoAccessManagementPage() {
 
             <div>
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">
-                Active Sessions ({detailTarget.activeSessions.length})
+                Active Sessions ({(detailTarget.activeSessions || []).length})
               </h3>
-              {detailTarget.activeSessions.length === 0 ? (
+              {!Array.isArray(detailTarget.activeSessions) || detailTarget.activeSessions.length === 0 ? (
                 <p className="text-slate-500">No active sessions right now.</p>
               ) : (
                 <div className="space-y-2">
@@ -1451,14 +1502,14 @@ export function DemoAccessManagementPage() {
                 Recent Audit Logs
               </h3>
               <div className="space-y-1.5 max-h-72 overflow-y-auto">
-                {detailTarget.auditLogs.length === 0 ? (
+                {!Array.isArray(detailTarget.auditLogs) || detailTarget.auditLogs.length === 0 ? (
                   <p className="text-slate-500">No activity logs yet.</p>
                 ) : (
                   detailTarget.auditLogs.map((log) => (
                     <div key={log.id} className="rounded border border-slate-100 bg-slate-50 px-2.5 py-2">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-bold uppercase text-[10px] text-[#020B2D]">
-                          {log.action.replace(/_/g, ' ')}
+                          {(log.action || '').replace(/_/g, ' ')}
                         </span>
                         <span className="text-[10px] text-slate-400">
                           {formatDateTime(log.timestamp)}
