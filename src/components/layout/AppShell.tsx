@@ -13,7 +13,7 @@ import { ErrorBoundary } from './ErrorBoundary';
 
 export function AppShell({ children }: { children: ReactNode }) {
   const location = useLocation();
-  const { session, logout } = useAuthStore();
+  const { session, logout, refreshDemoSessionAsync } = useAuthStore();
   const pushToast = useToastStore((s) => s.push);
   const routeKey = `${location.pathname}:${session?.tenantId ?? ''}:${session?.branchId ?? ''}`;
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -82,6 +82,30 @@ export function AppShell({ children }: { children: ReactNode }) {
   }, [logout, pushToast]);
 
   const { formatted, isWarning } = useIdleTimeout(Boolean(session), handleTimeout);
+
+  // Live re-validation for isolated Demo Access sessions (enforces instant revocation/expiry/permission updates)
+  useEffect(() => {
+    if (!session?.isDemoAccess) return;
+    let active = true;
+    const check = () => {
+      void refreshDemoSessionAsync().then((res) => {
+        if (!active) return;
+        if (!res.ok) {
+          pushToast({
+            variant: 'warning',
+            title: 'Demo Access Ended',
+            message: res.message,
+          });
+        }
+      });
+    };
+    check();
+    const timer = window.setInterval(check, 30_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [session?.isDemoAccess, location.pathname, refreshDemoSessionAsync, pushToast]);
 
   return (
     <div className="min-h-screen flex bg-[#F5F7FA] text-[#020B2D]">

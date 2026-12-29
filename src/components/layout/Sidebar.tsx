@@ -24,6 +24,7 @@ import {
   GraduationCap,
   Home,
   IndianRupee,
+  KeyRound,
   LayoutGrid,
   Maximize2,
   MessageSquareWarning,
@@ -52,6 +53,7 @@ import {
 import { useAuthStore } from '../../store/useAuthStore';
 import type { PermissionCode } from '../../types/auth';
 import { t } from '../../i18n/translations';
+import { isRouteAllowedForDemoPanels } from '../../data/demoPanels';
 import { HospitalBrandMark } from '../common/HospitalBrandMark';
 
 interface NavItem {
@@ -123,6 +125,7 @@ const NAV_GROUPS: NavGroup[] = [
       { to: '/platform/tenants', labelKey: 'navTenants', icon: LayoutGrid, permission: 'platform_tenants.view', superAdminOnly: true },
       { to: '/platform/create-tenant', labelKey: 'navCreateTenant', icon: PlusCircle, permission: 'platform_tenants.create', superAdminOnly: true },
       { to: '/platform/isolation-test', labelKey: 'navIsolationTest', icon: ShieldCheck, permission: 'platform_isolation.view', superAdminOnly: true },
+      { to: '/platform/demo-access', labelKey: 'navDemoAccess', icon: KeyRound, permission: 'platform_tenants.view', superAdminOnly: true },
     ],
   },
   {
@@ -158,7 +161,13 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
   const visibleGroups = NAV_GROUPS.map((group) => ({
     ...group,
     items: group.items.filter((item) => {
-      if (item.superAdminOnly && !session?.isSuperAdmin) return false;
+      if (item.superAdminOnly && (!session?.isSuperAdmin || session?.isDemoAccess)) return false;
+      if (session?.isDemoAccess) {
+        if (item.to.startsWith('/platform')) return false;
+        if (!isRouteAllowedForDemoPanels(item.to, session.demoAllowedPanels, session.demoActivePanel)) {
+          return false;
+        }
+      }
       if (item.hideForRoles && session?.activeRoleCode && item.hideForRoles.includes(session.activeRoleCode)) {
         return false;
       }

@@ -10,9 +10,11 @@ import {
   CloudOff,
   Globe,
   KeyRound,
+  Layers,
   LogOut,
   Menu,
   RefreshCw,
+  ShieldCheck,
   Timer,
 } from 'lucide-react';
 import { api, getDb } from '../../api';
@@ -22,6 +24,7 @@ import {
   subscribeCloudSync,
   type CloudSyncStatus,
 } from '../../api/cloudSync';
+import { getDemoPanelById } from '../../data/demoPanels';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import { LANGUAGE_LABELS, t } from '../../i18n/translations';
@@ -38,7 +41,7 @@ interface TopBarProps {
 
 export function TopBar({ onOpenMobileMenu, idleFormatted, idleWarning }: TopBarProps) {
   const navigate = useNavigate();
-  const { session, language, setLanguage, switchBranch, switchHospital, switchRole, logout, changePasswordAsync, can } = useAuthStore();
+  const { session, language, setLanguage, switchBranch, switchHospital, switchRole, switchDemoPanelAsync, logout, changePasswordAsync, can } = useAuthStore();
   const pushToast = useToastStore((s) => s.push);
   const [notifOpen, setNotifOpen] = useState(false);
   const [userOpen, setUserOpen] = useState(false);
@@ -272,7 +275,54 @@ export function TopBar({ onOpenMobileMenu, idleFormatted, idleWarning }: TopBarP
       </div>
 
       <div className="flex items-center gap-2 shrink-0">
-        {/* Cloud Sync Status & Refresh */}
+        {session.isDemoAccess && (
+          <div className="flex items-center gap-1.5">
+            <span
+              title={
+                session.demoExpiresAt
+                  ? `Valid until ${new Date(session.demoExpiresAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST`
+                  : 'No expiry (active until revoked)'
+              }
+              className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-amber-900 whitespace-nowrap"
+            >
+              <ShieldCheck className="h-3 w-3 text-amber-700" />
+              <span>DEMO ENVIRONMENT</span>
+            </span>
+            {(session.demoAllowedPanels?.length ?? 0) > 1 && (
+              <div className="hidden md:flex items-center gap-1">
+                <Layers className="h-3.5 w-3.5 text-slate-500" />
+                <select
+                  aria-label="Switch Demo Panel"
+                  value={session.demoActivePanel || ''}
+                  onChange={async (e) => {
+                    const pid = e.target.value;
+                    if (!pid) return;
+                    try {
+                      const { defaultRoute } = await switchDemoPanelAsync(pid);
+                      navigate(defaultRoute);
+                    } catch (err) {
+                      pushToast({
+                        variant: 'error',
+                        title: 'Panel switch denied',
+                        message: err instanceof Error ? err.message : undefined,
+                      });
+                    }
+                  }}
+                  className="hms-focus h-8 rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold text-[#020B2D]"
+                >
+                  {(session.demoAllowedPanels ?? []).map((pid) => (
+                    <option key={pid} value={pid}>
+                      {getDemoPanelById(pid)?.label || pid}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Cloud Sync Status & Refresh (hidden in isolated demo sandbox) */}
+        {!session.isDemoAccess && (
         <button
           type="button"
           onClick={() => {
@@ -322,6 +372,7 @@ export function TopBar({ onOpenMobileMenu, idleFormatted, idleWarning }: TopBarP
                       : 'Cloud'}
           </span>
         </button>
+        )}
 
         {/* Language Switcher */}
         <div className="hidden sm:flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 h-9">
@@ -508,21 +559,37 @@ export function TopBar({ onOpenMobileMenu, idleFormatted, idleWarning }: TopBarP
 
               <PWAInstallButton />
 
-              <button
-                type="button"
-                onClick={() => {
-                  setUserOpen(false);
-                  setCurPw('');
-                  setNewPw('');
-                  setConfirmPw('');
-                  setPwError('');
-                  setPwModalOpen(true);
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold text-[#020B2D] hover:bg-slate-100 cursor-pointer"
-              >
-                <KeyRound className="h-3.5 w-3.5" />
-                <span>Change Password</span>
-              </button>
+              {session.isDemoAccess && (session.demoAllowedPanels?.length ?? 0) > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUserOpen(false);
+                    navigate('/demo/panels');
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold text-[#020B2D] hover:bg-slate-100 cursor-pointer"
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  <span>All Authorized Demo Panels</span>
+                </button>
+              )}
+
+              {!session.isDemoAccess && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUserOpen(false);
+                    setCurPw('');
+                    setNewPw('');
+                    setConfirmPw('');
+                    setPwError('');
+                    setPwModalOpen(true);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold text-[#020B2D] hover:bg-slate-100 cursor-pointer"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  <span>Change Password</span>
+                </button>
+              )}
 
               <button
                 type="button"

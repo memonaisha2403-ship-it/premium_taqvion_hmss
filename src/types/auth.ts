@@ -132,6 +132,13 @@ export interface SessionContext {
   sessionToken?: string;
   availableHospitals?: HospitalMembershipSummary[];
   passwordResetRequired?: boolean;
+  isDemoAccess?: boolean;
+  demoAccountId?: string;
+  demoClientName?: string;
+  demoOrganizationName?: string;
+  demoActivePanel?: string;
+  demoAllowedPanels?: string[];
+  demoExpiresAt?: string | null;
 }
 
 export type LanguageCode = 'en' | 'hi' | 'gu';

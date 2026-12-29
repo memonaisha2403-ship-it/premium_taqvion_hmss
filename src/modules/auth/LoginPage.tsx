@@ -5,7 +5,6 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import {
   AlertCircle,
-  Building2,
   KeyRound,
   Lock,
   Mail,
@@ -13,7 +12,6 @@ import {
   Phone,
   ShieldCheck,
 } from 'lucide-react';
-import { api } from '../../api';
 import { integrationsClient, type PublicHospitalSummary } from '../../api/integrationsClient';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
@@ -33,14 +31,6 @@ interface FounderStatus {
   storageMode?: 'postgresql' | 'ephemeral-tmp' | 'local-disk';
 }
 
-interface PublicDemoAccount {
-  userId: string;
-  fullName: string;
-  email: string;
-  roleLabel: string;
-  tenantName: string;
-}
-
 const COUNTRY_CODE_OPTIONS = [
   { code: '+91', label: 'India (+91)' },
   { code: '+1', label: 'USA / Canada (+1)' },
@@ -53,14 +43,12 @@ const COUNTRY_CODE_OPTIONS = [
 
 export function LoginPage() {
   const loginAsync = useAuthStore((s) => s.loginAsync);
-  const demoLoginAsync = useAuthStore((s) => s.demoLoginAsync);
   const setupFounderAsync = useAuthStore((s) => s.setupFounderAsync);
   const loginPatientPortalAsync = useAuthStore((s) => s.loginPatientPortalAsync);
   const pushToast = useToastStore((s) => s.push);
 
   const [authMode, setAuthMode] = useState<'staff' | 'patient_portal' | 'founder_setup'>('staff');
   const [authError, setAuthError] = useState<string | null>(null);
-  const [demoLoadingEmail, setDemoLoadingEmail] = useState<string | null>(null);
 
   // Registered patient non-OTP sign-in state (requires hospital + registered mobile + UHID or Date of Birth)
   const [publicHospitals, setPublicHospitals] = useState<PublicHospitalSummary[]>([]);
@@ -80,8 +68,6 @@ export function LoginPage() {
   const [setupConfirm, setSetupConfirm] = useState('');
   const [setupBusy, setSetupBusy] = useState(false);
 
-  // Server-provided hospital staff demo accounts (no Platform Super Admin, no Patient demo accounts)
-  const [demoAccounts, setDemoAccounts] = useState<PublicDemoAccount[]>([]);
   const [founderLabelEmail, setFounderLabelEmail] = useState('taqvion91@gmail.com');
   const [backendOffline, setBackendOffline] = useState(false);
   const [backendDiagnostic, setBackendDiagnostic] = useState<string | null>(null);
@@ -120,42 +106,6 @@ export function LoginPage() {
         if (active) setBackendOffline(true);
       });
 
-    fetch('/api/v1/auth/demo-accounts', { cache: 'no-store' })
-      .then(async (res) => {
-        const ct = res.headers.get('content-type') || '';
-        if (!res.ok || !ct.includes('application/json')) return null;
-        return (await res.json()) as { accounts?: PublicDemoAccount[]; founderEmail?: string };
-      })
-      .then((data) => {
-        if (!active) return;
-        if (data?.accounts && Array.isArray(data.accounts)) {
-          setDemoAccounts(data.accounts);
-          if (data.founderEmail) {
-            setFounderLabelEmail(data.founderEmail);
-          }
-        } else {
-          const fallback = api.auth.listDemoAccounts().map((a) => ({
-            userId: a.userId,
-            fullName: a.fullName,
-            email: a.email,
-            roleLabel: a.roleLabel,
-            tenantName: a.tenantName,
-          }));
-          setDemoAccounts(fallback);
-        }
-      })
-      .catch(() => {
-        if (!active) return;
-        const fallback = api.auth.listDemoAccounts().map((a) => ({
-          userId: a.userId,
-          fullName: a.fullName,
-          email: a.email,
-          roleLabel: a.roleLabel,
-          tenantName: a.tenantName,
-        }));
-        setDemoAccounts(fallback);
-      });
-
     integrationsClient
       .listPublicHospitals()
       .then((list) => {
@@ -192,23 +142,6 @@ export function LoginPage() {
       });
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Sign-in failed');
-    }
-  };
-
-  const handleDemoSignIn = async (account: PublicDemoAccount) => {
-    setAuthError(null);
-    setDemoLoadingEmail(account.email);
-    try {
-      const session = await demoLoginAsync(account.email);
-      pushToast({
-        variant: 'success',
-        title: `Welcome, ${session.userName}`,
-        message: `Signed in as ${session.activeRoleName}`,
-      });
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Demo sign-in failed');
-    } finally {
-      setDemoLoadingEmail(null);
     }
   };
 
@@ -373,12 +306,21 @@ export function LoginPage() {
             </button>
           </div>
 
-          <Link
-            to="/book"
-            className="mb-4 flex items-center justify-center gap-2 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100 transition-colors"
-          >
-            Book Appointment Online →
-          </Link>
+          <div className="mb-4 grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <Link
+              to="/book"
+              className="flex items-center justify-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100 transition-colors"
+            >
+              Book Appointment →
+            </Link>
+            <Link
+              to="/demo-login"
+              className="flex items-center justify-center gap-1.5 rounded-lg border border-[#020B2D] bg-[#020B2D] px-3 py-2 text-xs font-bold text-white hover:bg-[#09184a] transition-colors"
+            >
+              <ShieldCheck className="h-3.5 w-3.5 text-[#12D9FF]" />
+              <span>Login for Demo View</span>
+            </Link>
+          </div>
 
           <h2 className="text-base font-bold text-[#020B2D]">
             {authMode === 'staff'
@@ -751,22 +693,59 @@ export function LoginPage() {
           </div>
         </div>
 
-        {/* Right: Hospital Staff Demo Panel + Locked Founder Console Card */}
-        <div className="lg:col-span-7 w-full rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-4">
-            <div>
-              <h2 className="text-base font-bold text-[#020B2D]">Staff demo accounts (one per role)</h2>
-              <p className="text-xs text-slate-600">
-                Explore hospital staff workflows with live multi-device sync. Platform Super Admin stays locked for the founder only.
-              </p>
+        {/* Right: Credential-Protected Demo Access Card + Locked Founder Console Card */}
+        <div className="lg:col-span-7 w-full rounded-xl border border-slate-200 bg-white p-6 shadow-sm space-y-5">
+          <div>
+            <h2 className="text-base font-bold text-[#020B2D]">Explore TAQVION HMS</h2>
+            <p className="mt-0.5 text-xs text-slate-600">
+              Demo panels are protected to safeguard our platform. Authorized prospective customers can sign in with credentials issued by the TAQVION team.
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#020B2D] text-[#12D9FF]">
+                <ShieldCheck className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-bold text-[#020B2D]">Credential-Based Demo Access</h3>
+                  <span className="inline-flex items-center gap-1 rounded-md bg-cyan-50 border border-cyan-200 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-cyan-900">
+                    Protected Environment
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-slate-600 leading-relaxed">
+                  Explore Hospital Owner, Admin, Doctor, Reception, Pharmacy, Lab, Billing, IPD, Nursing, Diet Kitchen, OT, Patient Portal, and more inside an isolated synthetic demo hospital.
+                </p>
+              </div>
             </div>
+
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <Link
+                to="/demo-login"
+                className="flex-1 inline-flex items-center justify-center gap-2 rounded-lg bg-[#020B2D] px-4 py-2.5 text-xs font-bold text-white hover:bg-[#09184a] transition-colors"
+              >
+                <KeyRound className="h-4 w-4 text-[#12D9FF]" />
+                <span>Login for Demo View</span>
+              </Link>
+              <Link
+                to="/ecosystem"
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-[#020B2D] hover:bg-slate-50 transition-colors"
+              >
+                <span>View Module Overview</span>
+              </Link>
+            </div>
+
+            <p className="text-[11px] text-slate-500">
+              Need demo credentials? Contact the TAQVION HMS team to receive a private, time-limited login link. Public self-registration is disabled.
+            </p>
           </div>
 
           {/* Locked Platform Super Admin card */}
           <button
             type="button"
             onClick={handleSelectLockedFounder}
-            className="w-full mb-4 rounded-xl border-2 border-[#020B2D]/20 bg-[#020B2D] p-4 text-left text-white transition-colors hover:bg-[#09184a] cursor-pointer"
+            className="w-full rounded-xl border-2 border-[#020B2D]/20 bg-[#020B2D] p-4 text-left text-white transition-colors hover:bg-[#09184a] cursor-pointer"
           >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
@@ -789,42 +768,6 @@ export function LoginPage() {
               </span>
             </div>
           </button>
-
-          {/* Hospital staff role demo buttons */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            {demoAccounts.map((acc) => {
-              const isLoading = demoLoadingEmail === acc.email;
-              return (
-                <button
-                  key={acc.userId}
-                  type="button"
-                  disabled={Boolean(demoLoadingEmail)}
-                  onClick={() => void handleDemoSignIn(acc)}
-                  className="group rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-left transition-colors hover:border-[#020B2D] hover:bg-white disabled:opacity-60 cursor-pointer"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-bold text-[#020B2D] truncate">{acc.roleLabel}</span>
-                    {isLoading ? (
-                      <span className="text-[10px] font-semibold text-slate-500 shrink-0">Signing in…</span>
-                    ) : (
-                      <Building2 className="h-3.5 w-3.5 shrink-0 text-slate-400 group-hover:text-[#020B2D]" />
-                    )}
-                  </div>
-                  <p className="mt-0.5 text-xs text-slate-700 truncate">{acc.fullName}</p>
-                  <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-slate-500">
-                    <span className="truncate">{acc.email}</span>
-                    <span className="shrink-0 font-medium text-slate-400">{acc.tenantName}</span>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-
-          {demoAccounts.length === 0 && (
-            <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 px-4 py-6 text-center text-xs text-slate-500">
-              Hospital demo accounts are currently unavailable. Use your email and password to sign in.
-            </div>
-          )}
         </div>
       </div>
     </div>

@@ -42,9 +42,11 @@ import {
   validateGoogleMeetUrl,
   type VideoProviderType,
 } from './server/videoProviders';
+import { createDemoAccessController } from './server/demoAccess';
 import { CANONICAL_TELEMEDICINE_LABEL, normalizeDepartmentLabel } from './src/api/doctorDirectory';
 import { buildSeedDatabase } from './src/api/seed';
 import type { HmsDatabase } from './src/api/store';
+import { DEMO_TENANT_ID } from './src/data/demoPanels';
 
 const DJANGO_BACKEND_URL = (process.env.DJANGO_BACKEND_URL || '').trim().replace(/\/+$/, '');
 const IS_VERCEL = Boolean(process.env.VERCEL);
@@ -115,6 +117,14 @@ interface AuthClaims {
   isPatientPortal?: boolean;
   patientId?: string;
   patientMobile?: string;
+  isDemoAccess?: boolean;
+  demoAccountId?: string;
+  demoSessionId?: string;
+  demoActivePanel?: string;
+  demoAllowedPanels?: string[];
+  demoExpiresAt?: string | null;
+  demoClientName?: string;
+  demoOrganizationName?: string;
   jti?: string;
   exp?: number;
 }
@@ -133,6 +143,7 @@ let lastAutoBackupRunMs = 0;
 
 const sseClients = new Set<SseClient>();
 const revokedTokenJtis = new Set<string>();
+let activeDemoAccessController: ReturnType<typeof createDemoAccessController> | null = null;
 
 function ensureDataDirs(): void {
   fs.mkdirSync(BACKUP_DIR, { recursive: true });
@@ -187,9 +198,13 @@ function verifyPasswordScrypt(password: string, salt: string, storedHash: string
   }
 }
 
-function signToken(payload: Record<string, unknown>): { token: string; jti: string; exp: number } {
+function signToken(
+  payload: Record<string, unknown>,
+  ttlSeconds = 60 * 60 * 12
+): { token: string; jti: string; exp: number } {
   const jti = crypto.randomUUID();
-  const exp = Math.floor(Date.now() / 1000) + 60 * 60 * 12;
+  const safeTtl = Math.max(60, Math.floor(ttlSeconds));
+  const exp = Math.floor(Date.now() / 1000) + safeTtl;
   const fullPayload = Buffer.from(JSON.stringify({ ...payload, jti, exp })).toString('base64url');
   const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(fullPayload).digest('base64url');
   return { token: `${fullPayload}.${sig}`, jti, exp };
@@ -1160,6 +1175,7 @@ function analyzeDb(db: HmsDatabase) {
 }
 
 function getAllowedTenantsForClaims(claims: AuthClaims): Set<string> | null {
+  if (claims.isDemoAccess) return new Set<string>([DEMO_TENANT_ID]);
   if (claims.isSuperAdmin) return null; // null = unrestricted (platform operator)
   const set = new Set<string>();
   for (const m of serverDb.memberships || []) {
@@ -1183,6 +1199,14 @@ function extractAuthClaims(req: Request, allowQueryToken = false): AuthClaims | 
   const parsed = verifyToken(token);
   if (!parsed || typeof parsed.sub !== 'string') return null;
   if (parsed.kind === 'guest_consult' || parsed.kind === 'patient_select') return null;
+
+  // Credential-based Demo Access sessions are strictly re-validated on every request
+  if (parsed.kind === 'demo_access') {
+    if (!activeDemoAccessController) return null;
+    const result = activeDemoAccessController.validateTokenClaims(parsed);
+    if (!result.ok) return null;
+    return result.claims;
+  }
 
   // Dedicated patient portal sessions are validated against the live patient record (never elevated to staff/super_admin)
   if (parsed.kind === 'patient_otp' || parsed.kind === 'patient_portal') {
@@ -1602,7 +1626,11 @@ function appendServerAudit(
   });
 }
 
-function filterDbForAllowedTenants(db: HmsDatabase, allowedTenantIds: Set<string> | null): HmsDatabase {
+function filterDbForAllowedTenants(
+  db: HmsDatabase,
+  allowedTenantIds: Set<string> | null,
+  includePlatform = true
+): HmsDatabase {
   const sanitized = sanitizeDbForClient(db);
   if (allowedTenantIds === null) return sanitized; // Super Admin sees all
 
@@ -1641,13 +1669,13 @@ function filterDbForAllowedTenants(db: HmsDatabase, allowedTenantIds: Set<string
       filtered[key] = value.filter((row) => {
         const rec = row as { tenantId?: string; branchId?: string };
         if (typeof rec.tenantId === 'string') {
-          return allowedTenantIds.has(rec.tenantId) || rec.tenantId === 'platform';
+          return allowedTenantIds.has(rec.tenantId) || (includePlatform && rec.tenantId === 'platform');
         }
         if (typeof rec.branchId === 'string') {
           const tid = branchToTenant.get(rec.branchId);
           return tid ? allowedTenantIds.has(tid) : false;
         }
-        return true;
+        return includePlatform;
       });
     }
   }
@@ -1899,6 +1927,82 @@ export async function createApiApp(): Promise<express.Express> {
       }
     });
   } else {
+    // Initialize independent credential-based Demo Access controller
+    activeDemoAccessController = createDemoAccessController({
+      dataDir: DATA_DIR,
+      getServerDb: () => serverDb,
+      hashPasswordScrypt,
+      verifyPasswordScrypt,
+      signToken,
+      verifyToken,
+      revokeJti: (jti: string) => revokedTokenJtis.add(jti),
+      requireSuperAdmin: (req, res) => {
+        const claims = requireAuth(req, res);
+        if (!claims) return null;
+        if (!claims.isSuperAdmin || claims.isDemoAccess) {
+          res.status(403).json({
+            code: 'FORBIDDEN',
+            message: 'Founder / Platform Super Admin access required.',
+          });
+          return null;
+        }
+        const liveUser = serverDb.users.find((u) => u.id === claims.sub && u.deletedAt === null);
+        return {
+          sub: claims.sub,
+          email: claims.email,
+          userName: liveUser?.fullName || 'Platform Super Admin',
+        };
+      },
+      writeFileAtomic,
+    });
+    activeDemoAccessController.registerRoutes(app);
+
+    // Server-side guard: block Demo Access sessions from mutating live DB or triggering external services
+    app.use('/api/v1', (req: Request, res: Response, next) => {
+      const auth = String(req.headers.authorization || '');
+      const queryToken = req.path === '/sync/events' && typeof req.query.token === 'string' ? req.query.token.trim() : '';
+      const rawToken = auth.startsWith('Bearer ') ? auth.slice(7).trim() : queryToken;
+      if (!rawToken) {
+        next();
+        return;
+      }
+      const parsed = verifyToken(rawToken);
+      if (!parsed || parsed.kind !== 'demo_access') {
+        next();
+        return;
+      }
+      const method = req.method.toUpperCase();
+      const isAllowedRead = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
+      const isLogout = method === 'POST' && req.path === '/auth/logout';
+      if (isLogout) {
+        next();
+        return;
+      }
+      if (!isAllowedRead) {
+        res.status(403).json({
+          code: 'DEMO_SANDBOX_READ_ONLY',
+          message: 'This action is restricted inside the isolated demo environment.',
+        });
+        return;
+      }
+      // Block sensitive admin/backup/integration config reads inside demo sessions
+      if (
+        req.path.startsWith('/backups') ||
+        req.path.startsWith('/migration') ||
+        req.path.startsWith('/integrations/google') ||
+        req.path.startsWith('/integrations/whatsapp') ||
+        req.path.startsWith('/integrations/video') ||
+        req.path.startsWith('/admin/')
+      ) {
+        res.status(403).json({
+          code: 'DEMO_FORBIDDEN',
+          message: 'You do not have permission to access this demo panel.',
+        });
+        return;
+      }
+      next();
+    });
+
     app.get('/api/v1/health', (_req, res) => {
       const backup = getBackupStatusSummary();
       res.json({
@@ -2159,6 +2263,14 @@ export async function createApiApp(): Promise<express.Express> {
       }
 
       const verifiedSuperAdmin = isFounderAccount(user);
+      // Block legacy seeded demo accounts from signing in via regular hospital login (must use /demo-login)
+      if (!verifiedSuperAdmin && user.isDemoAccount) {
+        res.status(403).json({
+          code: 'DEMO_AUTH_REQUIRED',
+          message: 'Demo accounts require authorized credentials. Please sign in using Login for Demo View.',
+        });
+        return;
+      }
       const allMemberships = serverDb.memberships.filter(
         (m) => m.userId === user.id && m.deletedAt === null
       );
@@ -2269,172 +2381,19 @@ export async function createApiApp(): Promise<express.Express> {
       });
     });
 
-    const isAllowedHospitalDemoUser = (u: HmsDatabase['users'][number]): boolean => {
-      if (u.deletedAt !== null || !u.isActive || !u.isDemoAccount) return false;
-      if (u.isSuperAdmin || isFounderAccount(u)) return false;
-      const normEmail = u.email.trim().toLowerCase();
-      if (normEmail === getFounderEmail() || normEmail === 'superadmin@taqvion.ai') return false;
-      if (u.tenantId === 'platform') return false;
-      const usableMems = (serverDb.memberships || []).filter(
-        (m) => m.userId === u.id && m.deletedAt === null && m.isActive && m.status !== 'revoked'
-      );
-      const roleIds = new Set(usableMems.flatMap((m) => m.roleIds || []));
-      const roles = (serverDb.roles || []).filter((r) => roleIds.has(r.id) && r.deletedAt === null);
-      if (roles.length === 0) return false;
-      if (roles.every((r) => r.code === 'patient_portal')) return false;
-      return true;
-    };
-
-    const getUsableHospitalMemberships = (userId: string) =>
-      serverDb.memberships.filter((m) => {
-        if (m.userId !== userId || m.deletedAt !== null) return false;
-        if (!m.isActive || m.status === 'inactive' || m.status === 'revoked') return false;
-        if (!Array.isArray(m.roleIds) || m.roleIds.length === 0) return false;
-        if (m.tenantId === 'platform') return false;
-        const tenant = serverDb.tenants.find((t) => t.id === m.tenantId && t.deletedAt === null);
-        return Boolean(tenant && tenant.subscriptionStatus !== 'suspended');
-      });
-
     app.get('/api/v1/auth/demo-accounts', (_req, res) => {
-      const accounts = serverDb.users
-        .filter((u) => isAllowedHospitalDemoUser(u))
-        .map((u) => {
-          const usableMems = getUsableHospitalMemberships(u.id);
-          const mem = usableMems[0];
-          if (!mem) return null;
-          const roles = mem.roleIds
-            .map((rid) => serverDb.roles.find((r) => r.id === rid && r.deletedAt === null))
-            .filter((r): r is NonNullable<typeof r> => Boolean(r));
-          if (roles.some((r) => r.code === 'super_admin')) return null;
-          const tenant = serverDb.tenants.find((t) => t.id === mem.tenantId);
-          return {
-            userId: u.id,
-            fullName: u.fullName,
-            email: u.email,
-            roleLabel: roles.map((r) => r.name).join(' / ') || u.designation,
-            tenantName: tenant?.name ?? mem.tenantId,
-          };
-        })
-        .filter((x): x is NonNullable<typeof x> => Boolean(x));
-
       res.json({
-        accounts,
+        accounts: [],
         founderLocked: true,
-        founderEmail: getFounderEmail(),
+        demoProtected: true,
+        message: 'Public demo access is disabled. Use Login for Demo View with authorized credentials.',
       });
     });
 
-    app.post('/api/v1/auth/demo-login', (req, res) => {
-      const email = String(req.body?.email || '').trim().toLowerCase();
-      if (!email) {
-        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Demo account email is required.' });
-        return;
-      }
-
-      if (email === getFounderEmail() || email === 'superadmin@taqvion.ai') {
-        res.status(403).json({
-          code: 'FOUNDER_LOCKED',
-          message: 'Platform Super Admin is locked. Sign in with your founder email and password.',
-        });
-        return;
-      }
-
-      const user = serverDb.users.find(
-        (u) => u.deletedAt === null && u.email.trim().toLowerCase() === email
-      );
-      if (!user || !isAllowedHospitalDemoUser(user)) {
-        res.status(403).json({
-          code: 'DEMO_ACCESS_DENIED',
-          message: 'This account is not available for demo sign-in. Please use email and password.',
-        });
-        return;
-      }
-
-      const usableMems = getUsableHospitalMemberships(user.id);
-      if (usableMems.length === 0) {
-        res.status(403).json({
-          code: 'NO_ACTIVE_MEMBERSHIP',
-          message: 'No active hospital membership found for this demo account.',
-        });
-        return;
-      }
-
-      const mem = usableMems[0];
-      const activeRole = serverDb.roles.find(
-        (r) => r.id === mem.roleIds[0] && r.deletedAt === null
-      );
-      if (!activeRole || activeRole.code === 'super_admin') {
-        res.status(403).json({
-          code: 'FORBIDDEN',
-          message: 'Demo sign-in is restricted to hospital roles only.',
-        });
-        return;
-      }
-
-      const { token, exp } = signToken({
-        sub: user.id,
-        email: user.email,
-        tenantId: mem.tenantId,
-        hospitalId: mem.hospitalId,
-        isSuperAdmin: false,
-      });
-
-      appendServerAudit(
-        {
-          userId: user.id,
-          userName: user.fullName,
-          actorRole: activeRole.name,
-          tenantId: mem.tenantId,
-          hospitalId: mem.hospitalId,
-          branchId: mem.branchId,
-        },
-        'login',
-        'session',
-        user.id,
-        `Demo panel sign-in for ${user.email}`
-      );
-      writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
-
-      const availableHospitals = usableMems.map((m) => {
-        const tenant = serverDb.tenants.find((t) => t.id === m.tenantId);
-        const hospital = serverDb.hospitals.find((h) => h.id === m.hospitalId);
-        return {
-          membershipId: m.id,
-          tenantId: m.tenantId,
-          tenantName: tenant?.name ?? m.tenantId,
-          hospitalId: m.hospitalId,
-          hospitalName: hospital?.name ?? m.hospitalId,
-          branchId: m.branchId,
-          roleIds: [...m.roleIds],
-        };
-      });
-
-      const session = {
-        userId: user.id,
-        userName: user.fullName,
-        userEmail: user.email,
-        tenantId: mem.tenantId,
-        hospitalId: mem.hospitalId,
-        branchId: mem.branchId,
-        allowedBranchIds: [...mem.allowedBranchIds],
-        activeRoleId: activeRole.id,
-        activeRoleCode: activeRole.code,
-        activeRoleName: activeRole.name,
-        availableRoleIds: [...mem.roleIds],
-        permissions: [...activeRole.permissions],
-        isSuperAdmin: false,
-        loginAt: new Date().toISOString(),
-        sessionToken: token,
-        availableHospitals,
-        passwordResetRequired: false,
-      };
-
-      res.json({
-        accessToken: token,
-        expiresAt: new Date(exp * 1000).toISOString(),
-        userId: user.id,
-        tenantId: mem.tenantId,
-        session,
+    app.post('/api/v1/auth/demo-login', (_req, res) => {
+      res.status(403).json({
+        code: 'DEMO_AUTH_REQUIRED',
+        message: 'Public demo auto-login has been disabled. Please sign in at /demo-login with your authorized demo credentials.',
       });
     });
 
@@ -2576,7 +2535,9 @@ export async function createApiApp(): Promise<express.Express> {
       const auth = String(req.headers.authorization || '');
       if (auth.startsWith('Bearer ')) {
         const claims = verifyToken(auth.slice(7).trim());
-        if (claims && typeof claims.jti === 'string') {
+        if (claims && claims.kind === 'demo_access') {
+          activeDemoAccessController?.revokeSessionByParsed(claims);
+        } else if (claims && typeof claims.jti === 'string') {
           revokedTokenJtis.add(claims.jti);
         }
       }
@@ -3781,6 +3742,40 @@ export async function createApiApp(): Promise<express.Express> {
       const claims = requireAuth(req, res);
       if (!claims) return;
       const backup = getBackupStatusSummary();
+      if (claims.isDemoAccess) {
+        if (claims.demoActivePanel === 'patient_portal') {
+          const demoPat = serverDb.patients.find(
+            (p) => p.id === 'pat-arogya-1' && p.tenantId === DEMO_TENANT_ID && p.deletedAt === null
+          );
+          res.json({
+            revision: serverMeta.revision,
+            updatedAt: serverMeta.updatedAt,
+            backend: 'express-demo-sandbox',
+            lastBackupAt: null,
+            backupCount: 0,
+            lastBackupChecksum: null,
+            db: filterDbForPatientSession(serverDb, {
+              ...claims,
+              isPatientPortal: true,
+              tenantId: DEMO_TENANT_ID,
+              hospitalId: demoPat?.hospitalId ?? claims.hospitalId,
+              patientId: demoPat?.id ?? 'pat-arogya-1',
+              patientMobile: demoPat?.mobile ?? '',
+            }),
+          });
+          return;
+        }
+        res.json({
+          revision: serverMeta.revision,
+          updatedAt: serverMeta.updatedAt,
+          backend: 'express-demo-sandbox',
+          lastBackupAt: null,
+          backupCount: 0,
+          lastBackupChecksum: null,
+          db: filterDbForAllowedTenants(serverDb, new Set([DEMO_TENANT_ID]), false),
+        });
+        return;
+      }
       if (claims.isPatientPortal) {
         res.json({
           revision: serverMeta.revision,

@@ -1,10 +1,12 @@
 import { Suspense, lazy, type ComponentType, type ReactNode } from 'react';
-import { BrowserRouter, Navigate, Outlet, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom';
 import { useAuthStore } from './store/useAuthStore';
 import type { PermissionCode } from './types/auth';
+import { getDemoPanelById, isRouteAllowedForDemoPanels } from './data/demoPanels';
 import { AppShell } from './components/layout/AppShell';
 import { LoadingState } from './components/ui';
 import { LoginPage } from './modules/auth/LoginPage';
+import { DemoLoginPage } from './modules/auth/DemoLoginPage';
 import { NoAccessPage } from './modules/auth/NoAccessPage';
 import { ForcePasswordChangePage } from './modules/auth/ForcePasswordChangePage';
 
@@ -34,6 +36,8 @@ const HomeDashboard = lazyNamed(() => import('./modules/dashboard/HomeDashboard'
 const TenantsPage = lazyNamed(() => import('./modules/platform/TenantsPage'), 'TenantsPage');
 const CreateTenantWizard = lazyNamed(() => import('./modules/platform/CreateTenantWizard'), 'CreateTenantWizard');
 const IsolationSelfTestPage = lazyNamed(() => import('./modules/platform/IsolationSelfTestPage'), 'IsolationSelfTestPage');
+const DemoAccessManagementPage = lazyNamed(() => import('./modules/platform/DemoAccessManagementPage'), 'DemoAccessManagementPage');
+const DemoPanelSelectorPage = lazyNamed(() => import('./modules/demo/DemoPanelSelectorPage'), 'DemoPanelSelectorPage');
 const OrganizationPage = lazyNamed(() => import('./modules/admin/OrganizationPage'), 'OrganizationPage');
 const UsersRolesPage = lazyNamed(() => import('./modules/admin/UsersRolesPage'), 'UsersRolesPage');
 const ServicesPricingPage = lazyNamed(() => import('./modules/admin/ServicesPricingPage'), 'ServicesPricingPage');
@@ -98,13 +102,40 @@ function ProtectedRoute({
   superAdminOnly?: boolean;
   children: ReactNode;
 }) {
+  const location = useLocation();
   const { session, can } = useAuthStore();
-  if (!session) return <Navigate to="/login" replace />;
-  if (superAdminOnly && !session.isSuperAdmin) {
-    return <NoAccessPage requiredPermission="Platform Super Admin" />;
+  if (!session) {
+    if (location.pathname.startsWith('/demo')) {
+      return <Navigate to="/demo-login" replace />;
+    }
+    return <Navigate to="/login" replace />;
+  }
+  if (superAdminOnly && (!session.isSuperAdmin || session.isDemoAccess)) {
+    return (
+      <NoAccessPage
+        requiredPermission={
+          session.isDemoAccess
+            ? 'You do not have permission to access this demo panel.'
+            : 'Platform Super Admin'
+        }
+      />
+    );
+  }
+  if (session.isDemoAccess) {
+    if (!isRouteAllowedForDemoPanels(location.pathname, session.demoAllowedPanels, session.demoActivePanel)) {
+      return <NoAccessPage requiredPermission="You do not have permission to access this demo panel." />;
+    }
   }
   if (permission && !can(permission)) {
-    return <NoAccessPage requiredPermission={permission} />;
+    return (
+      <NoAccessPage
+        requiredPermission={
+          session.isDemoAccess
+            ? 'You do not have permission to access this demo panel.'
+            : permission
+        }
+      />
+    );
   }
   return <>{children}</>;
 }
@@ -136,6 +167,10 @@ export default function App() {
             <Route path="/consult/join/:token" element={<GuestConsultRoomPage />} />
             <Route path="/consultation/join" element={<GuestConsultRoomPage />} />
             <Route path="/teleconsult/patient/:token" element={<GuestConsultRoomPage />} />
+            <Route path="/demo-login" element={<DemoLoginPage />} />
+            <Route path="/demo" element={<Navigate to="/demo-login" replace />} />
+            <Route path="/demo/*" element={<Navigate to="/demo-login" replace />} />
+            <Route path="/demo-panel/*" element={<Navigate to="/demo-login" replace />} />
             <Route
               path="/ecosystem"
               element={
@@ -189,13 +224,34 @@ export default function App() {
             <Route
               path="/"
               element={
-                session.activeRoleCode === 'patient_portal' ? (
+                session.isDemoAccess ? (
+                  (session.demoAllowedPanels?.length ?? 0) === 1 ? (
+                    <Navigate
+                      to={
+                        getDemoPanelById(session.demoAllowedPanels?.[0])?.defaultRoute ||
+                        '/demo/panels'
+                      }
+                      replace
+                    />
+                  ) : (
+                    <Navigate to="/demo/panels" replace />
+                  )
+                ) : session.activeRoleCode === 'patient_portal' ? (
                   <Navigate to="/portal" replace />
                 ) : (
                   <HomeDashboard />
                 )
               }
             />
+            <Route
+              path="/demo/panels"
+              element={
+                <ProtectedRoute>
+                  <DemoPanelSelectorPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route path="/demo-login" element={<Navigate to={session.isDemoAccess ? '/demo/panels' : '/'} replace />} />
 
             {/* Step 2: Patients & OPD */}
             <Route
@@ -402,6 +458,14 @@ export default function App() {
               element={
                 <ProtectedRoute permission="platform_isolation.view" superAdminOnly>
                   <IsolationSelfTestPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/platform/demo-access"
+              element={
+                <ProtectedRoute permission="platform_tenants.view" superAdminOnly>
+                  <DemoAccessManagementPage />
                 </ProtectedRoute>
               }
             />

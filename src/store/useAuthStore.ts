@@ -5,6 +5,7 @@ import {
   startAuthenticatedCloudSync,
   stopAuthenticatedCloudSync,
 } from '../api/cloudSync';
+import { demoAccessClient, DemoApiError } from '../api/demoAccessClient';
 import {
   patientOtpClient,
   type PatientOtpProfileOption,
@@ -20,6 +21,12 @@ interface AuthState {
   login: (email: string, password: string) => SessionContext;
   loginAsync: (identifier: string, password: string) => Promise<SessionContext>;
   demoLoginAsync: (email: string) => Promise<SessionContext>;
+  demoCredentialLoginAsync: (
+    email: string,
+    password: string
+  ) => Promise<{ session: SessionContext; landingRoute: string }>;
+  switchDemoPanelAsync: (panelId: string) => Promise<{ session: SessionContext; defaultRoute: string }>;
+  refreshDemoSessionAsync: () => Promise<{ ok: true; session: SessionContext } | { ok: false; message: string }>;
   setupFounderAsync: (email: string, password: string) => Promise<SessionContext>;
   changePasswordAsync: (currentPassword: string, newPassword: string) => Promise<void>;
   loginPatientOtp: (mobile: string, otpCode: string) => SessionContext;
@@ -119,32 +126,65 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     throw new Error(parsed.data?.message || 'Invalid email/username or password.');
   },
 
-  demoLoginAsync: async (email) => {
-    const normEmail = email.trim().toLowerCase();
-    const res = await fetch('/api/v1/auth/demo-login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: normEmail }),
-    });
-    const parsed = await parseApiJson<{
-      session?: SessionContext;
-      accessToken?: string;
-      message?: string;
-    }>(res);
-    if (!parsed.isJson) {
-      throw new Error(backendMissingMessage(res.status));
-    }
-    if (!res.ok || !parsed.data?.session) {
-      throw new Error(parsed.data?.message || 'Demo sign-in unavailable for this account.');
-    }
+  demoLoginAsync: async () => {
+    throw new Error('Public demo auto-login has been disabled. Please sign in using Login for Demo View.');
+  },
+
+  demoCredentialLoginAsync: async (email, password) => {
+    const res = await demoAccessClient.login(email.trim().toLowerCase(), password);
     const session: SessionContext = {
-      ...parsed.data.session,
-      sessionToken: parsed.data.accessToken ?? parsed.data.session.sessionToken,
+      ...res.session,
+      sessionToken: res.accessToken,
+      isDemoAccess: true,
     };
     saveStoredSession(session);
-    await startAuthenticatedCloudSync(session.sessionToken);
+    await startAuthenticatedCloudSync(session.sessionToken, { forceOverwrite: true });
     set({ session });
-    return session;
+    return { session, landingRoute: res.landingRoute };
+  },
+
+  switchDemoPanelAsync: async (panelId) => {
+    const current = get().session;
+    if (!current?.isDemoAccess || !current.sessionToken) {
+      throw new Error('Active demo session required.');
+    }
+    const res = await demoAccessClient.switchPanel(panelId, current.sessionToken);
+    const session: SessionContext = {
+      ...res.session,
+      sessionToken: current.sessionToken,
+      isDemoAccess: true,
+    };
+    saveStoredSession(session);
+    await startAuthenticatedCloudSync(session.sessionToken, { forceOverwrite: true });
+    set({ session });
+    return { session, defaultRoute: res.panel.defaultRoute };
+  },
+
+  refreshDemoSessionAsync: async () => {
+    const current = get().session;
+    if (!current?.isDemoAccess || !current.sessionToken) {
+      return { ok: false, message: 'Your demo session has expired. Please log in again.' };
+    }
+    try {
+      const res = await demoAccessClient.me(current.sessionToken);
+      const session: SessionContext = {
+        ...res.session,
+        sessionToken: current.sessionToken,
+        isDemoAccess: true,
+      };
+      saveStoredSession(session);
+      set({ session });
+      return { ok: true, session };
+    } catch (err) {
+      const msg =
+        err instanceof DemoApiError
+          ? err.message
+          : 'Your demo session has expired. Please log in again.';
+      api.auth.logout(current, msg);
+      stopAuthenticatedCloudSync();
+      set({ session: null });
+      return { ok: false, message: msg };
+    }
   },
 
   setupFounderAsync: async (email, password) => {
@@ -277,9 +317,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const current = get().session;
     const token = current?.sessionToken;
     const isPatientPortal = current?.activeRoleCode === 'patient_portal';
+    const isDemo = Boolean(current?.isDemoAccess);
     api.auth.logout(current, reason);
     if (token && typeof window !== 'undefined' && navigator.onLine) {
-      if (isPatientPortal) {
+      if (isDemo) {
+        void demoAccessClient.logout(token).catch(() => {});
+      } else if (isPatientPortal) {
         void patientOtpClient.logout(token);
       } else {
         void flushSyncNow().finally(() => {

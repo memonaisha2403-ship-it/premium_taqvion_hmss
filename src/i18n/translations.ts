@@ -19,6 +19,7 @@ type TranslationKeys =
   | 'navTenants'
   | 'navCreateTenant'
   | 'navIsolationTest'
+  | 'navDemoAccess'
   | 'navOrganization'
   | 'navUsersRoles'
   | 'navServicesPricing'
@@ -89,6 +90,7 @@ export const TRANSLATIONS: Record<LanguageCode, Record<TranslationKeys, string>>
     navTenants: 'Tenants & Modules',
     navCreateTenant: 'Onboard Tenant',
     navIsolationTest: 'Isolation Self-Test',
+    navDemoAccess: 'Demo Access',
     navOrganization: 'Hospitals, Depts & Beds',
     navUsersRoles: 'Users & Role Matrix',
     navServicesPricing: 'Service Catalogue & Tariffs',
@@ -158,6 +160,7 @@ export const TRANSLATIONS: Record<LanguageCode, Record<TranslationKeys, string>>
     navTenants: 'टेनेंट और मॉड्यूल',
     navCreateTenant: 'नया टेनेंट जोड़ें',
     navIsolationTest: 'आइसोलेशन स्व-परीक्षण',
+    navDemoAccess: 'डेमो एक्सेस',
     navOrganization: 'अस्पताल, विभाग और बेड',
     navUsersRoles: 'उपयोगकर्ता और भूमिकाएं',
     navServicesPricing: 'सेवा सूची और शुल्क',
@@ -227,6 +230,7 @@ export const TRANSLATIONS: Record<LanguageCode, Record<TranslationKeys, string>>
     navTenants: 'ટેનન્ટ્સ અને મોડ્યુલ્સ',
     navCreateTenant: 'નવો ટેનન્ટ ઉમેરો',
     navIsolationTest: 'આઇસોલેશન સેલ્ફ-ટેસ્ટ',
+    navDemoAccess: 'ડેમો એક્સેસ',
     navOrganization: 'હોસ્પિટલ, વિભાગ અને બેડ',
     navUsersRoles: 'વપરાશકર્તાઓ અને ભૂમિકાઓ',
     navServicesPricing: 'સેવા સૂચિ અને દરો',

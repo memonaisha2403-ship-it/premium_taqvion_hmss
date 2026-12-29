@@ -339,6 +339,12 @@ async function checkServerRevision(): Promise<void> {
 
 async function flushMutationQueue(): Promise<void> {
   if (typeof window === 'undefined' || pushing) return;
+  if (getStoredSession()?.isDemoAccess) {
+    saveOfflineQueue([]);
+    clearPendingTombstones();
+    emitStatus({ state: 'idle', lastError: null });
+    return;
+  }
   const queue = loadOfflineQueue();
   if (queue.length === 0) return;
 
@@ -450,6 +456,7 @@ async function flushMutationQueue(): Promise<void> {
 
 function schedulePush(db: HmsDatabase): void {
   if (typeof window === 'undefined') return;
+  if (getStoredSession()?.isDemoAccess) return;
   const tombstones = getPendingTombstones();
   const prevQueue = loadOfflineQueue();
   const prevTombstones: Record<string, Record<string, string>> = {};
@@ -488,6 +495,7 @@ function schedulePush(db: HmsDatabase): void {
 /** Immediately flush any queued local mutations to the server. */
 export async function flushSyncNow(): Promise<boolean> {
   if (typeof window === 'undefined') return false;
+  if (getStoredSession()?.isDemoAccess) return true;
   if (pushTimer) {
     clearTimeout(pushTimer);
     pushTimer = null;
