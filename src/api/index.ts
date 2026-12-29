@@ -5,6 +5,18 @@ export { servicesApi } from './services';
 export { auditApi } from './audit';
 export { breakGlassApi } from './breakGlass';
 export { patientsApi } from './patients';
+export {
+  patientQrApi,
+  buildPatientQrPayload,
+  extractPatientQrToken,
+  generateOpaquePatientQrToken,
+} from './patientQr';
+export {
+  digitalPresenceApi,
+  buildDefaultDigitalPresenceSections,
+  reorderDigitalPresenceSections,
+} from './digitalPresence';
+export { trainingAcademyApi } from './trainingAcademy';
 export { opdApi, type RegisteredDoctorOption } from './opd';
 export { emrApi } from './emr';
 export { ordersApi } from './orders';
@@ -55,6 +67,9 @@ import { servicesApi } from './services';
 import { auditApi } from './audit';
 import { breakGlassApi } from './breakGlass';
 import { patientsApi } from './patients';
+import { patientQrApi } from './patientQr';
+import { digitalPresenceApi } from './digitalPresence';
+import { trainingAcademyApi } from './trainingAcademy';
 import { opdApi } from './opd';
 import { emrApi } from './emr';
 import { ordersApi } from './orders';
@@ -95,6 +110,9 @@ export const api = {
   audit: auditApi,
   breakGlass: breakGlassApi,
   patients: patientsApi,
+  patientQr: patientQrApi,
+  digitalPresence: digitalPresenceApi,
+  trainingAcademy: trainingAcademyApi,
   opd: opdApi,
   emr: emrApi,
   orders: ordersApi,

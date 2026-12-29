@@ -699,7 +699,26 @@ test('Registered-Patient-Only Limited Patient Portal Access (Tests 1-18)', async
       (s) => s.tenantId === 'ten-arogya' && s.doctorId === doctor.userId && s.isActive && s.deletedAt === null
     );
     if (activeSch) {
-      const bookDate = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+      let bookDate = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+      let chosenSlot = '';
+      for (let i = 1; i <= 7; i++) {
+        const candidateDate = new Date(Date.now() + i * 86_400_000).toISOString().slice(0, 10);
+        const slotsRes = await reqJson(
+          `/api/v1/patient/telemedicine/slots?doctorId=${encodeURIComponent(doctor.userId)}&date=${encodeURIComponent(candidateDate)}`,
+          'GET',
+          undefined,
+          patToken
+        );
+        const offered = Array.isArray(slotsRes.data.slots)
+          ? (slotsRes.data.slots as Array<{ time: string; available: boolean }>).find((s) => s.available)
+          : undefined;
+        if (slotsRes.status === 200 && offered) {
+          bookDate = candidateDate;
+          chosenSlot = offered.time;
+          break;
+        }
+      }
+      assert.ok(chosenSlot, 'Expected at least one available teleconsult slot from /api/v1/patient/telemedicine/slots');
       const bookRes1 = await reqJson(
         '/api/v1/patient/teleconsultations/book',
         'POST',
@@ -707,7 +726,7 @@ test('Registered-Patient-Only Limited Patient Portal Access (Tests 1-18)', async
           patientId: 'pat-portal-a',
           doctorId: doctor.userId,
           scheduledDate: bookDate,
-          slotTime: '11:00',
+          slotTime: chosenSlot,
           chiefComplaint: 'Portal Google Meet test',
         },
         patToken
@@ -727,7 +746,7 @@ test('Registered-Patient-Only Limited Patient Portal Access (Tests 1-18)', async
           patientId: 'pat-portal-a',
           doctorId: doctor.userId,
           scheduledDate: bookDate,
-          slotTime: '11:00',
+          slotTime: chosenSlot,
           chiefComplaint: 'Portal Google Meet duplicate test',
         },
         patToken

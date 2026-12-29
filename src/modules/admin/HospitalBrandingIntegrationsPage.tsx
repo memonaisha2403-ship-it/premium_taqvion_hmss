@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type ChangeEvent } from 'react';
 import {
   Building2,
+  Globe,
   CheckCircle2,
   Copy,
   Image as ImageIcon,
@@ -35,8 +36,10 @@ import {
 import { Button, EmptyState, Input, Select, StatusChip } from '../../components/ui';
 import { DoctorMeetingLinksManager } from '../../components/telemedicine/DoctorMeetingLinksManager';
 import { HospitalPaymentQrSettings } from '../../components/billing/HospitalPaymentQrSettings';
+import { SmartWhatsAppTemplatesCard } from '../../components/common/SmartWhatsAppTemplatesCard';
+import { HospitalDigitalPresenceBuilder } from '../../components/admin/HospitalDigitalPresenceBuilder';
 
-type SettingsTab = 'branding' | 'payment_qr' | 'whatsapp' | 'google' | 'doctor_links';
+type SettingsTab = 'branding' | 'payment_qr' | 'whatsapp' | 'google' | 'doctor_links' | 'digital_presence';
 
 const WA_TEMPLATE_LABELS: { key: WhatsAppTemplateKey; label: string; desc: string }[] = [
   { key: 'patient_otp', label: 'Patient Login OTP (WhatsApp)', desc: 'Approved Meta authentication template for Patient Portal login' },
@@ -558,6 +561,7 @@ export function HospitalBrandingIntegrationsPage() {
           { id: 'whatsapp' as SettingsTab, label: 'WhatsApp Sharing & Telemedicine', icon: MessageSquare },
           { id: 'google' as SettingsTab, label: 'Telemedicine & Video Settings', icon: Video },
           { id: 'doctor_links' as SettingsTab, label: 'Doctor Meeting Links', icon: ShieldCheck },
+          { id: 'digital_presence' as SettingsTab, label: 'Digital Presence & Web', icon: Globe },
         ].map((t) => {
           const Icon = t.icon;
           return (
@@ -902,6 +906,11 @@ export function HospitalBrandingIntegrationsPage() {
               </Button>
             </div>
           </div>
+
+          <SmartWhatsAppTemplatesCard
+            hospitalName={hospital.name}
+            hospitalPhone={hospital.phone}
+          />
 
           <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-5 py-3">
             <div className="text-xs text-slate-700">
@@ -1417,6 +1426,15 @@ export function HospitalBrandingIntegrationsPage() {
       {/* HOSPITAL-SPECIFIC PAYMENT QR TAB */}
       {tab === 'payment_qr' && (
         <HospitalPaymentQrSettings
+          hospitalId={hospital.id}
+          hospitalName={hospital.name}
+          canEdit={canEditBranding}
+        />
+      )}
+
+      {/* DIGITAL PRESENCE / WEBSITE BUILDER TAB */}
+      {tab === 'digital_presence' && (
+        <HospitalDigitalPresenceBuilder
           hospitalId={hospital.id}
           hospitalName={hospital.name}
           canEdit={canEditBranding}

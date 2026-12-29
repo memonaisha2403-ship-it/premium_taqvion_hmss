@@ -421,7 +421,123 @@ export interface TeleconsultScheduleLocation {
   roleLabel: string;
 }
 
+/**
+ * Minimal patient-safe doctor projection shared by Reception and Patient Portal.
+ * Never exposes Google Meet URLs, organizer emails, credentials, emails, mobiles, or internal notes.
+ */
+export interface HospitalTeleconsultDoctor {
+  doctorId: string;
+  doctorName: string;
+  designation: string;
+  departmentName: string;
+  hospitalId: string;
+  hospitalName: string;
+  branchId: string;
+  branchName: string;
+  feePaise: number;
+  slotLengthMinutes: number;
+  workingDays: DayOfWeek[];
+  scheduleId: string;
+  available: boolean;
+}
+
+function hasStaffDirectoryInDb(db: HmsDatabase, tenantId: string): boolean {
+  // Server-sanitized patient snapshots intentionally contain only the patient's own user/membership/role.
+  // Full staff/test databases always include doctor or resident role definitions.
+  return db.roles.some(
+    (r) =>
+      r.tenantId === tenantId &&
+      r.deletedAt === null &&
+      (r.code === 'doctor' || r.code === 'resident')
+  );
+}
+
+function isScheduleDoctorEligibleForView(
+  db: HmsDatabase,
+  session: SessionContext,
+  sch: TeleconsultSchedule
+): boolean {
+  if (!sch.isActive || sch.deletedAt !== null) return false;
+  if (session.activeRoleCode === 'patient_portal' && !hasStaffDirectoryInDb(db, session.tenantId)) {
+    // Trust server-pre-filtered active schedules from filterDbForPatientSession()
+    return true;
+  }
+  return resolveEligibleTeleconsultDoctor(db, session.tenantId, sch.doctorId).isActive;
+}
+
 export const telemedicineApi = {
+  /**
+   * Shared hospital-wise teleconsult doctor availability service for Reception & Patient Portal.
+   * Uses identical eligibility rules and returns strictly minimal patient-safe fields.
+   */
+  getHospitalTeleconsultDoctors(
+    session: SessionContext,
+    options?: { hospitalId?: string; branchId?: string; department?: string }
+  ): HospitalTeleconsultDoctor[] {
+    const db = getDb();
+    requirePermission(db, session, 'telemedicine.view', 'telemedicine');
+
+    const targetHospitalId = (options?.hospitalId || '').trim() || session.hospitalId;
+    if (!targetHospitalId) return [];
+
+    // Strict tenant & hospital isolation: reject cross-tenant or unauthorized hospital requests
+    const hospital = db.hospitals.find(
+      (h) => h.id === targetHospitalId && h.tenantId === session.tenantId && h.deletedAt === null
+    );
+    if (!hospital) {
+      throw new ForbiddenError('You are not authorized to view doctors for this hospital.');
+    }
+    if (session.activeRoleCode === 'patient_portal' && options?.hospitalId && options.hospitalId !== session.hospitalId) {
+      throw new ForbiddenError('You are not authorized to view doctors for another hospital.');
+    }
+    if (options?.branchId && !canAccessBranch(session, options.branchId)) {
+      throw new ForbiddenError('You do not have access to this branch.');
+    }
+
+    const branchMap = new Map(
+      db.branches
+        .filter((b) => b.tenantId === session.tenantId && b.deletedAt === null && b.isActive)
+        .map((b) => [b.id, b])
+    );
+    const userMap = new Map(
+      db.users.filter((u) => u.deletedAt === null && u.isActive).map((u) => [u.id, u])
+    );
+    const deptFilter = (options?.department || '').trim().toLowerCase();
+    const branchFilter = (options?.branchId || '').trim();
+
+    const results: HospitalTeleconsultDoctor[] = [];
+    for (const sch of db.teleconsultSchedules) {
+      if (sch.deletedAt !== null || !sch.isActive) continue;
+      if (sch.tenantId !== session.tenantId) continue;
+      const branch = branchMap.get(sch.branchId);
+      const resolvedHospitalId = sch.hospitalId || branch?.hospitalId || '';
+      if (resolvedHospitalId !== targetHospitalId) continue;
+      if (branchFilter && sch.branchId !== branchFilter) continue;
+      if (!canAccessBranch(session, sch.branchId)) continue;
+      if (!isScheduleDoctorEligibleForView(db, session, sch)) continue;
+      if (deptFilter && (sch.departmentName || '').trim().toLowerCase() !== deptFilter) continue;
+
+      const user = userMap.get(sch.doctorId);
+      results.push({
+        doctorId: sch.doctorId,
+        doctorName: sch.doctorName || user?.fullName || 'Doctor',
+        designation: user?.designation || '',
+        departmentName: sch.departmentName || 'General Medicine',
+        hospitalId: resolvedHospitalId,
+        hospitalName: hospital.name,
+        branchId: sch.branchId,
+        branchName: branch?.name || sch.branchId,
+        feePaise: sch.feePaise,
+        slotLengthMinutes: sch.slotLengthMinutes,
+        workingDays: [...sch.workingDays],
+        scheduleId: sch.id,
+        available: true,
+      });
+    }
+
+    return results.sort((a, b) => a.doctorName.localeCompare(b.doctorName));
+  },
+
   getEligibleDoctors(session: SessionContext, branchId?: string): EligibleTeleconsultDoctor[] {
     const db = getDb();
     requirePermission(db, session, 'telemedicine.view', 'telemedicine');
@@ -527,9 +643,19 @@ export const telemedicineApi = {
     const db = getDb();
     requirePermission(db, session, 'telemedicine.view', 'telemedicine');
 
-    // Strict tenant isolation (even when Super Admin is scoped to a hospital) + branch isolation
+    const isPortalRole = session.activeRoleCode === 'patient_portal';
+    const hasStaffDir = hasStaffDirectoryInDb(db, session.tenantId);
+
+    // Strict tenant isolation (even when Super Admin is scoped to a hospital) + branch/hospital isolation
     const allSchedules = db.teleconsultSchedules
-      .filter((s) => s.deletedAt === null && s.tenantId === session.tenantId && canAccessBranch(session, s.branchId))
+      .filter((s) => {
+        if (s.deletedAt !== null || s.tenantId !== session.tenantId) return false;
+        if (!canAccessBranch(session, s.branchId)) return false;
+        if (isPortalRole && session.hospitalId && s.hospitalId && s.hospitalId !== session.hospitalId) {
+          return false;
+        }
+        return true;
+      })
       .sort((a, b) => a.doctorName.localeCompare(b.doctorName) || a.branchId.localeCompare(b.branchId));
 
     const branchMap = new Map(
@@ -543,9 +669,21 @@ export const telemedicineApi = {
     const schedules: TeleconsultSchedule[] = [];
 
     for (const s of allSchedules) {
-      const resolved = resolveEligibleTeleconsultDoctor(db, session.tenantId, s.doctorId);
       const branch = branchMap.get(s.branchId);
       const hospital = hospitalMap.get(s.hospitalId || branch?.hospitalId || '');
+      if (isPortalRole && !hasStaffDir) {
+        const activeForPortal = Boolean(s.isActive);
+        scheduleLocations[s.id] = {
+          hospitalName: hospital?.name ?? s.hospitalId,
+          branchName: branch?.name ?? s.branchId,
+          isDoctorActive: activeForPortal,
+          roleLabel: 'Doctor',
+        };
+        if (activeForPortal) schedules.push(s);
+        continue;
+      }
+
+      const resolved = resolveEligibleTeleconsultDoctor(db, session.tenantId, s.doctorId);
       scheduleLocations[s.id] = {
         hospitalName: hospital?.name ?? s.hospitalId,
         branchName: branch?.name ?? s.branchId,
@@ -565,7 +703,7 @@ export const telemedicineApi = {
       .filter((s) => s.deletedAt === null && s.tenantId === session.tenantId && canAccessBranch(session, s.branchId))
       .sort((a, b) => `${b.scheduledDate} ${b.slotTime}`.localeCompare(`${a.scheduledDate} ${a.slotTime}`));
 
-    if (session.activeRoleCode === 'patient_portal') {
+    if (isPortalRole) {
       const familyIds = new Set(resolvePortalPatients(db, session).map((p) => p.id));
       sessions = sessions.filter((s) => familyIds.has(s.patientId));
     }
@@ -574,17 +712,31 @@ export const telemedicineApi = {
     const notifications = db.teleconsultNotifications
       .filter((n) => n.deletedAt === null && n.tenantId === session.tenantId)
       .filter((n) =>
-        session.activeRoleCode === 'patient_portal'
+        isPortalRole
           ? resolvePortalPatients(db, session).some((p) => p.id === n.recipientPatientId)
           : true
       )
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
-    const reports = telemedicineApi.getTelemedicineReports(session);
+    const reports = isPortalRole
+      ? {
+          totalSessions: sessions.length,
+          bookedCount: sessions.filter((r) => r.status === 'booked').length,
+          waitingCount: sessions.filter((r) => r.status === 'patient_waiting').length,
+          inConsultationCount: sessions.filter((r) => r.status === 'in_consultation').length,
+          completedCount: sessions.filter((r) => r.status === 'completed').length,
+          noShowCount: 0,
+          cancelledCount: sessions.filter((r) => r.status === 'cancelled').length,
+          technicalFailureCount: 0,
+          noShowRatePercent: 0,
+          avgDurationMinutes: 0,
+          collectedRevenuePaise: 0,
+        }
+      : telemedicineApi.getTelemedicineReports(session);
 
     return {
       schedules,
-      allSchedules,
+      allSchedules: isPortalRole ? schedules : allSchedules,
       scheduleLocations,
       sessions,
       policy,
@@ -603,13 +755,15 @@ export const telemedicineApi = {
     requirePermission(db, session, 'telemedicine.view', 'telemedicine');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return [];
 
+    const isPortalRole = session.activeRoleCode === 'patient_portal';
     const activeSchedules = db.teleconsultSchedules.filter(
       (s) =>
         s.tenantId === session.tenantId &&
         s.doctorId === doctorId &&
         s.isActive &&
         s.deletedAt === null &&
-        canAccessBranch(session, s.branchId)
+        canAccessBranch(session, s.branchId) &&
+        (!isPortalRole || !session.hospitalId || !s.hospitalId || s.hospitalId === session.hospitalId)
     );
     const sch =
       (branchId ? activeSchedules.find((s) => s.branchId === branchId) : undefined) ??
@@ -617,8 +771,7 @@ export const telemedicineApi = {
       activeSchedules[0];
     if (!sch) return [];
 
-    const resolvedDoc = resolveEligibleTeleconsultDoctor(db, session.tenantId, doctorId);
-    if (!resolvedDoc.isActive) return [];
+    if (!isScheduleDoctorEligibleForView(db, session, sch)) return [];
 
     const d = new Date(`${date}T12:00:00Z`);
     if (Number.isNaN(d.getTime())) return [];

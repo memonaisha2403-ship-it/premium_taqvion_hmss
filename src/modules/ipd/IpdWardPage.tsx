@@ -19,6 +19,7 @@ import type { BedStatus } from '../../types/tenant';
 import type { IpdAdmission } from '../../types/ipd';
 import type { NursingNoteCategory, NursingTaskPriority, NursingTaskStatus } from '../../types/integrations';
 import { formatINR, formatISTDateTime } from '../../utils/format';
+import { computeSmartDischargeReadiness } from '../../utils/dischargeReadiness';
 import { Button, ErrorState, Input, Modal, Select, StatusChip, Textarea, type StatusTone } from '../../components/ui';
 import { AdmitPatientModal } from './AdmitPatientModal';
 import { InpatientChartModal, type ChartTab } from './InpatientChartModal';
@@ -61,6 +62,7 @@ export function IpdWardPage() {
   const [taskPriority, setTaskPriority] = useState<NursingTaskPriority>('routine');
   const [taskAssigneeId, setTaskAssigneeId] = useState('');
   const [taskStatusFilter, setTaskStatusFilter] = useState<'all' | NursingTaskStatus>('all');
+  const [dischargeStageFilter, setDischargeStageFilter] = useState<'all' | 'ready' | 'pending' | 'unsigned'>('all');
 
   const result = useMemo(() => {
     void tick;
@@ -73,26 +75,25 @@ export function IpdWardPage() {
       const admissions = api.ipd.listAdmissions(session);
       const wardDash = api.nursing.getWardDashboard(session);
       const activeAdmissions = admissions.filter((a) => a.status !== 'discharged');
+      const detailPairs = activeAdmissions.map((a) => {
+        try {
+          const d = api.ipd.getAdmissionDetail(session, a.id);
+          return [a.id, d] as const;
+        } catch {
+          return [a.id, null] as const;
+        }
+      });
       const clearancesMap = new Map(
-        activeAdmissions.map((a) => {
-          try {
-            return [a.id, api.ipd.getAdmissionDetail(session, a.id).clearances];
-          } catch {
-            return [a.id, []];
-          }
-        })
+        detailPairs.map(([id, d]) => [id, d?.clearances ?? []])
       );
-      const sbarFeed = activeAdmissions
-        .flatMap((a) => {
-          try {
-            return api.ipd.getAdmissionDetail(session, a.id).sbarHandovers || [];
-          } catch {
-            return [];
-          }
-        })
+      const summariesMap = new Map(
+        detailPairs.map(([id, d]) => [id, d?.summary ?? null])
+      );
+      const sbarFeed = detailPairs
+        .flatMap(([, d]) => d?.sbarHandovers || [])
         .sort((a, b) => (b.handedOverAt || '').localeCompare(a.handedOverAt || ''));
       return {
-        data: { board, admissions, activeAdmissions, wardDash, clearancesMap, sbarFeed, canBeds },
+        data: { board, admissions, activeAdmissions, wardDash, clearancesMap, summariesMap, sbarFeed, canBeds },
         error: null,
       };
     } catch (err) {
@@ -905,57 +906,131 @@ export function IpdWardPage() {
         </div>
       )}
 
-      {tab === 'discharge' && (
-        <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-50 border-b border-slate-200 text-[11px] text-slate-600">
-              <tr>
-                <th className="px-3 py-2.5">Patient / Bed</th>
-                <th className="px-3 py-2.5">Workflow Stage</th>
-                <th className="px-3 py-2.5">Clearances (7 Depts)</th>
-                <th className="px-3 py-2.5">Pending Departments</th>
-                <th className="px-3 py-2.5">Elapsed</th>
-                <th className="px-3 py-2.5 text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {data.activeAdmissions.map((a) => {
-                const clrs = data.clearancesMap.get(a.id) ?? [];
-                const done = clrs.filter((c) => c.status !== 'pending').length;
-                const pendingNames = clrs.filter((c) => c.status === 'pending').map((c) => c.departmentLabel);
-                return (
-                  <tr key={a.id}>
-                    <td className="px-3 py-2.5">
-                      <div className="font-bold text-[#020B2D]">{a.patientName}</div>
-                      <div className="text-[11px] text-slate-500">{a.ipdNumber} · Bed {a.bedCode}</div>
-                    </td>
-                    <td className="px-3 py-2.5">
-                      <StatusChip
-                        tone={a.status === 'clearances_pending' ? 'amber' : a.status === 'discharge_planned' ? 'blue' : 'neutral'}
-                        label={a.status.replace('_', ' ').toUpperCase()}
-                      />
-                    </td>
-                    <td className="px-3 py-2.5 font-bold tabular-nums text-[#020B2D]">
-                      {done} / {clrs.length}
-                    </td>
-                    <td className="px-3 py-2.5 text-[11px] text-slate-600">
-                      {pendingNames.length === 0 ? 'All mandatory cleared' : pendingNames.join(' · ')}
-                    </td>
-                    <td className="px-3 py-2.5 tabular-nums font-semibold text-slate-700">
-                      {a.dischargePlannedAt ? formatElapsedTimer(a.dischargePlannedAt) : '—'}
-                    </td>
-                    <td className="px-3 py-2.5 text-right">
-                      <Button size="sm" variant="primary" leftIcon={<ClipboardCheck className="h-3.5 w-3.5" />} onClick={() => setDischargeAdmId(a.id)}>
-                        Manage Clearances
-                      </Button>
-                    </td>
+      {tab === 'discharge' && (() => {
+        const rows = data.activeAdmissions.map((a) => {
+          const clrs = data.clearancesMap.get(a.id) ?? [];
+          const summary = data.summariesMap.get(a.id) ?? null;
+          const readiness = computeSmartDischargeReadiness(a, clrs, summary);
+          return { admission: a, clrs, summary, readiness };
+        });
+        const readyCount = rows.filter((r) => r.readiness.readyForDischarge).length;
+        const pendingClrCount = rows.filter((r) => r.readiness.mandatoryPendingCount > 0).length;
+        const unsignedCount = rows.filter((r) => !r.readiness.summarySigned).length;
+        const filteredRows = rows.filter((r) => {
+          if (dischargeStageFilter === 'ready') return r.readiness.readyForDischarge;
+          if (dischargeStageFilter === 'pending') return r.readiness.mandatoryPendingCount > 0;
+          if (dischargeStageFilter === 'unsigned') return !r.readiness.summarySigned;
+          return true;
+        });
+
+        return (
+          <div className="space-y-4">
+            {/* Smart Discharge Center KPI Strip */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              {[
+                { label: 'Active Inpatients', value: rows.length, tone: 'text-[#020B2D]' },
+                { label: 'Ready to Discharge', value: readyCount, tone: 'text-emerald-700' },
+                { label: 'Clearances Pending', value: pendingClrCount, tone: 'text-amber-700' },
+                { label: 'Summaries Unsigned', value: unsignedCount, tone: 'text-blue-700' },
+              ].map((kpi) => (
+                <div key={kpi.label} className="rounded-xl border border-slate-200 bg-white p-3.5">
+                  <div className="text-[11px] font-medium text-slate-500">{kpi.label}</div>
+                  <div className={`mt-1 text-2xl font-bold tabular-nums ${kpi.tone}`}>{kpi.value}</div>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex flex-wrap rounded-lg border border-slate-200 bg-white p-1 gap-1">
+                {([
+                  ['all', `All (${rows.length})`],
+                  ['ready', `Ready (${readyCount})`],
+                  ['pending', `Pending Clearances (${pendingClrCount})`],
+                  ['unsigned', `Unsigned Summary (${unsignedCount})`],
+                ] as const).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setDischargeStageFilter(key)}
+                    className={`rounded-md px-3 py-1.5 text-xs font-semibold cursor-pointer ${
+                      dischargeStageFilter === key
+                        ? 'bg-[#020B2D] text-white'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-[11px] text-slate-600">
+                  <tr>
+                    <th className="px-3 py-2.5">Patient / Bed</th>
+                    <th className="px-3 py-2.5">Readiness</th>
+                    <th className="px-3 py-2.5">Clearances (7 Depts)</th>
+                    <th className="px-3 py-2.5">Blockers / Next Step</th>
+                    <th className="px-3 py-2.5">Elapsed</th>
+                    <th className="px-3 py-2.5 text-right">Action</th>
                   </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      )}
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-3 py-8 text-center text-xs text-slate-500">
+                        No admissions match the selected discharge filter.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredRows.map(({ admission: a, readiness }) => (
+                      <tr key={a.id}>
+                        <td className="px-3 py-2.5">
+                          <div className="font-bold text-[#020B2D]">{a.patientName}</div>
+                          <div className="text-[11px] text-slate-500">{a.ipdNumber} · Bed {a.bedCode}</div>
+                        </td>
+                        <td className="px-3 py-2.5 min-w-[150px]">
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <StatusChip tone={readiness.stageTone} label={readiness.stageLabel} />
+                            <span className="font-mono text-[11px] font-bold tabular-nums text-[#020B2D]">
+                              {readiness.percentComplete}%
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full ${
+                                readiness.readyForDischarge ? 'bg-emerald-500' : 'bg-[#12D9FF]'
+                              }`}
+                              style={{ width: `${readiness.percentComplete}%` }}
+                            />
+                          </div>
+                        </td>
+                        <td className="px-3 py-2.5 font-bold tabular-nums text-[#020B2D]">
+                          {readiness.clearedCount} / {readiness.totalClearances}
+                        </td>
+                        <td className="px-3 py-2.5 text-[11px] text-slate-600">
+                          {readiness.blockers.length === 0
+                            ? 'Ready for final discharge'
+                            : readiness.blockers.slice(0, 2).join(' · ')}
+                        </td>
+                        <td className="px-3 py-2.5 tabular-nums font-semibold text-slate-700">
+                          {a.dischargePlannedAt ? formatElapsedTimer(a.dischargePlannedAt) : '—'}
+                        </td>
+                        <td className="px-3 py-2.5 text-right">
+                          <Button size="sm" variant="primary" leftIcon={<ClipboardCheck className="h-3.5 w-3.5" />} onClick={() => setDischargeAdmId(a.id)}>
+                            Manage Clearances
+                          </Button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+      })()}
 
       <AdmitPatientModal
         open={showAdmit}

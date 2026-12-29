@@ -1229,6 +1229,244 @@ function extractAuthClaims(req: Request, allowQueryToken = false): AuthClaims | 
   };
 }
 
+function isDoctorActiveForTeleconsultServer(
+  db: HmsDatabase,
+  tenantId: string,
+  doctorId: string
+): boolean {
+  const membership = (db.memberships || []).find(
+    (m) =>
+      m.userId === doctorId &&
+      m.tenantId === tenantId &&
+      m.deletedAt === null &&
+      m.isActive &&
+      m.status !== 'revoked' &&
+      m.status !== 'inactive'
+  );
+  if (!membership) return false;
+  const user = (db.users || []).find(
+    (u) => u.id === doctorId && u.deletedAt === null
+  );
+  if (!user || !user.isActive) return false;
+  const hrEmp = (db.hrEmployees || []).find(
+    (e) => e.tenantId === tenantId && e.linkedUserId === doctorId && e.deletedAt === null
+  );
+  if (hrEmp && hrEmp.status !== 'active') return false;
+  const roleIds = new Set(membership.roleIds || []);
+  return (db.roles || []).some(
+    (r) =>
+      r.tenantId === tenantId &&
+      r.deletedAt === null &&
+      roleIds.has(r.id) &&
+      (r.code === 'doctor' || r.code === 'resident')
+  );
+}
+
+interface PatientSafeTeleconsultDoctor {
+  doctorId: string;
+  doctorName: string;
+  designation: string;
+  departmentName: string;
+  hospitalId: string;
+  hospitalName: string;
+  branchId: string;
+  branchName: string;
+  feePaise: number;
+  slotLengthMinutes: number;
+  workingDays: string[];
+  scheduleId: string;
+  available: boolean;
+}
+
+function resolveAuthorizedPatientHospitalId(
+  db: HmsDatabase,
+  claims: AuthClaims,
+  requestedHospitalId?: string
+): { ok: true; hospitalId: string } | { ok: false; status: number; message: string } {
+  const selfPatient = claims.patientId
+    ? (db.patients || []).find(
+        (p) => p.id === claims.patientId && p.tenantId === claims.tenantId && p.deletedAt === null && !p.mergedIntoPatientId
+      )
+    : undefined;
+  const targetHospitalId = (requestedHospitalId || '').trim() || claims.hospitalId || selfPatient?.hospitalId || '';
+  if (!targetHospitalId) {
+    return { ok: false, status: 400, message: 'Hospital context could not be resolved.' };
+  }
+  const hospital = (db.hospitals || []).find(
+    (h) => h.id === targetHospitalId && h.tenantId === claims.tenantId && h.deletedAt === null
+  );
+  if (!hospital) {
+    return { ok: false, status: 403, message: 'You are not authorized to access doctors for this hospital.' };
+  }
+  if (claims.isPatientPortal) {
+    const allowedHospitalIds = new Set<string>();
+    if (claims.hospitalId) allowedHospitalIds.add(claims.hospitalId);
+    if (selfPatient?.hospitalId) allowedHospitalIds.add(selfPatient.hospitalId);
+    // Allow same-tenant hospitals explicitly assigned to the patient's family profiles
+    const selfMob10 = normalizeIndianMobile(selfPatient?.mobile || claims.patientMobile || '').mobile10;
+    if (selfMob10) {
+      for (const p of db.patients || []) {
+        if (
+          p.tenantId === claims.tenantId &&
+          p.deletedAt === null &&
+          !p.mergedIntoPatientId &&
+          normalizeIndianMobile(p.mobile || '').mobile10 === selfMob10 &&
+          p.hospitalId
+        ) {
+          allowedHospitalIds.add(p.hospitalId);
+        }
+      }
+    }
+    if (allowedHospitalIds.size > 0 && !allowedHospitalIds.has(targetHospitalId)) {
+      return { ok: false, status: 403, message: 'You are not authorized to access doctors for this hospital.' };
+    }
+  }
+  return { ok: true, hospitalId: targetHospitalId };
+}
+
+function getHospitalTeleconsultDoctorsServer(
+  db: HmsDatabase,
+  tenantId: string,
+  hospitalId: string,
+  options?: { branchId?: string; department?: string }
+): PatientSafeTeleconsultDoctor[] {
+  const hospitalMap = new Map(
+    (db.hospitals || [])
+      .filter((h) => h.tenantId === tenantId && h.deletedAt === null)
+      .map((h) => [h.id, h])
+  );
+  const branchMap = new Map(
+    (db.branches || [])
+      .filter((b) => b.tenantId === tenantId && b.deletedAt === null && b.isActive)
+      .map((b) => [b.id, b])
+  );
+  const userMap = new Map(
+    (db.users || [])
+      .filter((u) => u.deletedAt === null && u.isActive)
+      .map((u) => [u.id, u])
+  );
+  const deptFilter = (options?.department || '').trim().toLowerCase();
+  const branchFilter = (options?.branchId || '').trim();
+
+  const out: PatientSafeTeleconsultDoctor[] = [];
+  for (const sch of db.teleconsultSchedules || []) {
+    if (sch.deletedAt !== null || !sch.isActive) continue;
+    if (sch.tenantId !== tenantId) continue;
+    const branch = branchMap.get(sch.branchId);
+    const resolvedHospitalId = sch.hospitalId || branch?.hospitalId || '';
+    if (resolvedHospitalId !== hospitalId) continue;
+    if (branchFilter && sch.branchId !== branchFilter) continue;
+    if (!isDoctorActiveForTeleconsultServer(db, tenantId, sch.doctorId)) continue;
+    if (deptFilter && (sch.departmentName || '').trim().toLowerCase() !== deptFilter) continue;
+
+    const hospital = hospitalMap.get(resolvedHospitalId);
+    const user = userMap.get(sch.doctorId);
+    out.push({
+      doctorId: sch.doctorId,
+      doctorName: sch.doctorName || user?.fullName || 'Doctor',
+      designation: user?.designation || '',
+      departmentName: sch.departmentName || 'General Medicine',
+      hospitalId: resolvedHospitalId,
+      hospitalName: hospital?.name || resolvedHospitalId,
+      branchId: sch.branchId,
+      branchName: branch?.name || sch.branchId,
+      feePaise: sch.feePaise,
+      slotLengthMinutes: sch.slotLengthMinutes,
+      workingDays: [...(sch.workingDays || [])],
+      scheduleId: sch.id,
+      available: true,
+    });
+  }
+  return out.sort((a, b) => a.doctorName.localeCompare(b.doctorName));
+}
+
+const SERVER_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+
+function parseHhmmMinutes(hhmm: string): number {
+  const [h, m] = hhmm.split(':').map(Number);
+  return h * 60 + m;
+}
+
+function formatHhmmMinutes(total: number): string {
+  const h = Math.floor(total / 60);
+  const m = total % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+function computeServerTeleconsultSlots(
+  db: HmsDatabase,
+  tenantId: string,
+  hospitalId: string,
+  doctorId: string,
+  date: string,
+  branchId?: string
+): { time: string; available: boolean; sessionLabel: string }[] {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return [];
+  if (!isDoctorActiveForTeleconsultServer(db, tenantId, doctorId)) return [];
+
+  const branchMap = new Map(
+    (db.branches || [])
+      .filter((b) => b.tenantId === tenantId && b.deletedAt === null && b.isActive)
+      .map((b) => [b.id, b])
+  );
+  const candidates = (db.teleconsultSchedules || []).filter((s) => {
+    if (s.tenantId !== tenantId || s.doctorId !== doctorId || !s.isActive || s.deletedAt !== null) {
+      return false;
+    }
+    const resolvedHospitalId = s.hospitalId || branchMap.get(s.branchId)?.hospitalId || '';
+    return resolvedHospitalId === hospitalId;
+  });
+  const sch =
+    (branchId ? candidates.find((s) => s.branchId === branchId) : undefined) ??
+    candidates[0];
+  if (!sch) return [];
+
+  const d = new Date(`${date}T12:00:00Z`);
+  if (Number.isNaN(d.getTime())) return [];
+  const dayName = SERVER_WEEKDAYS[d.getUTCDay()];
+  if (!(sch.workingDays || []).includes(dayName as never)) return [];
+
+  const onLeave = (db.doctorLeaves || []).some(
+    (l) =>
+      l.tenantId === tenantId &&
+      l.date === date &&
+      (l.doctorId === doctorId || l.kind === 'holiday') &&
+      l.deletedAt === null
+  );
+  if (onLeave) return [];
+
+  const takenTimes = new Set(
+    (db.teleconsultSessions || [])
+      .filter(
+        (t) =>
+          t.tenantId === tenantId &&
+          t.doctorId === doctorId &&
+          t.scheduledDate === date &&
+          t.status !== 'cancelled' &&
+          t.deletedAt === null
+      )
+      .map((t) => t.slotTime)
+  );
+
+  const out: { time: string; available: boolean; sessionLabel: string }[] = [];
+  for (const sess of sch.sessions || []) {
+    let cur = parseHhmmMinutes(sess.startTime);
+    const end = parseHhmmMinutes(sess.endTime);
+    let count = 0;
+    while (cur + sch.slotLengthMinutes <= end && count < sch.maxSlotsPerSession) {
+      const hhmm = formatHhmmMinutes(cur);
+      out.push({
+        time: hhmm,
+        available: !takenTimes.has(hhmm),
+        sessionLabel: sess.label,
+      });
+      cur += sch.slotLengthMinutes;
+      count += 1;
+    }
+  }
+  return out;
+}
+
 function filterDbForPatientSession(db: HmsDatabase, claims: AuthClaims): HmsDatabase {
   const sanitized = sanitizeDbForClient(db);
   const tid = claims.tenantId;
@@ -1293,8 +1531,14 @@ function filterDbForPatientSession(db: HmsDatabase, claims: AuthClaims): HmsData
       (g) => g.tenantId === tid && g.patientId && allowedPatientIds.has(g.patientId) && g.deletedAt === null
     ),
     patientPortalPrefs: (sanitized.patientPortalPrefs || []).filter((pr) => allowedPatientIds.has(pr.patientId)),
+    // Pre-validate doctor eligibility on the server since staff users/memberships/roles are omitted from patient snapshots.
     teleconsultSchedules: (sanitized.teleconsultSchedules || []).filter(
-      (sch) => sch.tenantId === tid && sch.deletedAt === null && sch.isActive
+      (sch) =>
+        sch.tenantId === tid &&
+        sch.deletedAt === null &&
+        sch.isActive &&
+        (!selfPatient?.hospitalId || sch.hospitalId === selfPatient.hospitalId) &&
+        isDoctorActiveForTeleconsultServer(db, tid, sch.doctorId)
     ),
     teleconsultSessions: (sanitized.teleconsultSessions || []).filter(
       (tc) => tc.tenantId === tid && allowedPatientIds.has(tc.patientId) && tc.deletedAt === null
@@ -6706,6 +6950,70 @@ export async function createApiApp(): Promise<express.Express> {
       handleRtcPoll(auth.roomKey, req, res, auth.tc.status);
     });
 
+    // Patient-safe hospital-wise teleconsult doctor discovery (never exposes Google Meet URLs, emails, or internal config)
+    app.get('/api/v1/patient/telemedicine/doctors', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const requestedHospitalId = String(req.query.hospitalId || '').trim() || undefined;
+      const branchId = String(req.query.branchId || '').trim() || undefined;
+      const department = String(req.query.department || '').trim() || undefined;
+
+      const resolvedHospital = resolveAuthorizedPatientHospitalId(serverDb, claims, requestedHospitalId);
+      if (!resolvedHospital.ok) {
+        res.status(resolvedHospital.status).json({ code: 'FORBIDDEN', message: resolvedHospital.message });
+        return;
+      }
+      const doctors = getHospitalTeleconsultDoctorsServer(serverDb, claims.tenantId, resolvedHospital.hospitalId, {
+        branchId,
+        department,
+      });
+      const allForDepts = department
+        ? getHospitalTeleconsultDoctorsServer(serverDb, claims.tenantId, resolvedHospital.hospitalId, { branchId })
+        : doctors;
+      const departments = Array.from(new Set(allForDepts.map((d) => d.departmentName).filter(Boolean))).sort();
+      res.json({
+        ok: true,
+        hospitalId: resolvedHospital.hospitalId,
+        doctors,
+        departments,
+      });
+    });
+
+    // Patient-safe doctor slot availability computed on server against all booked sessions and leaves
+    app.get('/api/v1/patient/telemedicine/slots', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const doctorId = String(req.query.doctorId || '').trim();
+      const date = String(req.query.date || '').trim();
+      const requestedHospitalId = String(req.query.hospitalId || '').trim() || undefined;
+      const branchId = String(req.query.branchId || '').trim() || undefined;
+
+      if (!doctorId || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        res.status(400).json({ code: 'INVALID_QUERY', message: 'Valid doctorId and YYYY-MM-DD date are required.' });
+        return;
+      }
+      const resolvedHospital = resolveAuthorizedPatientHospitalId(serverDb, claims, requestedHospitalId);
+      if (!resolvedHospital.ok) {
+        res.status(resolvedHospital.status).json({ code: 'FORBIDDEN', message: resolvedHospital.message });
+        return;
+      }
+      const slots = computeServerTeleconsultSlots(
+        serverDb,
+        claims.tenantId,
+        resolvedHospital.hospitalId,
+        doctorId,
+        date,
+        branchId
+      );
+      res.json({
+        ok: true,
+        hospitalId: resolvedHospital.hospitalId,
+        doctorId,
+        date,
+        slots,
+      });
+    });
+
     // Narrow patient-portal booking endpoint (keeps /api/v1/state/sync strictly blocked for patients)
     app.post('/api/v1/patient/teleconsultations/book', (req, res) => {
       const claims = requireAuth(req, res);
@@ -6718,6 +7026,7 @@ export async function createApiApp(): Promise<express.Express> {
       const doctorId = String(req.body?.doctorId || '').trim();
       const scheduledDate = String(req.body?.scheduledDate || '').trim();
       const slotTime = String(req.body?.slotTime || '').trim();
+      const requestedHospitalId = String(req.body?.hospitalId || '').trim() || undefined;
       const chiefComplaint = String(req.body?.chiefComplaint || 'Video Teleconsultation from Portal').trim().slice(0, 300);
       if (!patientId || !doctorId || !/^\d{4}-\d{2}-\d{2}$/.test(scheduledDate) || !/^\d{2}:\d{2}$/.test(slotTime)) {
         res.status(400).json({ code: 'INVALID_BOOKING', message: 'Select a doctor, date, and valid time slot.' });
@@ -6754,11 +7063,42 @@ export async function createApiApp(): Promise<express.Express> {
           return;
         }
       }
+      const resolvedHospital = resolveAuthorizedPatientHospitalId(
+        serverDb,
+        claims,
+        requestedHospitalId || targetPat.hospitalId
+      );
+      if (!resolvedHospital.ok) {
+        res.status(resolvedHospital.status).json({ code: 'FORBIDDEN', message: resolvedHospital.message });
+        return;
+      }
+      if (!isDoctorActiveForTeleconsultServer(serverDb, claims.tenantId, doctorId)) {
+        res.status(400).json({ code: 'DOCTOR_INACTIVE', message: 'Selected doctor is currently unavailable for teleconsultation.' });
+        return;
+      }
       const sch = (serverDb.teleconsultSchedules || []).find(
-        (s) => s.tenantId === claims.tenantId && s.doctorId === doctorId && s.deletedAt === null && s.isActive
+        (s) =>
+          s.tenantId === claims.tenantId &&
+          s.hospitalId === resolvedHospital.hospitalId &&
+          s.doctorId === doctorId &&
+          s.deletedAt === null &&
+          s.isActive
       );
       if (!sch) {
-        res.status(404).json({ code: 'SCHEDULE_NOT_FOUND', message: 'Selected doctor does not have an active online consultation schedule.' });
+        res.status(404).json({ code: 'SCHEDULE_NOT_FOUND', message: 'Selected doctor does not have an active online consultation schedule at this hospital.' });
+        return;
+      }
+      const serverSlots = computeServerTeleconsultSlots(
+        serverDb,
+        claims.tenantId,
+        resolvedHospital.hospitalId,
+        doctorId,
+        scheduledDate,
+        sch.branchId
+      );
+      const slotExists = serverSlots.find((sl) => sl.time === slotTime);
+      if (!slotExists) {
+        res.status(400).json({ code: 'INVALID_SLOT', message: `Slot ${slotTime} on ${scheduledDate} is not offered by this doctor.` });
         return;
       }
       // Idempotency guard: if the same patient already has an active appointment with this doctor/date/slot, return it directly.

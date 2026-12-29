@@ -64,6 +64,9 @@ type TranslationKeys =
   | 'navTelemedicine'
   | 'navCompliance'
   | 'navHospitalBranding'
+  | 'navEcosystem'
+  | 'navTrainingAcademy'
+  | 'navExhibitionMode'
   | 'signOut'
   | 'switchRole'
   | 'branch'
@@ -131,6 +134,9 @@ export const TRANSLATIONS: Record<LanguageCode, Record<TranslationKeys, string>>
     navTelemedicine: 'Telemedicine (Video)',
     navCompliance: 'Compliance & DPDP',
     navHospitalBranding: 'Branding & Integrations',
+    navEcosystem: 'Ecosystem & Digital Twin',
+    navTrainingAcademy: 'Training Academy',
+    navExhibitionMode: 'Exhibition Mode',
     signOut: 'Sign out',
     switchRole: 'Switch role',
     branch: 'Branch',
@@ -197,6 +203,9 @@ export const TRANSLATIONS: Record<LanguageCode, Record<TranslationKeys, string>>
     navTelemedicine: 'टेलीमेडिसिन (वीडियो)',
     navCompliance: 'अनुपालन और DPDP',
     navHospitalBranding: 'ब्रांडिंग व इंटीग्रेशन',
+    navEcosystem: 'इकोसिस्टम व डिजिटल ट्विन',
+    navTrainingAcademy: 'ट्रेनिंग एकेडमी',
+    navExhibitionMode: 'प्रदर्शनी मोड',
     signOut: 'लॉग आउट',
     switchRole: 'भूमिका बदलें',
     branch: 'शाखा',
@@ -263,6 +272,9 @@ export const TRANSLATIONS: Record<LanguageCode, Record<TranslationKeys, string>>
     navTelemedicine: 'ટેલિમેડિસિન (વિડિયો)',
     navCompliance: 'નિયમન અને DPDP',
     navHospitalBranding: 'બ્રાન્ડિંગ અને ઇન્ટિગ્રેશન',
+    navEcosystem: 'ઇકોસિસ્ટમ અને ડિજિટલ ટ્વિન',
+    navTrainingAcademy: 'ટ્રેનિંગ એકેડેમી',
+    navExhibitionMode: 'પ્રદર્શન મોડ',
     signOut: 'લોગ આઉટ',
     switchRole: 'ભૂમિકા બદલો',
     branch: 'શાખા',

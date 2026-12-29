@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { CheckCircle2, GitMerge, RotateCcw, UserPlus } from 'lucide-react';
+import { CheckCircle2, GitMerge, QrCode, RotateCcw, UserPlus } from 'lucide-react';
 import { api } from '../../api';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
@@ -15,6 +15,7 @@ import {
   type DataColumn,
 } from '../../components/ui';
 import { PatientRegistrationDrawer } from './PatientRegistrationDrawer';
+import { PatientQrScannerModal } from '../../components/patients/PatientQrScannerModal';
 
 export function PatientDirectoryPage() {
   const navigate = useNavigate();
@@ -23,6 +24,7 @@ export function PatientDirectoryPage() {
   const [tab, setTab] = useState<'directory' | 'merges'>('directory');
   const [tick, setTick] = useState(0);
   const [regOpen, setRegOpen] = useState(false);
+  const [scannerOpen, setScannerOpen] = useState(false);
 
   // Undo merge modal
   const [undoTarget, setUndoTarget] = useState<PatientMergeRequest | null>(null);
@@ -230,6 +232,14 @@ export function PatientDirectoryPage() {
             </button>
           </div>
 
+          <Button
+            variant="outline"
+            leftIcon={<QrCode className="h-4 w-4" />}
+            onClick={() => setScannerOpen(true)}
+          >
+            Scan Patient QR
+          </Button>
+
           {can('patients.create') && (
             <Button
               variant="primary"
@@ -314,6 +324,12 @@ export function PatientDirectoryPage() {
           placeholder="e.g. Verified two distinct patients with matching surname and mobile."
         />
       </Modal>
+
+      <PatientQrScannerModal
+        open={scannerOpen}
+        onClose={() => setScannerOpen(false)}
+        onSelectPatient={(patient) => navigate(`/patients/${patient.id}`)}
+      />
     </div>
   );
 }

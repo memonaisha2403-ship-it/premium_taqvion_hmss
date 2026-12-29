@@ -5,6 +5,7 @@ import { useAuthStore } from '../../store/useAuthStore';
 import { toast } from '../../store/useToastStore';
 import type { DischargeType, TakeHomeRxLine } from '../../types/ipd';
 import { formatISTDate, formatISTDateTime } from '../../utils/format';
+import { computeSmartDischargeReadiness } from '../../utils/dischargeReadiness';
 import { Button, Input, Modal, PrintPreview, Select, StatusChip, Textarea } from '../../components/ui';
 import { WhatsAppShareModal } from '../../components/common/WhatsAppShareModal';
 
@@ -102,6 +103,7 @@ export function DischargeReadinessModal({
   const pendingMandatoryCount = clearances.filter((c) => c.mandatory && c.status === 'pending').length;
   const clearedCount = clearances.filter((c) => c.status !== 'pending').length;
   const isSigned = summary?.status === 'signed';
+  const readiness = computeSmartDischargeReadiness(admission, clearances, summary);
 
   const handleToggleClearance = (clearanceId: string, currentlyPending: boolean) => {
     try {
@@ -254,6 +256,44 @@ export function DischargeReadinessModal({
                 </>
               )}
             </div>
+          </div>
+
+          {/* Smart Discharge Readiness Meter */}
+          <div className="rounded-lg border border-slate-200 bg-white p-3.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold text-[#020B2D]">
+                  Smart Discharge Readiness
+                </span>
+                <StatusChip tone={readiness.stageTone} label={readiness.stageLabel} />
+              </div>
+              <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 tabular-nums">
+                <span>Clearances: <strong>{readiness.clearedCount}/{readiness.totalClearances}</strong></span>
+                <span>Take-Home Rx: <strong>{readiness.takeHomeRxCount}</strong></span>
+                <span>Follow-Up: <strong>{readiness.hasFollowUpDate ? formatISTDate(summary?.followUpDate ?? '') : 'Not set'}</strong></span>
+                <span className="font-mono font-bold text-[#020B2D]">{readiness.percentComplete}%</span>
+              </div>
+            </div>
+            <div className="h-2 w-full rounded-full bg-slate-100 overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all ${
+                  readiness.readyForDischarge ? 'bg-emerald-500' : 'bg-[#020B2D]'
+                }`}
+                style={{ width: `${readiness.percentComplete}%` }}
+              />
+            </div>
+            {readiness.blockers.length > 0 && admission.status !== 'discharged' && (
+              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                {readiness.blockers.map((b) => (
+                  <span
+                    key={b}
+                    className="rounded bg-amber-50 border border-amber-200 px-2 py-0.5 text-[11px] text-amber-800"
+                  >
+                    {b}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* 7 Department Clearances */}

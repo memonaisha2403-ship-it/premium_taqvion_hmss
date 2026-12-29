@@ -79,6 +79,29 @@ export function TelemedicinePage() {
   const [videoProviderMode, setVideoProviderMode] = useState<'google_meet_manual' | 'google_meet' | 'jitsi' | 'manual' | 'webrtc_ready'>('jitsi');
   const [queueFilter, setQueueFilter] = useState<QueueFilter>('all');
   const [bookDepartment, setBookDepartment] = useState('');
+  const [patientDoctors, setPatientDoctors] = useState<
+    {
+      doctorId: string;
+      doctorName: string;
+      designation: string;
+      departmentName: string;
+      hospitalId: string;
+      hospitalName: string;
+      branchId: string;
+      branchName: string;
+      feePaise: number;
+      slotLengthMinutes: number;
+      workingDays: string[];
+      scheduleId: string;
+      available: boolean;
+    }[]
+  >([]);
+  const [patientDepartments, setPatientDepartments] = useState<string[]>([]);
+  const [patientDoctorsLoading, setPatientDoctorsLoading] = useState(false);
+  const [patientDoctorsError, setPatientDoctorsError] = useState<string | null>(null);
+  const [patientSlots, setPatientSlots] = useState<{ time: string; available: boolean; sessionLabel: string }[]>([]);
+  const [patientSlotsLoading, setPatientSlotsLoading] = useState(false);
+  const [patientSlotsError, setPatientSlotsError] = useState<string | null>(null);
   const [docMeetStatus, setDocMeetStatus] = useState<DoctorMeetingBookingStatus | null>(null);
   const [docMeetStatusLoading, setDocMeetStatusLoading] = useState(false);
   const [openingMeetId, setOpeningMeetId] = useState<string | null>(null);
@@ -254,6 +277,24 @@ export function TelemedicinePage() {
   const [deleteTarget, setDeleteTarget] = useState<TeleconsultSchedule | null>(null);
   const [deleteReason, setDeleteReason] = useState('');
 
+  const isPatientPortal = session?.activeRoleCode === 'patient_portal';
+
+  // Reset stale role/hospital/department/doctor/slot state whenever identity or hospital changes
+  useEffect(() => {
+    setBookDepartment('');
+    setDoctorId('');
+    setSlotTime('');
+    setPatientDoctors([]);
+    setPatientDepartments([]);
+    setPatientDoctorsError(null);
+    setPatientSlots([]);
+    setPatientSlotsError(null);
+    setConfirmedBooking(null);
+    if (session?.activeRoleCode === 'patient_portal' && (tab === 'meeting_links' || tab === 'schedules' || tab === 'policy')) {
+      setTab('book');
+    }
+  }, [session?.userId, session?.activeRoleCode, session?.tenantId, session?.hospitalId]);
+
   const workspace = useMemo(() => {
     void tick;
     if (!session) return { error: 'Sign in required' };
@@ -265,22 +306,85 @@ export function TelemedicinePage() {
         can('telemedicine.approve') || session.activeRoleCode !== 'doctor'
           ? allEligible
           : allEligible.filter((d) => d.doctorId === session.userId);
-      const patients = can('patients.view') ? api.patients.search(session, '') : [];
-      return { ws, eligibleDoctors, patients, error: null };
+      const patients =
+        !isPatientPortal && can('patients.view') ? api.patients.search(session, '') : [];
+      const hospitalTeleDoctors = api.telemedicine.getHospitalTeleconsultDoctors(session, {
+        hospitalId: session.hospitalId,
+      });
+      return { ws, eligibleDoctors, patients, hospitalTeleDoctors, error: null };
     } catch (err) {
       return {
         ws: null,
         eligibleDoctors: [],
         patients: [],
+        hospitalTeleDoctors: [],
         error: err instanceof Error ? err.message : 'Unable to load telemedicine',
       };
     }
-  }, [session, can, tick]);
+  }, [session, can, tick, isPatientPortal]);
+
+  // Fetch hospital-wise eligible doctors via patient-safe API when signed in as Patient Portal
+  useEffect(() => {
+    if (!session || !isPatientPortal) return;
+    if (!session.sessionToken) {
+      try {
+        const localAll = api.telemedicine.getHospitalTeleconsultDoctors(session, {
+          hospitalId: session.hospitalId,
+        });
+        const localFiltered = bookDepartment
+          ? localAll.filter((d) => d.departmentName === bookDepartment)
+          : localAll;
+        setPatientDoctors(localFiltered);
+        setPatientDepartments(Array.from(new Set(localAll.map((d) => d.departmentName).filter(Boolean))).sort());
+        setPatientDoctorsError(null);
+      } catch {
+        setPatientDoctors([]);
+        setPatientDoctorsError('Unable to load availability. Please try again.');
+      } finally {
+        setPatientDoctorsLoading(false);
+      }
+      return;
+    }
+
+    let cancelled = false;
+    setPatientDoctorsLoading(true);
+    setPatientDoctorsError(null);
+    doctorMeetingLinksClient
+      .getPatientTeleconsultDoctors({
+        hospitalId: session.hospitalId,
+        department: bookDepartment || undefined,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        setPatientDoctors(res.doctors || []);
+        setPatientDepartments(res.departments || []);
+        setPatientDoctorsError(null);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setPatientDoctors([]);
+        setPatientDoctorsError('Unable to load availability. Please try again.');
+      })
+      .finally(() => {
+        if (!cancelled) setPatientDoctorsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session?.userId, session?.activeRoleCode, session?.tenantId, session?.hospitalId, session?.sessionToken, isPatientPortal, bookDepartment, tick]);
 
   const bookingDepartments = useMemo(() => {
-    const list = workspace.ws?.schedules || [];
+    if (isPatientPortal) return patientDepartments;
+    const list = workspace.hospitalTeleDoctors || [];
     return Array.from(new Set(list.map((s) => s.departmentName).filter(Boolean))).sort();
-  }, [workspace.ws?.schedules]);
+  }, [isPatientPortal, patientDepartments, workspace.hospitalTeleDoctors]);
+
+  const bookingDoctorOptions = useMemo(() => {
+    if (isPatientPortal) return patientDoctors;
+    const list = workspace.hospitalTeleDoctors || [];
+    if (!bookDepartment) return list;
+    return list.filter((s) => s.departmentName === bookDepartment);
+  }, [isPatientPortal, patientDoctors, workspace.hospitalTeleDoctors, bookDepartment]);
 
   const filteredBookingSchedules = useMemo(() => {
     const list = workspace.ws?.schedules || [];
@@ -289,10 +393,19 @@ export function TelemedicinePage() {
   }, [workspace.ws?.schedules, bookDepartment]);
 
   const activeDocId =
-    doctorId && filteredBookingSchedules.some((s) => s.doctorId === doctorId)
+    doctorId && bookingDoctorOptions.some((d) => d.doctorId === doctorId)
       ? doctorId
-      : filteredBookingSchedules[0]?.doctorId || '';
-  const activePatientId = patientId || workspace.patients?.[0]?.id || '';
+      : bookingDoctorOptions[0]?.doctorId || '';
+  const selectedHospitalDoctor = bookingDoctorOptions.find((d) => d.doctorId === activeDocId) || null;
+  const activePatientId = isPatientPortal
+    ? (() => {
+        try {
+          return session ? api.patientPortal.getPortalDashboard(session).activePatient.id : '';
+        } catch {
+          return '';
+        }
+      })()
+    : patientId || workspace.patients?.[0]?.id || '';
 
   // Check selected doctor's Google Meet config status (NEVER returns raw URL before booking!)
   useEffect(() => {
@@ -324,15 +437,70 @@ export function TelemedicinePage() {
     };
   }, [session?.hospitalId, activeDocId, tab, filteredBookingSchedules, tick]);
 
-  const slots = useMemo(() => {
+  // Fetch patient-safe slots from server whenever doctor or date changes
+  useEffect(() => {
+    if (!session || !isPatientPortal) return;
+    if (!activeDocId || !schedDate) {
+      setPatientSlots([]);
+      setPatientSlotsError(null);
+      setPatientSlotsLoading(false);
+      return;
+    }
+    if (!session.sessionToken) {
+      try {
+        setPatientSlots(
+          api.telemedicine.getAvailableSlots(session, activeDocId, schedDate, selectedHospitalDoctor?.branchId)
+        );
+        setPatientSlotsError(null);
+      } catch {
+        setPatientSlots([]);
+        setPatientSlotsError('Unable to load availability. Please try again.');
+      } finally {
+        setPatientSlotsLoading(false);
+      }
+      return;
+    }
+
+    let cancelled = false;
+    setPatientSlots([]);
+    setPatientSlotsLoading(true);
+    setPatientSlotsError(null);
+    doctorMeetingLinksClient
+      .getPatientTeleconsultSlots({
+        hospitalId: session.hospitalId,
+        branchId: selectedHospitalDoctor?.branchId,
+        doctorId: activeDocId,
+        date: schedDate,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        setPatientSlots(res.slots || []);
+        setPatientSlotsError(null);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setPatientSlots([]);
+        setPatientSlotsError('Unable to load availability. Please try again.');
+      })
+      .finally(() => {
+        if (!cancelled) setPatientSlotsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session?.userId, session?.tenantId, session?.hospitalId, session?.sessionToken, isPatientPortal, activeDocId, selectedHospitalDoctor?.branchId, schedDate, tick]);
+
+  const staffSlots = useMemo(() => {
     void tick;
-    if (!session || !activeDocId || !schedDate) return [];
+    if (!session || isPatientPortal || !activeDocId || !schedDate) return [];
     try {
-      return api.telemedicine.getAvailableSlots(session, activeDocId, schedDate);
+      return api.telemedicine.getAvailableSlots(session, activeDocId, schedDate, selectedHospitalDoctor?.branchId);
     } catch {
       return [];
     }
-  }, [session, activeDocId, schedDate, tick]);
+  }, [session, isPatientPortal, activeDocId, selectedHospitalDoctor?.branchId, schedDate, tick]);
+
+  const slots = isPatientPortal ? patientSlots : staffSlots;
 
   const refresh = () => setTick((t) => t + 1);
 
@@ -655,6 +823,63 @@ export function TelemedicinePage() {
       pushToast({ variant: 'error', title: 'Select doctor and an available teleconsult slot.' });
       return;
     }
+
+    if (isPatientPortal) {
+      if (!activePatientId) {
+        pushToast({ variant: 'error', title: 'Unable to verify your patient profile.' });
+        return;
+      }
+      setBookingBusy(true);
+      try {
+        if (session.sessionToken) {
+          const booked = await doctorMeetingLinksClient.bookPatientTeleconsultation({
+            patientId: activePatientId,
+            doctorId: activeDocId,
+            hospitalId: session.hospitalId,
+            scheduledDate: schedDate,
+            slotTime: selectedSlotTime,
+            chiefComplaint: complaint || 'Video Teleconsultation from Portal',
+          });
+          setComplaint('');
+          setSlotTime('');
+          await pullServerSnapshot(true);
+          pushToast({
+            variant: 'success',
+            title: `Video Teleconsult Booked (${booked.teleconsult.roomCode})`,
+            message: `Doctor: ${booked.teleconsult.doctorName} · Fee: ${formatINR(booked.teleconsult.feePaise)}.`,
+          });
+          refresh();
+          setTab('queue');
+          return;
+        }
+        const tc = api.telemedicine.bookTeleconsultation(session, {
+          patientId: activePatientId,
+          doctorId: activeDocId,
+          scheduledDate: schedDate,
+          slotTime: selectedSlotTime,
+          chiefComplaint: complaint || 'Video Teleconsultation from Portal',
+        });
+        setComplaint('');
+        setSlotTime('');
+        pushToast({
+          variant: 'success',
+          title: `Video Teleconsult Booked (${tc.roomCode})`,
+          message: `Doctor: ${tc.doctorName} · Fee: ${formatINR(tc.feePaise)}.`,
+        });
+        refresh();
+        setTab('queue');
+      } catch (err) {
+        pushToast({
+          variant: 'error',
+          title: 'Booking blocked',
+          message: toFriendlyError(err, 'Unable to confirm appointment.'),
+        });
+      } finally {
+        setBookingBusy(false);
+      }
+      return;
+    }
+
     if (patientMode === 'existing' && !activePatientId) {
       pushToast({ variant: 'error', title: 'Select a patient or switch to Quick Register New Patient.' });
       return;
@@ -1392,36 +1617,40 @@ export function TelemedicinePage() {
               tab === 'book' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
             }`}
           >
-            Book Slot (Reception)
+            {isPatientPortal ? 'Book Slot' : 'Book Slot (Reception)'}
           </button>
         )}
-        <button
-          type="button"
-          onClick={() => setTab('meeting_links')}
-          className={`px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer ${
-            tab === 'meeting_links' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
-          }`}
-        >
-          Manage Doctor Meeting Links
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('schedules')}
-          className={`px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer ${
-            tab === 'schedules' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
-          }`}
-        >
-          Doctor Video Schedules ({allSchedules.length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('policy')}
-          className={`px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer ${
-            tab === 'policy' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
-          }`}
-        >
-          Policy Rules [UNVERIFIED]
-        </button>
+        {!isPatientPortal && (
+          <>
+            <button
+              type="button"
+              onClick={() => setTab('meeting_links')}
+              className={`px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer ${
+                tab === 'meeting_links' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
+              }`}
+            >
+              Manage Doctor Meeting Links
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('schedules')}
+              className={`px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer ${
+                tab === 'schedules' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
+              }`}
+            >
+              Doctor Video Schedules ({allSchedules.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('policy')}
+              className={`px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer ${
+                tab === 'policy' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
+              }`}
+            >
+              Policy Rules [UNVERIFIED]
+            </button>
+          </>
+        )}
       </div>
 
       {/* TAB 1: WAITING ROOM & SESSIONS */}
@@ -2252,27 +2481,33 @@ export function TelemedicinePage() {
           ) : (
             <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-sm font-bold text-[#020B2D]">Book Video Teleconsultation (Reception Desk)</h2>
-                <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setPatientMode('existing')}
-                    className={`rounded-md px-3 py-1 font-semibold cursor-pointer ${
-                      patientMode === 'existing' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
-                    }`}
-                  >
-                    Select Existing Patient
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPatientMode('new')}
-                    className={`rounded-md px-3 py-1 font-semibold cursor-pointer ${
-                      patientMode === 'new' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
-                    }`}
-                  >
-                    + Quick Register New Patient
-                  </button>
-                </div>
+                <h2 className="text-sm font-bold text-[#020B2D]">
+                  {isPatientPortal
+                    ? 'Book Video Teleconsultation'
+                    : 'Book Video Teleconsultation (Reception Desk)'}
+                </h2>
+                {!isPatientPortal && (
+                  <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setPatientMode('existing')}
+                      className={`rounded-md px-3 py-1 font-semibold cursor-pointer ${
+                        patientMode === 'existing' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
+                      }`}
+                    >
+                      Select Existing Patient
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPatientMode('new')}
+                      className={`rounded-md px-3 py-1 font-semibold cursor-pointer ${
+                        patientMode === 'new' ? 'bg-white text-[#020B2D] shadow-xs' : 'text-slate-600'
+                      }`}
+                    >
+                      + Quick Register New Patient
+                    </button>
+                  </div>
+                )}
               </div>
 
               {patientMode === 'new' && (
@@ -2308,7 +2543,12 @@ export function TelemedicinePage() {
               )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {patientMode === 'existing' ? (
+                {isPatientPortal ? (
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600 flex flex-col justify-center">
+                    <span className="font-semibold text-[#020B2D]">Booking For</span>
+                    <span>{session.userName} · {safeHospitalName}</span>
+                  </div>
+                ) : patientMode === 'existing' ? (
                   <Select
                     label="Select Patient"
                     value={activePatientId}
@@ -2346,20 +2586,22 @@ export function TelemedicinePage() {
                 <Select
                   label="Teleconsult Doctor"
                   value={activeDocId}
+                  disabled={isPatientPortal && patientDoctorsLoading}
                   onChange={(e) => {
                     setDoctorId(e.target.value);
                     setSlotTime('');
                   }}
                   options={
-                    filteredBookingSchedules.length > 0
-                      ? filteredBookingSchedules.map((s) => {
-                          const loc = scheduleLocations[s.id];
-                          return {
-                            value: s.doctorId,
-                            label: `${s.doctorName} (${s.departmentName}${loc ? ` · ${loc.branchName}` : ''}) · ${formatINR(s.feePaise)}`,
-                          };
-                        })
-                      : [{ value: '', label: 'No active teleconsult doctors configured' }]
+                    isPatientPortal && patientDoctorsLoading
+                      ? [{ value: '', label: 'Loading available doctors…' }]
+                      : isPatientPortal && patientDoctorsError
+                        ? [{ value: '', label: 'Unable to load availability. Please try again.' }]
+                        : bookingDoctorOptions.length > 0
+                          ? bookingDoctorOptions.map((d) => ({
+                              value: d.doctorId,
+                              label: `${d.doctorName} — ${d.departmentName} — ${d.branchName} — ${formatINR(d.feePaise)}`,
+                            }))
+                          : [{ value: '', label: 'No teleconsult doctors are currently available at this hospital.' }]
                   }
                 />
                 {selectedSchedule && (
@@ -2423,18 +2665,22 @@ export function TelemedicinePage() {
                     )}
                   </div>
                 )}
-                <Input
-                  label="Country Code"
-                  value={waCountryCode}
-                  onChange={(e) => setWaCountryCode(e.target.value)}
-                  placeholder="+91"
-                />
-                <Input
-                  label="WhatsApp Mobile Number"
-                  value={patientMode === 'new' ? waMobileInput : effectiveWaRaw}
-                  onChange={(e) => setWaMobileInput(e.target.value)}
-                  placeholder="9876543210"
-                />
+                {!isPatientPortal && (
+                  <>
+                    <Input
+                      label="Country Code"
+                      value={waCountryCode}
+                      onChange={(e) => setWaCountryCode(e.target.value)}
+                      placeholder="+91"
+                    />
+                    <Input
+                      label="WhatsApp Mobile Number"
+                      value={patientMode === 'new' ? waMobileInput : effectiveWaRaw}
+                      onChange={(e) => setWaMobileInput(e.target.value)}
+                      placeholder="9876543210"
+                    />
+                  </>
+                )}
                 <Input
                   label="Consultation Date"
                   type="date"
@@ -2447,13 +2693,18 @@ export function TelemedicinePage() {
                 <Select
                   label="Available Video Slot"
                   value={selectedSlotTime}
+                  disabled={isPatientPortal && patientSlotsLoading}
                   onChange={(e) => setSlotTime(e.target.value)}
                   options={
-                    slots.filter((s) => s.available).length > 0
-                      ? slots
-                          .filter((s) => s.available)
-                          .map((s) => ({ value: s.time, label: `${s.time} (${s.sessionLabel})` }))
-                      : [{ value: '', label: 'No teleconsult slots on selected date' }]
+                    isPatientPortal && patientSlotsLoading
+                      ? [{ value: '', label: 'Loading available slots…' }]
+                      : isPatientPortal && patientSlotsError
+                        ? [{ value: '', label: 'Unable to load availability. Please try again.' }]
+                        : slots.filter((s) => s.available).length > 0
+                          ? slots
+                              .filter((s) => s.available)
+                              .map((s) => ({ value: s.time, label: `${s.time} (${s.sessionLabel})` }))
+                          : [{ value: '', label: 'No available slots for this doctor on the selected date.' }]
                   }
                 />
               </div>
@@ -2463,30 +2714,36 @@ export function TelemedicinePage() {
                 onChange={(e) => setComplaint(e.target.value)}
                 placeholder="e.g. Lab report review & dosage titration"
               />
-              <div className="space-y-2">
-                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={isFirstConsult}
-                    onChange={(e) => setIsFirstConsult(e.target.checked)}
-                    className="accent-[#020B2D]"
-                  />
-                  First-time consultation with this department (checked against UNVERIFIED tenant eligibility rule)
-                </label>
-              </div>
-              {schedules.length === 0 ? (
+              {!isPatientPortal && (
+                <div className="space-y-2">
+                  <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={isFirstConsult}
+                      onChange={(e) => setIsFirstConsult(e.target.checked)}
+                      className="accent-[#020B2D]"
+                    />
+                    First-time consultation with this department (checked against UNVERIFIED tenant eligibility rule)
+                  </label>
+                </div>
+              )}
+              {isPatientPortal && patientDoctorsError ? (
+                <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-900">
+                  Unable to load availability. Please try again.
+                </div>
+              ) : bookingDoctorOptions.length === 0 ? (
                 <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
-                  No active teleconsultation doctor schedules are configured for this branch yet. Ask Hospital Admin to add a doctor under <strong>Doctor Video Schedules</strong>.
+                  No teleconsult doctors are currently available at this hospital.
                 </div>
               ) : (
-                selectedSchedule && (
+                selectedHospitalDoctor && (
                   <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2">
                     <span>
-                      Online Video Consultation Tariff: <strong>{formatINR(selectedSchedule.feePaise)}</strong> · Slot Length:{' '}
-                      {selectedSchedule.slotLengthMinutes} mins
+                      Online Video Consultation Tariff: <strong>{formatINR(selectedHospitalDoctor.feePaise)}</strong> · Slot Length:{' '}
+                      {selectedHospitalDoctor.slotLengthMinutes} mins
                     </span>
                     <Button variant="primary" isLoading={bookingBusy} onClick={() => void handleBook()} disabled={!selectedSlotTime}>
-                      Confirm Teleconsult Booking &amp; Create Room
+                      {isPatientPortal ? 'Confirm Video Teleconsultation' : 'Confirm Teleconsult Booking & Create Room'}
                     </Button>
                   </div>
                 )

@@ -17,6 +17,9 @@ import type {
   PatientIdentifier,
   PatientMergeRequest,
 } from '../types/patient';
+import type { PatientQrCard, PatientQrScanLog } from '../types/patientQr';
+import type { HospitalDigitalPresence } from '../types/digitalPresence';
+import type { TrainingGuideResource } from '../types/trainingAcademy';
 import type {
   Appointment,
   Charge,
@@ -293,6 +296,10 @@ export interface HmsDatabase {
   nursingTasks?: NursingTaskEntry[];
   whatsappLogs?: WhatsAppNotificationLog[];
   doctorAvailability?: DoctorAvailabilityState[];
+  patientQrCards?: PatientQrCard[];
+  patientQrScanLogs?: PatientQrScanLog[];
+  hospitalDigitalPresence?: HospitalDigitalPresence[];
+  trainingGuides?: TrainingGuideResource[];
 }
 
 let cachedDb: HmsDatabase | null = null;
@@ -520,6 +527,10 @@ const REQUIRED_ARRAY_COLLECTIONS: (keyof HmsDatabase)[] = [
   'nursingTasks',
   'whatsappLogs',
   'doctorAvailability',
+  'patientQrCards',
+  'patientQrScanLogs',
+  'hospitalDigitalPresence',
+  'trainingGuides',
 ];
 
 export const CURRENT_DB_SCHEMA_VERSION = 11;

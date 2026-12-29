@@ -85,6 +85,9 @@ const TelemedicinePage = lazyNamed(() => import('./modules/telemedicine/Telemedi
 const PublicBookingPage = lazyNamed(() => import('./modules/public/PublicBookingPage'), 'PublicBookingPage');
 const PublicAppointmentTrackPage = lazyNamed(() => import('./modules/public/PublicAppointmentTrackPage'), 'PublicAppointmentTrackPage');
 const GuestConsultRoomPage = lazyNamed(() => import('./modules/public/GuestConsultRoomPage'), 'GuestConsultRoomPage');
+const EcosystemShowcasePage = lazyNamed(() => import('./modules/ecosystem/EcosystemShowcasePage'), 'EcosystemShowcasePage');
+const TrainingAcademyPage = lazyNamed(() => import('./modules/training/TrainingAcademyPage'), 'TrainingAcademyPage');
+const ExhibitionModePage = lazyNamed(() => import('./modules/exhibition/ExhibitionModePage'), 'ExhibitionModePage');
 
 function ProtectedRoute({
   permission,
@@ -133,6 +136,17 @@ export default function App() {
             <Route path="/consult/join/:token" element={<GuestConsultRoomPage />} />
             <Route path="/consultation/join" element={<GuestConsultRoomPage />} />
             <Route path="/teleconsult/patient/:token" element={<GuestConsultRoomPage />} />
+            <Route
+              path="/ecosystem"
+              element={
+                <div className="min-h-screen bg-slate-50 p-4 sm:p-6">
+                  <div className="mx-auto max-w-7xl">
+                    <EcosystemShowcasePage />
+                  </div>
+                </div>
+              }
+            />
+            <Route path="/exhibition" element={<ExhibitionModePage />} />
             <Route path="*" element={<LoginPage />} />
           </Routes>
         </Suspense>
@@ -159,7 +173,8 @@ export default function App() {
           <Route path="/consultation/join" element={<GuestConsultRoomPage />} />
           <Route path="/teleconsult/patient/:token" element={<GuestConsultRoomPage />} />
 
-          {/* Full-screen TV route outside AppShell */}
+          {/* Full-screen TV & Exhibition kiosk routes outside AppShell */}
+          <Route path="/exhibition" element={<ExhibitionModePage />} />
           <Route
             path="/opd/waiting-board"
             element={
@@ -362,6 +377,8 @@ export default function App() {
             <Route path="/analytics/owner" element={<ProtectedRoute permission="owner_analytics.view"><OwnerAnalyticsPage /></ProtectedRoute>} />
             <Route path="/analytics/data-quality" element={<ProtectedRoute permission="data_quality.view"><DataQualityPage /></ProtectedRoute>} />
             <Route path="/ai-assistant" element={<ProtectedRoute permission="ai_assistant.view"><AiAssistantPage /></ProtectedRoute>} />
+            <Route path="/ecosystem" element={<EcosystemShowcasePage />} />
+            <Route path="/training" element={<TrainingAcademyPage />} />
 
             {/* Platform Super Admin Routes */}
             <Route

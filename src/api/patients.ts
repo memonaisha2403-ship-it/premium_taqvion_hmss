@@ -11,6 +11,7 @@ import type {
 } from '../types/patient';
 import { allocateNumber, generateId, getDb, persistDb } from './store';
 import { assertTenantScope, filterTenantRecords, hasPermission, recordAudit, requirePermission } from './guard';
+import { ensureActiveCardInDb } from './patientQr';
 import {
   DUPLICATE_FORCE_REVIEW_THRESHOLD,
   findPotentialDuplicates,
@@ -63,12 +64,109 @@ export interface CreatePatientInput {
   duplicateOverrideReason?: string;
 }
 
+export type TimelineCategory =
+  | 'all'
+  | 'visits'
+  | 'clinical'
+  | 'diagnostics'
+  | 'ipd'
+  | 'billing'
+  | 'admin';
+
+export const TIMELINE_CATEGORIES: { value: TimelineCategory; label: string }[] = [
+  { value: 'all', label: 'All Events' },
+  { value: 'visits', label: 'Visits & Vitals' },
+  { value: 'clinical', label: 'Clinical & Rx' },
+  { value: 'diagnostics', label: 'Lab & Imaging' },
+  { value: 'ipd', label: 'IPD & Discharge' },
+  { value: 'billing', label: 'Billing & Payments' },
+  { value: 'admin', label: 'Admin & Consent' },
+];
+
 export interface TimelineEvent {
   id: string;
   timestamp: string;
-  kind: 'registration' | 'consent' | 'appointment' | 'vitals' | 'charge' | 'break_glass' | 'merge' | 'encounter' | 'prescription' | 'order';
+  kind:
+    | 'registration'
+    | 'consent'
+    | 'appointment'
+    | 'vitals'
+    | 'charge'
+    | 'break_glass'
+    | 'merge'
+    | 'encounter'
+    | 'prescription'
+    | 'order'
+    | 'ipd'
+    | 'discharge'
+    | 'lab'
+    | 'imaging'
+    | 'payment';
+  category?: Exclude<TimelineCategory, 'all'>;
+  /** Internal staff-only events (unsigned drafts, preliminary results, audit overrides) — strictly hidden from patients. */
+  isInternal?: boolean;
   title: string;
   detail: string;
+}
+
+export function timelineCategoryForKind(
+  kind: TimelineEvent['kind']
+): Exclude<TimelineCategory, 'all'> {
+  switch (kind) {
+    case 'appointment':
+    case 'vitals':
+      return 'visits';
+    case 'encounter':
+    case 'prescription':
+    case 'order':
+      return 'clinical';
+    case 'lab':
+    case 'imaging':
+      return 'diagnostics';
+    case 'ipd':
+    case 'discharge':
+      return 'ipd';
+    case 'charge':
+    case 'payment':
+      return 'billing';
+    case 'registration':
+    case 'consent':
+    case 'break_glass':
+    case 'merge':
+    default:
+      return 'admin';
+  }
+}
+
+export function filterTimelineEvents(
+  events: TimelineEvent[],
+  filter: {
+    category?: TimelineCategory;
+    fromDate?: string;
+    toDate?: string;
+    search?: string;
+    viewerRole?: string;
+  }
+): TimelineEvent[] {
+  const category = filter.category ?? 'all';
+  const fromDate = filter.fromDate?.trim() ?? '';
+  const toDate = filter.toDate?.trim() ?? '';
+  const q = filter.search?.trim().toLowerCase() ?? '';
+  const isPatient = filter.viewerRole === 'patient_portal';
+
+  return events.filter((item) => {
+    if (isPatient && item.isInternal) return false;
+    const itemCategory = item.category ?? timelineCategoryForKind(item.kind);
+    if (category !== 'all' && itemCategory !== category) return false;
+    const itemDate = (item.timestamp || '').slice(0, 10);
+    if (fromDate && itemDate && itemDate < fromDate) return false;
+    if (toDate && itemDate && itemDate > toDate) return false;
+    if (q) {
+      const haystack = `${item.title} ${item.detail} ${item.kind}`.toLowerCase();
+      if (!haystack.includes(q)) return false;
+    }
+    return true;
+  });
 }
 
 export const patientsApi = {
@@ -279,6 +377,8 @@ export const patientsApi = {
         });
       }
     });
+
+    ensureActiveCardInDb(db, session, patient);
 
     recordAudit(db, session, {
       action: 'create',
@@ -675,11 +775,34 @@ export const patientsApi = {
       ? filterTenantRecords(session, db.clinicalOrders).filter((o) => o.patientId === patientId)
       : [];
 
-    const timeline: TimelineEvent[] = [
+    const isPatientRole = session.activeRoleCode === 'patient_portal';
+    const canViewIpd = hasPermission(session, 'ipd.view');
+    const canViewLab = hasPermission(session, 'lab.view');
+    const canViewRad = hasPermission(session, 'radiology.view');
+    const canViewBilling = hasPermission(session, 'billing.view');
+
+    const ipdAdmissions = canViewIpd
+      ? filterTenantRecords(session, db.ipdAdmissions).filter((a) => a.patientId === patientId)
+      : [];
+    const dischargeSummaries = canViewIpd
+      ? filterTenantRecords(session, db.dischargeSummaries).filter((s) => s.patientId === patientId)
+      : [];
+    const labResults = canViewLab
+      ? filterTenantRecords(session, db.labResults).filter((r) => r.patientId === patientId)
+      : [];
+    const radOrders = canViewRad
+      ? filterTenantRecords(session, db.radOrders).filter((o) => o.patientId === patientId)
+      : [];
+    const payments = canViewBilling
+      ? filterTenantRecords(session, db.paymentRecords).filter((p) => p.patientId === patientId)
+      : [];
+
+    const rawTimeline: TimelineEvent[] = [
       {
         id: `tl-reg-${patient.id}`,
         timestamp: patient.createdAt,
-        kind: 'registration' as const,
+        kind: 'registration',
+        category: 'admin',
         title: `Patient Registered (${patient.uhid})`,
         detail: `Payer: ${patient.payerClass.toUpperCase()} · ${patient.city} (${patient.pinCode})`,
       },
@@ -687,6 +810,7 @@ export const patientsApi = {
         id: `tl-con-${c.id}`,
         timestamp: c.revokedAt ?? c.grantedAt,
         kind: 'consent' as const,
+        category: 'admin' as const,
         title: `${c.consentType.replace('_', ' ')} consent ${c.status}`,
         detail: `Version ${c.consentVersion} (${c.language.toUpperCase()})${c.revokedReason ? ` · ${c.revokedReason}` : ''}`,
       })),
@@ -694,6 +818,7 @@ export const patientsApi = {
         id: `tl-apt-${a.id}`,
         timestamp: a.bookedAt,
         kind: 'appointment' as const,
+        category: 'visits' as const,
         title: `OPD ${a.status.replace('_', ' ')} — ${a.doctorName}`,
         detail: `${a.appointmentDate} at ${a.slotTime} (${a.source}) · ${a.chiefComplaint || a.departmentName}`,
       })),
@@ -701,6 +826,7 @@ export const patientsApi = {
         id: `tl-vit-${v.id}`,
         timestamp: v.recordedAt,
         kind: 'vitals' as const,
+        category: 'visits' as const,
         title: `Triage Vitals Recorded (BMI ${v.bmi})`,
         detail: `BP ${v.bpSystolic}/${v.bpDiastolic} · HR ${v.pulseBpm} · SpO₂ ${v.spo2Percent}% · Temp ${v.temperatureF}°F · Pain ${v.painScore}/10`,
       })),
@@ -708,6 +834,8 @@ export const patientsApi = {
         id: `tl-enc-${e.id}`,
         timestamp: e.signedAt ?? e.updatedAt,
         kind: 'encounter' as const,
+        category: 'clinical' as const,
+        isInternal: e.status !== 'signed',
         title: `EMR Encounter (${e.status.replace('_', ' ')}) — ${e.doctorName}`,
         detail: `${e.assessment || e.subjective || e.specialtyCode}`,
       })),
@@ -715,6 +843,8 @@ export const patientsApi = {
         id: `tl-rx-${rx.id}`,
         timestamp: rx.signedAt ?? rx.createdAt,
         kind: 'prescription' as const,
+        category: 'clinical' as const,
+        isInternal: rx.status !== 'signed',
         title: `E-Prescription ${rx.rxNumber} (${rx.status.replace('_', ' ')})`,
         detail: `${rx.items.length} medicines · ${rx.doctorName}`,
       })),
@@ -722,17 +852,66 @@ export const patientsApi = {
         id: `tl-ord-${ord.id}`,
         timestamp: ord.createdAt,
         kind: 'order' as const,
+        category: 'clinical' as const,
         title: `${ord.orderType.toUpperCase()} Order ${ord.orderNumber} (${ord.status})`,
         detail: `${ord.serviceName} · ${ord.priority.toUpperCase()}`,
+      })),
+      ...labResults.map((res) => ({
+        id: `tl-lab-${res.id}`,
+        timestamp: res.reportedAt,
+        kind: 'lab' as const,
+        category: 'diagnostics' as const,
+        isInternal: res.resultStatus !== 'final',
+        title: `Lab Report: ${res.testName} (${res.resultStatus})`,
+        detail: `${res.isCritical ? 'CRITICAL · ' : ''}${res.resultSummary}${res.referenceRange ? ` · Ref: ${res.referenceRange}` : ''}`,
+      })),
+      ...radOrders.map((rad) => ({
+        id: `tl-rad-${rad.id}`,
+        timestamp: rad.finalizedAt ?? rad.orderedAt,
+        kind: 'imaging' as const,
+        category: 'diagnostics' as const,
+        isInternal: rad.status !== 'final',
+        title: `${rad.modality.toUpperCase()} Study: ${rad.studyName} (${rad.status.replace('_', ' ')})`,
+        detail: `${rad.accessionNumber} · ${rad.orderedByDoctorName}${rad.criticalFinding ? ' · CRITICAL' : ''}`,
+      })),
+      ...ipdAdmissions.map((adm) => ({
+        id: `tl-ipd-${adm.id}`,
+        timestamp: adm.dischargedAt ?? adm.admittedAt,
+        kind: 'ipd' as const,
+        category: 'ipd' as const,
+        title: `IPD ${adm.status.replace('_', ' ')} (${adm.ipdNumber})`,
+        detail: `${adm.wardName} Bed ${adm.bedCode} · ${adm.admittingDoctorName} · ${adm.admissionDiagnosis}`,
+      })),
+      ...dischargeSummaries.map((ds) => ({
+        id: `tl-ds-${ds.id}`,
+        timestamp: ds.signedAt ?? ds.updatedAt,
+        kind: 'discharge' as const,
+        category: 'ipd' as const,
+        isInternal: ds.status !== 'signed',
+        title: `Discharge Summary (${ds.dischargeType.toUpperCase()} · ${ds.status})`,
+        detail: `${ds.diagnosisSummary}${ds.followUpDate ? ` · Follow-up: ${ds.followUpDate}` : ''}`,
       })),
       ...charges.map((ch) => ({
         id: `tl-chg-${ch.id}`,
         timestamp: ch.createdAt,
         kind: 'charge' as const,
+        category: 'billing' as const,
         title: `Charge: ${ch.serviceName}`,
         detail: `${ch.priceList.toUpperCase()} tariff · ₹${(ch.totalPaise / 100).toFixed(2)} (${ch.status})`,
       })),
-    ].sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+      ...payments.map((pay) => ({
+        id: `tl-pay-${pay.id}`,
+        timestamp: pay.collectedAt,
+        kind: 'payment' as const,
+        category: 'billing' as const,
+        title: `Payment Receipt ${pay.receiptNumber}`,
+        detail: `${pay.kind === 'advance_deposit' ? 'Advance deposit' : 'Bill payment'} · ₹${(pay.totalAmountPaise / 100).toFixed(2)}`,
+      })),
+    ];
+
+    const timeline = rawTimeline
+      .filter((item) => !(isPatientRole && item.isInternal))
+      .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
 
     return { patient, consents, appointments, vitals, charges, timeline };
   },

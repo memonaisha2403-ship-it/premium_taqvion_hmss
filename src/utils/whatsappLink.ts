@@ -480,3 +480,112 @@ export function buildPrescriptionWhatsAppMessage(input: {
     hosp,
   ].filter(Boolean).join('\n').trim();
 }
+
+export type SmartWhatsAppTemplateId =
+  | 'follow_up_reminder'
+  | 'lab_report_ready'
+  | 'discharge_ready'
+  | 'post_discharge_checkin'
+  | 'feedback_request'
+  | 'bill_reminder';
+
+export interface SmartWhatsAppTemplateDef {
+  id: SmartWhatsAppTemplateId;
+  label: string;
+  description: string;
+  templates: Record<SupportedMessageLang, string>;
+}
+
+/**
+ * Privacy-safe manual Click-to-WhatsApp template library (EN / HI / GU).
+ * Intentionally excludes diagnoses, lab values, and medicine names from WhatsApp text.
+ */
+export const SMART_WHATSAPP_TEMPLATE_LIBRARY: SmartWhatsAppTemplateDef[] = [
+  {
+    id: 'follow_up_reminder',
+    label: 'Follow-Up Visit Reminder',
+    description: 'Remind patient about their upcoming review appointment.',
+    templates: {
+      en: `*{hospital_name}*\n\nHello {patient_name},\n\nThis is a reminder for your upcoming follow-up visit.\nDoctor: {doctor_name}\nDate: {date}\nRef: {reference}\n\nPlease bring your TAQVION Smart Patient ID or previous prescription. Call {hospital_phone} to reschedule.\n\nThank you,\n{hospital_name}`,
+      hi: `*{hospital_name}*\n\nप्रिय {patient_name},\n\nयह आपकी आगामी फॉलो-अप विज़िट का अनुस्मारक है।\nडॉक्टर: {doctor_name}\nतारीख: {date}\nसंदर्भ: {reference}\n\nकृपया अपना स्मार्ट रोगी आईडी साथ लाएं। समय बदलने के लिए {hospital_phone} पर संपर्क करें।\n\nसादर,\n{hospital_name}`,
+      gu: `*{hospital_name}*\n\nપ્રિય {patient_name},\n\nઆ તમારી આગામી ફોલો-અપ મુલાકાતનું રિમાઇન્ડર છે.\nડોક્ટર: {doctor_name}\nતારીખ: {date}\nસંદર્ભ: {reference}\n\nકૃપા કરીને તમારું સ્માર્ટ દર્દી આઈડી સાથે લાવશો. સમય બદલવા {hospital_phone} પર સંપર્ક કરો.\n\nઆભાર,\n{hospital_name}`,
+    },
+  },
+  {
+    id: 'lab_report_ready',
+    label: 'Lab / Imaging Report Ready',
+    description: 'Notify patient that a finalized report is available in the portal.',
+    templates: {
+      en: `*{hospital_name}*\n\nHello {patient_name},\n\nYour finalized diagnostic report ({reference}) is now ready.\n\nFor your privacy, report values are not shared on WhatsApp. Please sign in to the Patient Portal or collect a printed copy from Reception.\nHelpdesk: {hospital_phone}\n\nThank you,\n{hospital_name}`,
+      hi: `*{hospital_name}*\n\nप्रिय {patient_name},\n\nआपकी अंतिम जांच रिपोर्ट ({reference}) अब तैयार है।\n\nगोपनीयता के लिए रिपोर्ट विवरण व्हाट्सएप पर नहीं भेजे जाते। कृपया रोगी पोर्टल में लॉगिन करें या रिसेप्शन से प्रिंट प्राप्त करें।\nसहायता: {hospital_phone}\n\nसादर,\n{hospital_name}`,
+      gu: `*{hospital_name}*\n\nપ્રિય {patient_name},\n\nતમારો અંતિમ તપાસ રિપોર્ટ ({reference}) હવે તૈયાર છે.\n\nગોપનીયતા માટે રિપોર્ટની વિગતો વોટ્સએપ પર મોકલવામાં આવતી નથી. કૃપા કરીને દર્દી પોર્ટલમાં લૉગિન કરો અથવા રિસેપ્શનથી પ્રિન્ટ મેળવો.\nસહાય: {hospital_phone}\n\nઆભાર,\n{hospital_name}`,
+    },
+  },
+  {
+    id: 'discharge_ready',
+    label: 'Discharge Summary Ready',
+    description: 'Inform family that the signed discharge summary is ready.',
+    templates: {
+      en: `*{hospital_name}*\n\nHello {patient_name} / Family,\n\nYour signed hospital discharge summary ({reference}) is ready.\nConsultant: {doctor_name}\nRecommended Follow-Up: {date}\n\nPlease view it in your Patient Portal or collect it from the IPD Discharge Desk.\nHelpdesk: {hospital_phone}\n\nThank you,\n{hospital_name}`,
+      hi: `*{hospital_name}*\n\nप्रिय {patient_name} / परिवार,\n\nआपका हस्ताक्षरित डिस्चार्ज सारांश ({reference}) तैयार है।\nडॉक्टर: {doctor_name}\nसुझाई गई फॉलो-अप तारीख: {date}\n\nकृपया इसे रोगी पोर्टल में देखें या आईपीडी डिस्चार्ज डेस्क से प्राप्त करें।\nसहायता: {hospital_phone}\n\nसादर,\n{hospital_name}`,
+      gu: `*{hospital_name}*\n\nપ્રિય {patient_name} / પરિવાર,\n\nતમારો સહી થયેલ ડિસ્ચાર્જ સારાંશ ({reference}) તૈયાર છે.\nડોક્ટર: {doctor_name}\nસૂચવેલ ફોલો-અપ તારીખ: {date}\n\nકૃપા કરીને તેને દર્દી પોર્ટલમાં જુઓ અથવા આઈપીડી ડિસ્ચાર્જ ડેસ્ક પરથી મેળવો.\nસહાય: {hospital_phone}\n\nઆભાર,\n{hospital_name}`,
+    },
+  },
+  {
+    id: 'post_discharge_checkin',
+    label: 'Post-Discharge Care Check-In',
+    description: 'Warm recovery check-in after returning home.',
+    templates: {
+      en: `*{hospital_name}*\n\nHello {patient_name},\n\nWe hope your recovery at home is going smoothly.\n\nPlease continue your doctor's prescribed care plan from your Patient Portal. For any concerns or urgent symptoms, contact {hospital_phone} or visit the Emergency desk.\n\nWishing you a speedy recovery,\n{hospital_name}`,
+      hi: `*{hospital_name}*\n\nप्रिय {patient_name},\n\nहम आशा करते हैं कि घर पर आपका स्वास्थ्य लाभ अच्छा चल रहा है।\n\nकृपया अपने रोगी पोर्टल में दी गई डॉक्टर की सलाह का पालन करें। किसी भी समस्या या आपात स्थिति में {hospital_phone} पर संपर्क करें।\n\nशीघ्र स्वास्थ्य लाभ की कामना,\n{hospital_name}`,
+      gu: `*{hospital_name}*\n\nપ્રિય {patient_name},\n\nઅમે આશા રાખીએ છીએ કે ઘરે તમારી તબિયત ઝડપથી સુધરી રહી છે.\n\nકૃપા કરીને તમારા દર્દી પોર્ટલમાં આપેલી ડોક્ટરની સલાહનું પાલન કરો. કોઈપણ તકલીફ માટે {hospital_phone} પર સંપર્ક કરો.\n\nઝડપી સ્વસ્થતાની શુભેચ્છા,\n{hospital_name}`,
+    },
+  },
+  {
+    id: 'feedback_request',
+    label: 'Patient Feedback Request',
+    description: 'Invite the patient to share their care experience.',
+    templates: {
+      en: `*{hospital_name}*\n\nHello {patient_name},\n\nThank you for choosing {hospital_name}. Your feedback helps us serve patients better.\n\nPlease sign in to your Patient Portal → Profile & Privacy to share a quick rating about your visit ({reference}).\n\nWarm regards,\n{hospital_name}`,
+      hi: `*{hospital_name}*\n\nप्रिय {patient_name},\n\n{hospital_name} चुनने के लिए धन्यवाद। आपकी प्रतिक्रिया हमें बेहतर सेवा देने में मदद करती है।\n\nकृपया अपनी विज़िट ({reference}) का अनुभव साझा करने के लिए रोगी पोर्टल → प्रोफ़ाइल और सहमति पर जाएं।\n\nसादर,\n{hospital_name}`,
+      gu: `*{hospital_name}*\n\nપ્રિય {patient_name},\n\n{hospital_name} પસંદ કરવા બદલ આભાર. તમારો પ્રતિસાદ અમને વધુ સારી સેવા આપવામાં મદદ કરે છે.\n\nતમારી મુલાકાત ({reference}) નો અનુભવ શેર કરવા દર્દી પોર્ટલ → પ્રોફાઇલ અને સંમતિ પર જાઓ.\n\nઆભાર,\n{hospital_name}`,
+    },
+  },
+  {
+    id: 'bill_reminder',
+    label: 'Payment / Bill Reminder',
+    description: 'Gentle reminder to review or settle an open bill.',
+    templates: {
+      en: `*{hospital_name}*\n\nHello {patient_name},\n\nThis is a gentle reminder regarding your hospital bill ({reference}).\nDate: {date}\n\nPlease sign in to your Patient Portal to view the invoice and pay securely via the hospital QR code.\nBilling Help: {hospital_phone}\n\nThank you,\n{hospital_name}`,
+      hi: `*{hospital_name}*\n\nप्रिय {patient_name},\n\nयह आपके अस्पताल बिल ({reference}) के संबंध में एक सौम्य अनुस्मारक है।\nतारीख: {date}\n\nकृपया बिल देखने और अस्पताल QR से भुगतान करने के लिए अपने रोगी पोर्टल में लॉगिन करें।\nबिलिंग सहायता: {hospital_phone}\n\nसादर,\n{hospital_name}`,
+      gu: `*{hospital_name}*\n\nપ્રિય {patient_name},\n\nઆ તમારા હોસ્પિટલ બિલ ({reference}) અંગેનું નમ્ર રિમાઇન્ડર છે.\nતારીખ: {date}\n\nબિલ જોવા અને હોસ્પિટલ QR થી ચૂકવણી કરવા દર્દી પોર્ટલમાં લૉગિન કરો.\nબિલિંગ સહાય: {hospital_phone}\n\nઆભાર,\n{hospital_name}`,
+    },
+  },
+];
+
+export function buildSmartWhatsAppTemplateMessage(
+  templateId: SmartWhatsAppTemplateId,
+  language: SupportedMessageLang,
+  vars: {
+    hospitalName?: string;
+    hospitalPhone?: string;
+    patientName: string;
+    doctorName?: string;
+    date?: string;
+    reference?: string;
+  }
+): string {
+  const def =
+    SMART_WHATSAPP_TEMPLATE_LIBRARY.find((t) => t.id === templateId) ??
+    SMART_WHATSAPP_TEMPLATE_LIBRARY[0];
+  const raw = def.templates[language] ?? def.templates.en;
+  return renderWhatsAppTemplate(raw, {
+    hospital_name: (vars.hospitalName || 'TAQVION Care Hospital').trim(),
+    hospital_phone: (vars.hospitalPhone || 'Reception').trim(),
+    patient_name: (vars.patientName || 'Patient').trim(),
+    doctor_name: vars.doctorName ? formatDoctorDisplayName(vars.doctorName) : 'Your Consultant',
+    date: vars.date ? formatDateForMessage(vars.date) : 'As scheduled',
+    reference: (vars.reference || 'On record').trim(),
+  });
+}
+

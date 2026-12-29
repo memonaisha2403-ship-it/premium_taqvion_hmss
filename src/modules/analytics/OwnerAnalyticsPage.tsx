@@ -26,6 +26,7 @@ import { useToastStore } from '../../store/useToastStore';
 import type { OwnerKpiMetric, ScheduledReportConfig } from '../../types/step9';
 import { formatINR, formatISTDateTime } from '../../utils/format';
 import { Button, ErrorState, Input, Modal, Select, StatusChip } from '../../components/ui';
+import { HospitalCommandCenterStrip } from '../../components/analytics/HospitalCommandCenterStrip';
 
 export function OwnerAnalyticsPage() {
   const navigate = useNavigate();
@@ -150,6 +151,9 @@ export function OwnerAnalyticsPage() {
           )}
         </div>
       </div>
+
+      {/* Live Hospital Command Center Operational Pulse */}
+      <HospitalCommandCenterStrip />
 
       {/* Category Filter */}
       <div className="no-print flex flex-wrap gap-1.5 rounded-lg bg-slate-200/70 p-1 w-fit">

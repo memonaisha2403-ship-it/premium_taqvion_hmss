@@ -207,11 +207,73 @@ export const doctorMeetingLinksClient = {
     return readJsonOrThrow(res);
   },
 
+  async getPatientTeleconsultDoctors(input?: {
+    hospitalId?: string;
+    branchId?: string;
+    department?: string;
+  }): Promise<{
+    ok: boolean;
+    hospitalId: string;
+    departments: string[];
+    doctors: {
+      doctorId: string;
+      doctorName: string;
+      designation: string;
+      departmentName: string;
+      hospitalId: string;
+      hospitalName: string;
+      branchId: string;
+      branchName: string;
+      feePaise: number;
+      slotLengthMinutes: number;
+      workingDays: string[];
+      scheduleId: string;
+      available: boolean;
+    }[];
+  }> {
+    const qs = new URLSearchParams();
+    if (input?.hospitalId) qs.set('hospitalId', input.hospitalId);
+    if (input?.branchId) qs.set('branchId', input.branchId);
+    if (input?.department) qs.set('department', input.department);
+    const query = qs.toString() ? `?${qs.toString()}` : '';
+    const res = await fetch(`/api/v1/patient/telemedicine/doctors${query}`, {
+      headers: authHeaders(),
+      cache: 'no-store',
+    });
+    return readJsonOrThrow(res);
+  },
+
+  async getPatientTeleconsultSlots(input: {
+    doctorId: string;
+    date: string;
+    hospitalId?: string;
+    branchId?: string;
+  }): Promise<{
+    ok: boolean;
+    hospitalId: string;
+    doctorId: string;
+    date: string;
+    slots: { time: string; available: boolean; sessionLabel: string }[];
+  }> {
+    const qs = new URLSearchParams({
+      doctorId: input.doctorId,
+      date: input.date,
+    });
+    if (input.hospitalId) qs.set('hospitalId', input.hospitalId);
+    if (input.branchId) qs.set('branchId', input.branchId);
+    const res = await fetch(`/api/v1/patient/telemedicine/slots?${qs.toString()}`, {
+      headers: authHeaders(),
+      cache: 'no-store',
+    });
+    return readJsonOrThrow(res);
+  },
+
   async bookPatientTeleconsultation(input: {
     patientId: string;
     doctorId: string;
     scheduledDate: string;
     slotTime: string;
+    hospitalId?: string;
     chiefComplaint?: string;
   }): Promise<{
     ok: boolean;

@@ -1,8 +1,8 @@
 import QRCode from 'qrcode';
 
-export async function generateQrDataUrl(text: string): Promise<string> {
+export async function generateQrDataUrl(text: string, width = 140): Promise<string> {
   return QRCode.toDataURL(text, {
-    width: 140,
+    width,
     margin: 1,
     color: {
       dark: '#020B2D',

@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ExternalLink,
   FileText,
+  Mic,
   Receipt,
   ShieldCheck,
   Sparkles,
@@ -19,8 +20,9 @@ import { useToastStore } from '../../store/useToastStore';
 import type { AiFeatureKey, AiInteractionLog } from '../../types/step9';
 import { formatISTDateTime } from '../../utils/format';
 import { Button, ErrorState, Input, Select, StatusChip, Textarea } from '../../components/ui';
+import { VoiceToRxPreviewPanel } from '../../components/ai/VoiceToRxPreviewPanel';
 
-type AiTab = 'visit_note_draft' | 'chart_summary' | 'billing_anomaly' | 'no_show_risk' | 'owner_kpi_qa' | 'logs';
+type AiTab = 'visit_note_draft' | 'voice_rx_preview' | 'chart_summary' | 'billing_anomaly' | 'no_show_risk' | 'owner_kpi_qa' | 'logs';
 
 const FEATURE_LABELS: Record<AiFeatureKey, string> = {
   visit_note_draft: '1. Visit Note Draft (Dictation -> SOAP)',
@@ -233,6 +235,7 @@ export function AiAssistantPage() {
         {(
           [
             ['visit_note_draft', 'Visit Note Draft', FileText],
+            ['voice_rx_preview', 'Voice-to-Rx (Preview)', Mic],
             ['chart_summary', 'Chart Summary', Sparkles],
             ['billing_anomaly', 'Billing Anomaly', Receipt],
             ['no_show_risk', 'No-Show Risk', CalendarClock],
@@ -284,6 +287,8 @@ export function AiAssistantPage() {
           )}
         </div>
       )}
+
+      {tab === 'voice_rx_preview' && <VoiceToRxPreviewPanel />}
 
       {tab === 'chart_summary' && (
         <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
@@ -351,7 +356,7 @@ export function AiAssistantPage() {
       )}
 
       {/* Latest Output Box */}
-      {latestOutput && tab !== 'logs' && (
+      {latestOutput && tab !== 'logs' && tab !== 'voice_rx_preview' && (
         <div className="rounded-xl border-2 border-[#020B2D] bg-white p-5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -461,7 +466,7 @@ export function AiAssistantPage() {
                       size="sm"
                       onClick={() => {
                         setLatestOutput(log);
-                        if (tab === 'logs') setTab(log.feature);
+                        if (tab === 'logs' || tab === 'voice_rx_preview') setTab(log.feature);
                       }}
                     >
                       Inspect
