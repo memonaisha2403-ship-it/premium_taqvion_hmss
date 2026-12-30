@@ -29,10 +29,11 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
-import { api } from '../../api';
+import { api, getDb } from '../../api';
 import { pullServerSnapshot } from '../../api/cloudSync';
 import { doctorMeetingLinksClient } from '../../api/doctorMeetingLinksClient';
 import { integrationsClient } from '../../api/integrationsClient';
+import { patientFeedbackClient } from '../../api/patientFeedbackClient';
 import { paymentQrClient } from '../../api/paymentQrClient';
 import { DPDP_STANDALONE_NOTICES } from '../../api/seedStep10';
 import { useAuthStore } from '../../store/useAuthStore';
@@ -179,6 +180,8 @@ export function PatientPortalPage() {
   const [rating, setRating] = useState(5);
   const [fbSubject, setFbSubject] = useState('');
   const [fbComments, setFbComments] = useState('');
+  const [fbSubmitting, setFbSubmitting] = useState(false);
+  const [fbAckId, setFbAckId] = useState<string | null>(null);
 
   // DPDP principal request state
   const [dpdpReqType, setDpdpReqType] = useState<DpdpRequestType>('access');
@@ -255,6 +258,43 @@ export function PatientPortalPage() {
       window.removeEventListener('focus', onFocus);
     };
   }, [session?.sessionToken]);
+
+  // Reconcile any legacy local-only feedback tickets (e.g. previously saved in browser storage) and pull latest admin resolution updates
+  useEffect(() => {
+    if (!session?.sessionToken || !session.tenantId) return;
+    let active = true;
+    const syncFeedback = async () => {
+      try {
+        const db = getDb();
+        const familyIds = new Set((data.dash?.familyProfiles ?? []).map((p) => p.id));
+        const localTickets = db.grievanceTickets.filter(
+          (t) =>
+            t.tenantId === session.tenantId &&
+            t.deletedAt === null &&
+            Boolean(t.patientId) &&
+            (familyIds.size === 0 || familyIds.has(t.patientId!))
+        );
+        const res =
+          localTickets.length > 0
+            ? await patientFeedbackClient.reconcile(session.sessionToken, localTickets)
+            : await patientFeedbackClient.list(session.sessionToken);
+        if (!active || !res.ok || !Array.isArray(res.tickets)) return;
+        const currentSerialized = JSON.stringify(localTickets.map((t) => [t.id, t.ticketNumber, t.status, t.version, t.updatedAt, t.resolutionNote, t.patientAcknowledged]));
+        const nextSerialized = JSON.stringify(res.tickets.map((t) => [t.id, t.ticketNumber, t.status, t.version, t.updatedAt, t.resolutionNote, t.patientAcknowledged]));
+        const migratedCount = 'migratedCount' in res && typeof res.migratedCount === 'number' ? res.migratedCount : 0;
+        if (currentSerialized !== nextSerialized || migratedCount > 0) {
+          api.patientPortal.syncFeedbackTicketsFromServer(session, res.tickets);
+          setTick((t) => t + 1);
+        }
+      } catch {
+        // Non-blocking background reconciliation; user gets explicit errors on manual submit
+      }
+    };
+    void syncFeedback();
+    return () => {
+      active = false;
+    };
+  }, [session?.sessionToken, session?.tenantId, tab]);
 
   useEffect(() => {
     if (!session?.hospitalId || !session?.sessionToken) return;
@@ -667,21 +707,74 @@ export function PatientPortalPage() {
     }
   };
 
-  const handleSubmitFeedback = () => {
+  const handleSubmitFeedback = async () => {
+    const cleanSubject = fbSubject.trim();
+    const cleanComments = fbComments.trim();
+    if (!cleanSubject || !cleanComments) {
+      pushToast({ variant: 'error', title: 'Feedback error', message: 'Feedback subject and comments are required.' });
+      return;
+    }
+    setFbSubmitting(true);
     try {
-      const tkt = api.patientPortal.submitFeedback(session, {
-        patientId: dash.activePatient.id,
-        rating,
-        subject: fbSubject,
-        comments: fbComments,
-        category: fbCategory,
+      if (session.sessionToken) {
+        const res = await patientFeedbackClient.submit(session.sessionToken, {
+          patientId: dash.activePatient.id,
+          rating,
+          subject: cleanSubject,
+          comments: cleanComments,
+          category: fbCategory,
+        });
+        api.patientPortal.upsertFeedbackTicketFromServer(res.ticket);
+        setFbSubject('');
+        setFbComments('');
+        pushToast({
+          variant: 'success',
+          title: 'Feedback submitted',
+          message: `Ticket ${res.ticket.ticketNumber} sent to Hospital Grievance Desk.`,
+        });
+        refresh();
+      } else {
+        const tkt = api.patientPortal.submitFeedback(session, {
+          patientId: dash.activePatient.id,
+          rating,
+          subject: cleanSubject,
+          comments: cleanComments,
+          category: fbCategory,
+        });
+        setFbSubject('');
+        setFbComments('');
+        pushToast({ variant: 'success', title: 'Feedback submitted', message: `Ticket ${tkt.ticketNumber}` });
+        refresh();
+      }
+    } catch (err) {
+      pushToast({ variant: 'error', title: 'Feedback error', message: err instanceof Error ? err.message : 'Unable to submit feedback.' });
+    } finally {
+      setFbSubmitting(false);
+    }
+  };
+
+  const handleAcknowledgeFeedback = async (ticketId: string, currentRating?: number) => {
+    if (!session.sessionToken) return;
+    setFbAckId(ticketId);
+    try {
+      const res = await patientFeedbackClient.acknowledge(session.sessionToken, ticketId, {
+        rating: currentRating ?? 5,
       });
-      setFbSubject('');
-      setFbComments('');
-      pushToast({ variant: 'success', title: 'Feedback submitted', message: `Ticket ${tkt.ticketNumber}` });
+      api.patientPortal.upsertFeedbackTicketFromServer(res.ticket);
+      pushToast({
+        variant: 'success',
+        title: 'Resolution acknowledged',
+        message: `Thank you for confirming ticket ${res.ticket.ticketNumber}.`,
+      });
       refresh();
     } catch (err) {
-      pushToast({ variant: 'error', title: 'Feedback error', message: err instanceof Error ? err.message : '' });
+      pushToast({
+        variant: 'error',
+        title: 'Acknowledgement failed',
+        message: err instanceof Error ? err.message : 'Unable to acknowledge resolution.',
+      });
+    } finally {
+      setFbAckId(null);
     }
   };
 
@@ -1677,19 +1770,72 @@ export function PatientPortalPage() {
               onChange={(e) => setFbComments(e.target.value)}
               placeholder="Share feedback for hospital quality team..."
             />
-            <Button variant="primary" leftIcon={<MessageSquarePlus className="h-4 w-4" />} onClick={handleSubmitFeedback}>
+            <Button
+              variant="primary"
+              isLoading={fbSubmitting}
+              leftIcon={<MessageSquarePlus className="h-4 w-4" />}
+              onClick={() => void handleSubmitFeedback()}
+            >
               Submit Feedback
             </Button>
 
             {dash.feedbackTickets.length > 0 && (
-              <div className="pt-2 border-t border-slate-100 space-y-1.5">
+              <div className="pt-2 border-t border-slate-100 space-y-2">
                 <div className="font-bold text-[#020B2D]">Submitted Feedback ({dash.feedbackTickets.length})</div>
                 {dash.feedbackTickets.map((tkt) => (
-                  <div key={tkt.id} className="text-xs flex justify-between border border-slate-100 rounded p-2">
-                    <span>
-                      <strong className="font-mono">{tkt.ticketNumber}</strong> · {tkt.subject} ({tkt.patientRating}/5 ★)
-                    </span>
-                    <StatusChip tone={tkt.status === 'resolved' || tkt.status === 'acknowledged' ? 'green' : 'amber'} label={tkt.status} />
+                  <div key={tkt.id} className="text-xs border border-slate-200 rounded-lg p-2.5 space-y-1.5 bg-slate-50/50">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        <strong className="font-mono text-[#020B2D]">{tkt.ticketNumber}</strong> · {tkt.subject}{' '}
+                        <span className="text-amber-600 font-semibold">({tkt.patientRating ?? 0}/5 ★)</span>
+                      </span>
+                      <StatusChip
+                        tone={
+                          tkt.status === 'resolved' || tkt.status === 'acknowledged'
+                            ? 'green'
+                            : tkt.status === 'escalated'
+                              ? 'red'
+                              : 'amber'
+                        }
+                        label={tkt.status}
+                      />
+                    </div>
+                    <div className="text-[11px] text-slate-600">
+                      {tkt.category} · Submitted {formatISTDateTime(tkt.createdAt)}
+                    </div>
+                    <div className="text-[11px] text-slate-700 whitespace-pre-wrap">
+                      {tkt.description || tkt.patientFeedbackComment}
+                    </div>
+                    {tkt.escalationReason && tkt.status === 'escalated' && (
+                      <div className="rounded bg-red-50 border border-red-200 px-2 py-1 text-[11px] text-red-700">
+                        {tkt.escalationReason}
+                      </div>
+                    )}
+                    {tkt.resolutionNote && (
+                      <div className="rounded bg-emerald-50 border border-emerald-200 px-2 py-1.5 text-[11px] text-emerald-900 space-y-0.5">
+                        <div className="font-semibold">
+                          Resolution Note{tkt.resolvedByName ? ` — ${tkt.resolvedByName}` : ''}
+                        </div>
+                        <div className="whitespace-pre-wrap">{tkt.resolutionNote}</div>
+                        {tkt.resolvedAt && (
+                          <div className="text-[10px] text-emerald-700">
+                            Updated {formatISTDateTime(tkt.resolvedAt)}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {session.sessionToken && tkt.status === 'resolved' && !tkt.patientAcknowledged && (
+                      <div className="pt-1 flex justify-end">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          isLoading={fbAckId === tkt.id}
+                          onClick={() => void handleAcknowledgeFeedback(tkt.id, tkt.patientRating)}
+                        >
+                          Acknowledge Resolution
+                        </Button>
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>

@@ -540,6 +540,48 @@ function syncCredsFromUsers(users: HmsDatabase['users']): void {
   }
 }
 
+const REQUIRED_HOSPITAL_OWNER_STORE_PERMISSIONS = [
+  'store.view',
+  'store.create',
+  'store.update',
+  'store.approve',
+  'store.export',
+] as const;
+
+function reconcileStoreOwnerPermissions(): boolean {
+  const ts = new Date().toISOString();
+  let changed = false;
+  for (const r of serverDb.roles || []) {
+    if (
+      r.code === 'hospital_owner' &&
+      r.isSystem &&
+      r.deletedAt === null &&
+      Array.isArray(r.permissions)
+    ) {
+      let roleChanged = false;
+      for (const perm of REQUIRED_HOSPITAL_OWNER_STORE_PERMISSIONS) {
+        if (!r.permissions.includes(perm)) {
+          r.permissions.push(perm);
+          roleChanged = true;
+        }
+      }
+      if (roleChanged) {
+        r.version = (r.version || 1) + 1;
+        r.updatedAt = ts;
+        changed = true;
+      }
+    }
+  }
+  if (changed) {
+    try {
+      writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
+    } catch {
+      // Ignore ephemeral/read-only disk errors; in-memory & PG state remain reconciled
+    }
+  }
+  return changed;
+}
+
 function reconcileFounderAccount(): boolean {
   const ts = new Date().toISOString();
   const founderEmail = getFounderEmail();
@@ -985,6 +1027,7 @@ function loadServerState(): void {
       const parsed = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) as HmsDatabase;
       if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
         serverDb = parsed;
+        reconcileStoreOwnerPermissions();
         syncCredsFromUsers(serverDb.users);
         reconcileFounderAccount();
         if (listBackupFiles().length === 0) {
@@ -1020,6 +1063,7 @@ async function ensurePgStateLoaded(forceCheck = true): Promise<void> {
       const parsed = bundle.db as HmsDatabase;
       if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
         serverDb = parsed;
+        reconcileStoreOwnerPermissions();
         serverCreds = (bundle.creds || {}) as Record<string, ServerCredEntry>;
         if (bundle.integrations && typeof bundle.integrations === 'object') {
           serverIntegrations = bundle.integrations as Record<string, HospitalIntegrationSecretRecord>;
@@ -2356,6 +2400,9 @@ export async function createApiApp(): Promise<express.Express> {
       if (!activeRole) {
         res.status(403).json({ code: 'ROLE_MISSING', message: 'Assigned role definition is missing.' });
         return;
+      }
+      if (activeRole.code === 'hospital_owner' && activeRole.isSystem) {
+        reconcileStoreOwnerPermissions();
       }
       if (activeRole.code === 'super_admin' && !verifiedSuperAdmin) {
         res.status(403).json({ code: 'FORBIDDEN', message: 'Platform Super Admin access is restricted.' });
@@ -7880,6 +7927,501 @@ export async function createApiApp(): Promise<express.Express> {
         `Patient booked teleconsultation ${tc.roomCode} with ${sch.doctorName} (${scheduledDate} ${slotTime})`
       );
       res.status(201).json({ ok: true, teleconsult: tc, appointment: appt });
+    });
+
+    // --- Narrow Patient Portal Feedback Endpoints (reuses serverDb.grievanceTickets; keeps /api/v1/state/sync strictly blocked for patients) ---
+    const ALLOWED_FEEDBACK_CATEGORIES = new Set([
+      'Billing',
+      'Clinical Care',
+      'Waiting Time',
+      'Housekeeping',
+      'Staff Behaviour',
+      'Food/Dietary',
+      'Other',
+    ]);
+    const TICKET_NUMBER_RE = /^[A-Z]{2,8}-[A-Z0-9]{2,12}\/\d{4}-\d{2}\/\d{3,8}$/;
+    const SAFE_TICKET_ID_RE = /^[a-zA-Z0-9_-]{4,80}$/;
+
+    const getAuthorizedPortalPatients = (claims: AuthClaims) => {
+      if (!claims.isPatientPortal || !claims.patientId || !claims.tenantId) {
+        return { ok: false as const, status: 403, message: 'Patient portal session required.' };
+      }
+      const selfPat = (serverDb.patients || []).find(
+        (p) => p.id === claims.patientId && p.tenantId === claims.tenantId && p.deletedAt === null && !p.mergedIntoPatientId
+      );
+      if (!selfPat) {
+        return { ok: false as const, status: 403, message: 'Authenticated patient profile not found.' };
+      }
+      const selfMob10 = normalizeIndianMobile(selfPat.mobile || claims.patientMobile || '').mobile10;
+      const allowedPatients = (serverDb.patients || []).filter(
+        (p) =>
+          p.tenantId === claims.tenantId &&
+          p.deletedAt === null &&
+          !p.mergedIntoPatientId &&
+          (p.id === selfPat.id ||
+            (Boolean(selfMob10) && normalizeIndianMobile(p.mobile || '').mobile10 === selfMob10))
+      );
+      const allowedPatientIds = new Set(allowedPatients.map((p) => p.id));
+      return { ok: true as const, selfPat, allowedPatients, allowedPatientIds };
+    };
+
+    const pickHospitalGrievanceOwner = (tenantId: string, hospitalId: string, branchId: string) => {
+      const rolesById = new Map(
+        (serverDb.roles || [])
+          .filter((r) => r.tenantId === tenantId && r.deletedAt === null)
+          .map((r) => [r.id, r.code])
+      );
+      const candidates = (serverDb.memberships || [])
+        .filter(
+          (m) =>
+            m.tenantId === tenantId &&
+            m.hospitalId === hospitalId &&
+            m.deletedAt === null &&
+            m.isActive &&
+            m.status !== 'revoked' &&
+            m.status !== 'inactive'
+        )
+        .map((m) => {
+          const user = (serverDb.users || []).find(
+            (u) => u.id === m.userId && u.tenantId === tenantId && !u.isSuperAdmin && u.isActive && u.deletedAt === null
+          );
+          if (!user) return null;
+          const codes = (m.roleIds || []).map((rid) => rolesById.get(rid) || '');
+          let rank = 99;
+          if (codes.includes('hospital_admin')) rank = 1;
+          else if (codes.includes('hospital_owner')) rank = 2;
+          else if (codes.includes('quality_manager')) rank = 3;
+          else if (codes.includes('branch_manager')) rank = 4;
+          else if (codes.every((c) => c === 'patient_portal')) return null;
+          const branchBonus = m.branchId === branchId ? 0 : 10;
+          return { id: user.id, fullName: user.fullName, score: rank + branchBonus };
+        })
+        .filter((x): x is { id: string; fullName: string; score: number } => Boolean(x))
+        .sort((a, b) => a.score - b.score);
+      if (candidates.length > 0) {
+        return { id: candidates[0].id, fullName: candidates[0].fullName };
+      }
+      const fallbackUser = (serverDb.users || []).find(
+        (u) => u.tenantId === tenantId && !u.isSuperAdmin && u.isActive && u.deletedAt === null
+      );
+      return { id: fallbackUser?.id || `hospital-admin-${hospitalId}`, fullName: fallbackUser?.fullName || 'Hospital Admin' };
+    };
+
+    const allocateServerGrievanceNumber = (
+      tenantId: string,
+      hospitalId: string,
+      branchId: string,
+      actorId: string,
+      preferredTicketNumber?: string
+    ): string => {
+      serverDb.numberingConfigs = serverDb.numberingConfigs || [];
+      let cfg = serverDb.numberingConfigs.find(
+        (c) =>
+          c.tenantId === tenantId &&
+          c.branchId === branchId &&
+          c.entityType === 'grievance' &&
+          c.deletedAt === null
+      );
+      const ts = new Date().toISOString();
+      if (!cfg) {
+        const branch = (serverDb.branches || []).find(
+          (b) => b.id === branchId && b.tenantId === tenantId && b.deletedAt === null
+        );
+        const branchCode = (branch?.code || 'HOSP').toUpperCase();
+        cfg = {
+          id: `num-${crypto.randomBytes(6).toString('hex')}`,
+          tenantId,
+          hospitalId,
+          branchId,
+          entityType: 'grievance',
+          prefix: `GRV-${branchCode}`,
+          financialYear: '2026-27',
+          padding: 5,
+          nextSequence: 1,
+          createdAt: ts,
+          createdBy: actorId,
+          updatedAt: ts,
+          updatedBy: actorId,
+          version: 1,
+          deletedAt: null,
+        };
+        serverDb.numberingConfigs.push(cfg);
+      }
+      if (preferredTicketNumber && TICKET_NUMBER_RE.test(preferredTicketNumber)) {
+        const seqMatch = preferredTicketNumber.match(/\/(\d+)$/);
+        if (seqMatch) {
+          const parsedSeq = Number(seqMatch[1]);
+          if (Number.isFinite(parsedSeq) && parsedSeq >= cfg.nextSequence) {
+            cfg.nextSequence = parsedSeq + 1;
+            cfg.version = (cfg.version || 1) + 1;
+            cfg.updatedAt = ts;
+            cfg.updatedBy = actorId;
+          }
+        }
+        return preferredTicketNumber;
+      }
+      // Guarantee we never reuse a ticket number already present in serverDb.grievanceTickets
+      const usedNumbers = new Set(
+        (serverDb.grievanceTickets || [])
+          .filter((t) => t.tenantId === tenantId)
+          .map((t) => String(t.ticketNumber || '').trim().toUpperCase())
+      );
+      let candidate = '';
+      for (let attempt = 0; attempt < 500; attempt++) {
+        const seq = cfg.nextSequence;
+        cfg.nextSequence += 1;
+        const padded = String(seq).padStart(cfg.padding || 5, '0');
+        const nextNum = `${cfg.prefix}/${cfg.financialYear}/${padded}`;
+        if (!usedNumbers.has(nextNum.toUpperCase())) {
+          candidate = nextNum;
+          break;
+        }
+      }
+      if (!candidate) {
+        candidate = `${cfg.prefix}/${cfg.financialYear}/${String(Date.now()).slice(-5)}`;
+      }
+      cfg.version = (cfg.version || 1) + 1;
+      cfg.updatedAt = ts;
+      cfg.updatedBy = actorId;
+      return candidate;
+    };
+
+    const listPortalTicketsForSet = (tenantId: string, allowedPatientIds: Set<string>, filterPatientId?: string) =>
+      (serverDb.grievanceTickets || [])
+        .filter(
+          (g) =>
+            g.tenantId === tenantId &&
+            g.deletedAt === null &&
+            Boolean(g.patientId) &&
+            allowedPatientIds.has(g.patientId!) &&
+            (!filterPatientId || g.patientId === filterPatientId)
+        )
+        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+
+    app.get('/api/v1/patient-portal/feedback', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const ctx = getAuthorizedPortalPatients(claims);
+      if (!ctx.ok) {
+        res.status(ctx.status).json({ code: 'FORBIDDEN', message: ctx.message });
+        return;
+      }
+      const requestedPatientId = String(req.query?.patientId || '').trim();
+      if (requestedPatientId && !ctx.allowedPatientIds.has(requestedPatientId)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'You can only view feedback for your own linked profiles.' });
+        return;
+      }
+      const tickets = listPortalTicketsForSet(claims.tenantId, ctx.allowedPatientIds, requestedPatientId || undefined);
+      res.json({ ok: true, tickets });
+    });
+
+    app.post('/api/v1/patient-portal/feedback', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const ctx = getAuthorizedPortalPatients(claims);
+      if (!ctx.ok) {
+        res.status(ctx.status).json({ code: 'FORBIDDEN', message: ctx.message });
+        return;
+      }
+      const patientId = String(req.body?.patientId || ctx.selfPat.id).trim();
+      const targetPat = ctx.allowedPatients.find((p) => p.id === patientId);
+      if (!targetPat) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'You can only submit feedback for your own linked profiles.' });
+        return;
+      }
+      const rawSubject = String(req.body?.subject || '').trim().slice(0, 200);
+      const rawComments = String(req.body?.comments ?? req.body?.description ?? '').trim().slice(0, 2000);
+      if (!rawSubject || !rawComments) {
+        res.status(400).json({ code: 'INVALID_FEEDBACK', message: 'Feedback subject and comments are required.' });
+        return;
+      }
+      const rawCategory = String(req.body?.category || 'Other').trim();
+      const category = (ALLOWED_FEEDBACK_CATEGORIES.has(rawCategory) ? rawCategory : 'Other') as
+        | 'Billing'
+        | 'Clinical Care'
+        | 'Waiting Time'
+        | 'Housekeeping'
+        | 'Staff Behaviour'
+        | 'Food/Dietary'
+        | 'Other';
+      const numericRating = Number(req.body?.rating);
+      const patientRating = Number.isFinite(numericRating)
+        ? Math.min(5, Math.max(1, Math.round(numericRating)))
+        : 5;
+
+      const requestedId = String(req.body?.id || '').trim();
+      const safeId = requestedId && SAFE_TICKET_ID_RE.test(requestedId) ? requestedId : undefined;
+      const requestedTicketNumber = String(req.body?.ticketNumber || '').trim().toUpperCase();
+      const validRequestedNumber =
+        requestedTicketNumber && TICKET_NUMBER_RE.test(requestedTicketNumber) ? requestedTicketNumber : undefined;
+
+      serverDb.grievanceTickets = serverDb.grievanceTickets || [];
+      const existing = serverDb.grievanceTickets.find(
+        (t) =>
+          t.deletedAt === null &&
+          ((safeId && t.id === safeId) ||
+            (validRequestedNumber && String(t.ticketNumber || '').trim().toUpperCase() === validRequestedNumber))
+      );
+      if (existing) {
+        if (existing.tenantId === claims.tenantId && existing.patientId && ctx.allowedPatientIds.has(existing.patientId)) {
+          res.status(200).json({ ok: true, ticket: existing, deduplicated: true });
+          return;
+        }
+        res.status(409).json({ code: 'TICKET_CONFLICT', message: 'Ticket identifier is already in use.' });
+        return;
+      }
+
+      const rawCreatedAt = String(req.body?.createdAt || '').trim();
+      const parsedCreated = rawCreatedAt ? Date.parse(rawCreatedAt) : NaN;
+      const ts = !Number.isNaN(parsedCreated) && parsedCreated <= Date.now() + 300_000
+        ? new Date(parsedCreated).toISOString()
+        : new Date().toISOString();
+      const ticketNumber = allocateServerGrievanceNumber(
+        targetPat.tenantId,
+        targetPat.hospitalId,
+        targetPat.branchId,
+        claims.sub,
+        validRequestedNumber
+      );
+      const owner = pickHospitalGrievanceOwner(targetPat.tenantId, targetPat.hospitalId, targetPat.branchId);
+      const slaHours = 48;
+      const tkt: NonNullable<typeof serverDb.grievanceTickets>[number] = {
+        id: safeId || `grv-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`,
+        tenantId: targetPat.tenantId,
+        hospitalId: targetPat.hospitalId,
+        branchId: targetPat.branchId,
+        ticketNumber,
+        patientId: targetPat.id,
+        complainantName: targetPat.fullName,
+        mobile: targetPat.mobile || '',
+        category,
+        severity: 'low',
+        subject: rawSubject,
+        description: rawComments,
+        ownerId: owner.id,
+        ownerName: owner.fullName,
+        status: 'open',
+        slaHours,
+        slaDeadlineAt: new Date(Date.parse(ts) + slaHours * 3600000).toISOString(),
+        escalationLevel: 0,
+        patientAcknowledged: false,
+        patientRating,
+        patientFeedbackComment: rawComments,
+        createdAt: ts,
+        createdBy: claims.sub,
+        updatedAt: ts,
+        updatedBy: claims.sub,
+        version: 1,
+        deletedAt: null,
+      };
+      serverDb.grievanceTickets.unshift(tkt);
+      appendServerAudit(
+        {
+          userId: claims.sub,
+          userName: targetPat.fullName,
+          actorRole: 'patient',
+          tenantId: targetPat.tenantId,
+          hospitalId: targetPat.hospitalId,
+          branchId: targetPat.branchId,
+        },
+        'create',
+        'grievance',
+        tkt.id,
+        `Patient submitted feedback ${tkt.ticketNumber} (${tkt.category}, ${patientRating}/5)`
+      );
+      persistServerState('patient-feedback-create', new Set([targetPat.tenantId]), false);
+      res.status(201).json({ ok: true, ticket: tkt, deduplicated: false });
+    });
+
+    app.post('/api/v1/patient-portal/feedback/reconcile', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const ctx = getAuthorizedPortalPatients(claims);
+      if (!ctx.ok) {
+        res.status(ctx.status).json({ code: 'FORBIDDEN', message: ctx.message });
+        return;
+      }
+      const incomingRaw = Array.isArray(req.body?.tickets) ? req.body.tickets.slice(0, 50) : [];
+      serverDb.grievanceTickets = serverDb.grievanceTickets || [];
+      let migratedCount = 0;
+      let skippedCount = 0;
+      const nowIso = new Date().toISOString();
+
+      for (const item of incomingRaw) {
+        if (!item || typeof item !== 'object') {
+          skippedCount += 1;
+          continue;
+        }
+        const rec = item as Record<string, unknown>;
+        const recPatientId = String(rec.patientId || '').trim();
+        const targetPat = ctx.allowedPatients.find((p) => p.id === recPatientId);
+        if (!targetPat) {
+          skippedCount += 1;
+          continue;
+        }
+        const rawSubject = String(rec.subject || '').trim().slice(0, 200);
+        const rawComments = String(rec.description ?? rec.patientFeedbackComment ?? rec.comments ?? '').trim().slice(0, 2000);
+        if (!rawSubject || !rawComments) {
+          skippedCount += 1;
+          continue;
+        }
+        const rawId = String(rec.id || '').trim();
+        const safeId = rawId && SAFE_TICKET_ID_RE.test(rawId) ? rawId : undefined;
+        const rawTicketNo = String(rec.ticketNumber || '').trim().toUpperCase();
+        const validTicketNo = rawTicketNo && TICKET_NUMBER_RE.test(rawTicketNo) ? rawTicketNo : undefined;
+        if (!validTicketNo && !safeId) {
+          skippedCount += 1;
+          continue;
+        }
+        // Strictly deduplicate across all non-deleted & existing server tickets
+        const alreadyExists = serverDb.grievanceTickets.some(
+          (t) =>
+            (safeId && t.id === safeId) ||
+            (validTicketNo && String(t.ticketNumber || '').trim().toUpperCase() === validTicketNo)
+        );
+        if (alreadyExists) {
+          skippedCount += 1;
+          continue;
+        }
+        const rawCat = String(rec.category || 'Other').trim();
+        const category = (ALLOWED_FEEDBACK_CATEGORIES.has(rawCat) ? rawCat : 'Other') as
+          | 'Billing'
+          | 'Clinical Care'
+          | 'Waiting Time'
+          | 'Housekeeping'
+          | 'Staff Behaviour'
+          | 'Food/Dietary'
+          | 'Other';
+        const numericRating = Number(rec.patientRating ?? rec.rating);
+        const patientRating = Number.isFinite(numericRating)
+          ? Math.min(5, Math.max(1, Math.round(numericRating)))
+          : 5;
+        const rawCreated = String(rec.createdAt || '').trim();
+        const parsedCreated = rawCreated ? Date.parse(rawCreated) : NaN;
+        const createdAt = !Number.isNaN(parsedCreated) && parsedCreated <= Date.now() + 300_000
+          ? new Date(parsedCreated).toISOString()
+          : nowIso;
+        const ticketNumber = allocateServerGrievanceNumber(
+          targetPat.tenantId,
+          targetPat.hospitalId,
+          targetPat.branchId,
+          claims.sub,
+          validTicketNo
+        );
+        const owner = pickHospitalGrievanceOwner(targetPat.tenantId, targetPat.hospitalId, targetPat.branchId);
+        const slaHours = 48;
+        const tkt: NonNullable<typeof serverDb.grievanceTickets>[number] = {
+          id: safeId || `grv-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`,
+          tenantId: targetPat.tenantId,
+          hospitalId: targetPat.hospitalId,
+          branchId: targetPat.branchId,
+          ticketNumber,
+          patientId: targetPat.id,
+          complainantName: targetPat.fullName,
+          mobile: targetPat.mobile || '',
+          category,
+          severity: 'low',
+          subject: rawSubject,
+          description: rawComments,
+          ownerId: owner.id,
+          ownerName: owner.fullName,
+          status: 'open',
+          slaHours,
+          slaDeadlineAt: new Date(Date.parse(createdAt) + slaHours * 3600000).toISOString(),
+          escalationLevel: 0,
+          patientAcknowledged: false,
+          patientRating,
+          patientFeedbackComment: rawComments,
+          createdAt,
+          createdBy: claims.sub,
+          updatedAt: nowIso,
+          updatedBy: claims.sub,
+          version: 1,
+          deletedAt: null,
+        };
+        serverDb.grievanceTickets.unshift(tkt);
+        appendServerAudit(
+          {
+            userId: claims.sub,
+            userName: targetPat.fullName,
+            actorRole: 'patient',
+            tenantId: targetPat.tenantId,
+            hospitalId: targetPat.hospitalId,
+            branchId: targetPat.branchId,
+          },
+          'create',
+          'grievance',
+          tkt.id,
+          `Reconciled local-only patient feedback ${tkt.ticketNumber} into central grievance desk`
+        );
+        migratedCount += 1;
+      }
+
+      if (migratedCount > 0) {
+        persistServerState('patient-feedback-reconcile', new Set([claims.tenantId]), false);
+      }
+      const tickets = listPortalTicketsForSet(claims.tenantId, ctx.allowedPatientIds);
+      res.json({ ok: true, migratedCount, skippedCount, tickets });
+    });
+
+    app.post('/api/v1/patient-portal/feedback/:ticketId/acknowledge', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const ctx = getAuthorizedPortalPatients(claims);
+      if (!ctx.ok) {
+        res.status(ctx.status).json({ code: 'FORBIDDEN', message: ctx.message });
+        return;
+      }
+      const ticketId = String(req.params.ticketId || '').trim();
+      const ticket = (serverDb.grievanceTickets || []).find(
+        (t) => t.id === ticketId && t.tenantId === claims.tenantId && t.deletedAt === null
+      );
+      if (!ticket) {
+        res.status(404).json({ code: 'NOT_FOUND', message: 'Feedback ticket not found.' });
+        return;
+      }
+      if (!ticket.patientId || !ctx.allowedPatientIds.has(ticket.patientId)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'You can only acknowledge your own feedback tickets.' });
+        return;
+      }
+      if (ticket.status !== 'resolved') {
+        res.status(409).json({
+          code: 'INVALID_STATUS',
+          message: 'Only resolved feedback tickets can be acknowledged.',
+        });
+        return;
+      }
+      const ts = new Date().toISOString();
+      const rawRating = Number(req.body?.rating);
+      if (Number.isFinite(rawRating)) {
+        ticket.patientRating = Math.min(5, Math.max(1, Math.round(rawRating)));
+      }
+      const rawComment = typeof req.body?.comment === 'string' ? req.body.comment.trim().slice(0, 1000) : '';
+      if (rawComment) {
+        ticket.patientFeedbackComment = rawComment;
+      }
+      ticket.status = 'acknowledged';
+      ticket.patientAcknowledged = true;
+      ticket.patientAcknowledgedAt = ts;
+      ticket.updatedAt = ts;
+      ticket.updatedBy = claims.sub;
+      ticket.version = (ticket.version || 1) + 1;
+      appendServerAudit(
+        {
+          userId: claims.sub,
+          userName: ticket.complainantName,
+          actorRole: 'patient',
+          tenantId: ticket.tenantId,
+          hospitalId: ticket.hospitalId,
+          branchId: ticket.branchId,
+        },
+        'update',
+        'grievance',
+        ticket.id,
+        `Patient acknowledged resolution of ${ticket.ticketNumber}`
+      );
+      persistServerState('patient-feedback-ack', new Set([ticket.tenantId]), false);
+      res.json({ ok: true, ticket });
     });
 
     app.post('/api/v1/integrations/google/create-meet', async (req, res) => {

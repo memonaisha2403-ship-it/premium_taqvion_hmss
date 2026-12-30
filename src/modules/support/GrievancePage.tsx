@@ -1,18 +1,29 @@
-import { useState } from 'react';
-import { Clock, MessageSquareWarning, Plus, ThumbsUp } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Clock, Eye, MessageSquareWarning, Plus, RefreshCw, ThumbsUp } from 'lucide-react';
 import { api, getDb } from '../../api';
+import { flushSyncNow, pullServerSnapshot, subscribeCloudSync } from '../../api/cloudSync';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import type { GrievanceCategory, GrievanceTicket } from '../../types/support';
+import { formatISTDateTime } from '../../utils/format';
 import { Button, Input, Modal, Select, StatusChip } from '../../components/ui';
+
+type GrievanceTicketRow = GrievanceTicket & {
+  patientUhid?: string;
+  isSlaBreached: boolean;
+  remainingMinutes: number;
+};
 
 export function GrievancePage() {
   const { session, can } = useAuthStore();
   const pushToast = useToastStore((s) => s.push);
   const [tick, setTick] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
+  const [detailTarget, setDetailTarget] = useState<GrievanceTicketRow | null>(null);
   const [resolveTarget, setResolveTarget] = useState<GrievanceTicket | null>(null);
   const [ackTarget, setAckTarget] = useState<GrievanceTicket | null>(null);
+  const lastRemoteTickRef = useRef<number>(0);
 
   const [complainant, setComplainant] = useState('');
   const [mobile, setMobile] = useState('');
@@ -26,14 +37,50 @@ export function GrievancePage() {
   const [rating, setRating] = useState('5');
   const [ackComment, setAckComment] = useState('');
 
+  useEffect(() => {
+    if (!session) return;
+    let active = true;
+    const unsubscribe = subscribeCloudSync((status) => {
+      if (!active) return;
+      if (status.remoteSyncTick !== lastRemoteTickRef.current) {
+        lastRemoteTickRef.current = status.remoteSyncTick;
+        setTick((n) => n + 1);
+      }
+    });
+    if (session.sessionToken && !session.isDemoAccess) {
+      void pullServerSnapshot(false).then((updated) => {
+        if (active && updated) setTick((n) => n + 1);
+      });
+    }
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [session?.userId, session?.tenantId, session?.hospitalId, session?.sessionToken, session?.isDemoAccess]);
+
   if (!session) return null;
   const db = getDb();
   const ws = api.grievance.getWorkspace(session);
   const staff = db.users.filter((u) => u.tenantId === session.tenantId && u.isActive && u.deletedAt === null);
 
+  const handleManualRefresh = async () => {
+    setRefreshing(true);
+    try {
+      if (session.sessionToken && !session.isDemoAccess) {
+        await pullServerSnapshot(false);
+      }
+      setTick((n) => n + 1);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
   const runAction = (fn: () => void, title: string) => {
     try {
       fn();
+      if (session.sessionToken && !session.isDemoAccess) {
+        void flushSyncNow();
+      }
       pushToast({ variant: 'success', title });
       setTick((n) => n + 1);
     } catch (err) {
@@ -54,6 +101,14 @@ export function GrievancePage() {
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
+          <Button
+            variant="outline"
+            isLoading={refreshing}
+            leftIcon={<RefreshCw className="h-4 w-4" />}
+            onClick={() => void handleManualRefresh()}
+          >
+            Refresh
+          </Button>
           {can('grievance.update') && (
             <Button
               variant="outline"
@@ -98,13 +153,25 @@ export function GrievancePage() {
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
+            {ws.tickets.length === 0 && (
+              <tr>
+                <td colSpan={6} className="p-8 text-center text-slate-500">
+                  No grievances or patient feedback tickets found for this hospital yet.
+                </td>
+              </tr>
+            )}
             {ws.tickets.map((t) => (
-              <tr key={t.id} className={t.isSlaBreached ? 'bg-red-50/50' : ''}>
+              <tr
+                key={t.id}
+                onClick={() => setDetailTarget(t)}
+                className={`cursor-pointer transition-colors hover:bg-slate-50 ${t.isSlaBreached ? 'bg-red-50/50 hover:bg-red-50/80' : ''}`}
+              >
                 <td className="p-3 font-mono font-semibold text-[#020B2D]">{t.ticketNumber}</td>
                 <td className="p-3">
                   <div className="font-medium text-[#020B2D]">{t.subject}</div>
                   <div className="text-[11px] text-slate-500">
-                    {t.complainantName} ({t.mobile}) · {t.category} ({t.severity})
+                    {t.complainantName}
+                    {t.patientUhid ? ` (${t.patientUhid})` : ''} · {t.mobile} · {t.category} ({t.severity})
                   </div>
                 </td>
                 <td className="p-3">{t.ownerName}</td>
@@ -123,13 +190,25 @@ export function GrievancePage() {
                     label={t.status}
                   />
                   {t.resolutionNote && <div className="text-[11px] text-slate-600">{t.resolutionNote}</div>}
-                  {t.patientAcknowledged && (
+                  {t.patientAcknowledged ? (
                     <div className="text-[11px] text-emerald-700 font-semibold">
-                      Patient Ack: {t.patientRating}/5 ★
+                      Patient Ack: {t.patientRating ?? 5}/5 ★
                     </div>
-                  )}
+                  ) : typeof t.patientRating === 'number' ? (
+                    <div className="text-[11px] text-amber-700 font-semibold">
+                      Rating: {t.patientRating}/5 ★
+                    </div>
+                  ) : null}
                 </td>
-                <td className="p-3 text-right space-x-1.5">
+                <td className="p-3 text-right whitespace-nowrap space-x-1.5" onClick={(e) => e.stopPropagation()}>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    leftIcon={<Eye className="h-3.5 w-3.5" />}
+                    onClick={() => setDetailTarget(t)}
+                  >
+                    View
+                  </Button>
                   {can('grievance.update') && t.status !== 'resolved' && t.status !== 'acknowledged' && (
                     <Button size="sm" variant="primary" onClick={() => setResolveTarget(t)}>
                       Resolve
@@ -151,6 +230,137 @@ export function GrievancePage() {
           </tbody>
         </table>
       </div>
+
+      <Modal
+        open={Boolean(detailTarget)}
+        onClose={() => setDetailTarget(null)}
+        title={detailTarget ? `${detailTarget.ticketNumber} — Feedback & Grievance Details` : 'Ticket Details'}
+        maxWidthClass="max-w-xl"
+        footer={
+          detailTarget ? (
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button variant="outline" onClick={() => setDetailTarget(null)}>Close</Button>
+              {can('grievance.update') && detailTarget.status !== 'resolved' && detailTarget.status !== 'acknowledged' && (
+                <Button
+                  variant="primary"
+                  onClick={() => {
+                    setResolveTarget(detailTarget);
+                    setDetailTarget(null);
+                  }}
+                >
+                  Resolve Ticket
+                </Button>
+              )}
+              {can('grievance.update') && detailTarget.status === 'resolved' && !detailTarget.patientAcknowledged && (
+                <Button
+                  variant="outline"
+                  leftIcon={<ThumbsUp className="h-3.5 w-3.5" />}
+                  onClick={() => {
+                    setAckTarget(detailTarget);
+                    setDetailTarget(null);
+                  }}
+                >
+                  Patient Ack
+                </Button>
+              )}
+            </div>
+          ) : undefined
+        }
+      >
+        {detailTarget && (
+          <div className="space-y-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+              <div>
+                <div className="font-mono text-sm font-bold text-[#020B2D]">{detailTarget.ticketNumber}</div>
+                <div className="text-[11px] text-slate-500">Submitted {formatISTDateTime(detailTarget.createdAt)}</div>
+              </div>
+              <StatusChip
+                tone={
+                  detailTarget.status === 'acknowledged' || detailTarget.status === 'resolved'
+                    ? 'green'
+                    : detailTarget.status === 'escalated' || detailTarget.isSlaBreached
+                      ? 'red'
+                      : 'amber'
+                }
+                label={detailTarget.status}
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg bg-slate-50 border border-slate-200 p-3">
+              <div>
+                <div className="text-[11px] text-slate-500">Patient Name</div>
+                <div className="font-semibold text-[#020B2D]">{detailTarget.complainantName}</div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-500">Patient ID (UHID)</div>
+                <div className="font-mono font-semibold text-[#020B2D]">{detailTarget.patientUhid || detailTarget.patientId || '—'}</div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-500">Mobile</div>
+                <div className="font-medium text-slate-800">{detailTarget.mobile || '—'}</div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-500">Feedback Category</div>
+                <div className="font-medium text-slate-800">{detailTarget.category} ({detailTarget.severity})</div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-500">Star Rating</div>
+                <div className="font-semibold text-amber-600">
+                  {typeof detailTarget.patientRating === 'number' ? `${detailTarget.patientRating}/5 ★` : 'Not rated'}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-500">Assigned Owner &amp; SLA</div>
+                <div className="font-medium text-slate-800">{detailTarget.ownerName} ({detailTarget.slaHours}h SLA)</div>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide">Subject</div>
+              <div className="font-semibold text-sm text-[#020B2D]">{detailTarget.subject}</div>
+            </div>
+
+            <div className="space-y-1">
+              <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide">Comments</div>
+              <div className="rounded-lg border border-slate-200 bg-white p-3 text-slate-800 whitespace-pre-wrap">
+                {detailTarget.description || detailTarget.patientFeedbackComment || '—'}
+              </div>
+            </div>
+
+            {detailTarget.escalationReason && (
+              <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-red-800">
+                <div className="font-semibold">Escalation Note (Level {detailTarget.escalationLevel})</div>
+                <div className="mt-0.5">{detailTarget.escalationReason}</div>
+              </div>
+            )}
+
+            <div className="space-y-1">
+              <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide">Resolution Notes</div>
+              {detailTarget.resolutionNote ? (
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-emerald-900 space-y-1">
+                  <div className="whitespace-pre-wrap">{detailTarget.resolutionNote}</div>
+                  <div className="text-[11px] text-emerald-700">
+                    Resolved by {detailTarget.resolvedByName || 'Hospital Staff'}
+                    {detailTarget.resolvedAt ? ` · ${formatISTDateTime(detailTarget.resolvedAt)}` : ''}
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-lg border border-dashed border-slate-300 p-3 text-slate-500">
+                  No resolution notes added yet.
+                </div>
+              )}
+            </div>
+
+            {detailTarget.patientAcknowledged && (
+              <div className="text-[11px] text-emerald-700 font-semibold">
+                Patient acknowledged resolution
+                {detailTarget.patientAcknowledgedAt ? ` on ${formatISTDateTime(detailTarget.patientAcknowledgedAt)}` : ''}
+                {typeof detailTarget.patientRating === 'number' ? ` · ${detailTarget.patientRating}/5 ★` : ''}
+              </div>
+            )}
+          </div>
+        )}
+      </Modal>
 
       <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Log Grievance / Feedback">
         <div className="space-y-3">

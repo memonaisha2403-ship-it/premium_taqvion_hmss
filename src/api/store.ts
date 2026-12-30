@@ -589,6 +589,26 @@ export function normalizeDbShape(db: HmsDatabase): HmsDatabase {
     }
   }
 
+  // Ensure existing hospital_owner system roles include Central Store management permissions
+  const requiredOwnerStorePerms = ['store.view', 'store.create', 'store.update', 'store.approve', 'store.export'] as const;
+  for (const r of db.roles) {
+    if (!r || typeof r !== 'object' || r.code !== 'hospital_owner' || !r.isSystem || r.deletedAt !== null) continue;
+    if (!Array.isArray(r.permissions)) continue;
+    for (const perm of requiredOwnerStorePerms) {
+      if (!r.permissions.includes(perm)) {
+        r.permissions.push(perm);
+      }
+    }
+  }
+
+  // Default existing store items without explicit isActive flag to active (no fake stock created)
+  for (const s of db.storeItems) {
+    if (!s || typeof s !== 'object') continue;
+    if (typeof s.isActive !== 'boolean') {
+      s.isActive = true;
+    }
+  }
+
   return db;
 }
 

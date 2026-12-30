@@ -1,8 +1,8 @@
 // server-api.ts
 import "dotenv/config";
-import crypto4 from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
+import crypto6 from "node:crypto";
+import fs2 from "node:fs";
+import path2 from "node:path";
 import express from "express";
 
 // server/pgStore.ts
@@ -63,11 +63,12 @@ async function getPgMetaRevision() {
   const res = await getPool().query(
     `SELECT key, (value->>'revision')::int AS revision, updated_at::text AS updated_at
      FROM taqvion_hms_kv
-     WHERE key IN ('meta', 'creds')`
+     WHERE key IN ('meta', 'creds', 'demo_access')`
   );
   if (res.rows.length === 0) return null;
   let revision = 0;
   let credsUpdatedAt = null;
+  let demoAccessUpdatedAt = null;
   for (const row of res.rows) {
     if (row.key === "meta" && typeof row.revision === "number") {
       revision = row.revision;
@@ -75,14 +76,17 @@ async function getPgMetaRevision() {
     if (row.key === "creds") {
       credsUpdatedAt = row.updated_at;
     }
+    if (row.key === "demo_access") {
+      demoAccessUpdatedAt = row.updated_at;
+    }
   }
-  return { revision, credsUpdatedAt };
+  return { revision, credsUpdatedAt, demoAccessUpdatedAt };
 }
 async function loadPgBundle() {
   if (!isPgEnabled()) return null;
   await ensureSchema();
   const res = await getPool().query(
-    `SELECT key, value FROM taqvion_hms_kv WHERE key IN ('db', 'creds', 'meta', 'integrations', 'otp_state')`
+    `SELECT key, value FROM taqvion_hms_kv WHERE key IN ('db', 'creds', 'meta', 'integrations', 'otp_state', 'demo_access')`
   );
   if (res.rows.length === 0) return null;
   let db = null;
@@ -90,6 +94,7 @@ async function loadPgBundle() {
   let meta = {};
   let integrations = {};
   let otp_state = {};
+  let demo_access;
   for (const row of res.rows) {
     if (row.key === "db") db = row.value;
     if (row.key === "creds" && row.value && typeof row.value === "object") {
@@ -104,9 +109,12 @@ async function loadPgBundle() {
     if (row.key === "otp_state" && row.value && typeof row.value === "object") {
       otp_state = row.value;
     }
+    if (row.key === "demo_access" && row.value && typeof row.value === "object") {
+      demo_access = row.value;
+    }
   }
   if (!db) return null;
-  return { db, creds, meta, integrations, otp_state };
+  return { db, creds, meta, integrations, otp_state, demo_access };
 }
 async function loadOrCreatePgSecret(key, generatedValue) {
   if (!isPgEnabled()) return generatedValue;
@@ -149,7 +157,7 @@ async function savePgEntries(entries) {
 }
 
 // server/smsOtp.ts
-import crypto from "node:crypto";
+import crypto2 from "node:crypto";
 var MAX_STORED_CHALLENGES = 1e3;
 var ALLOWED_LOG_META_KEYS = /* @__PURE__ */ new Set([
   "provider",
@@ -260,18 +268,18 @@ function normalizeIndianMobile(raw) {
   };
 }
 function generateSecureOtp() {
-  return String(crypto.randomInt(1e5, 1e6));
+  return String(crypto2.randomInt(1e5, 1e6));
 }
 function hashOtpValue(challengeId, mobileE164, otpCode, secret) {
-  return crypto.createHmac("sha256", secret).update(`${challengeId}:${mobileE164}:${otpCode}`).digest("hex");
+  return crypto2.createHmac("sha256", secret).update(`${challengeId}:${mobileE164}:${otpCode}`).digest("hex");
 }
 function hashIdentifier(value, secret) {
-  return crypto.createHmac("sha256", secret).update(`id:${value}`).digest("hex").slice(0, 32);
+  return crypto2.createHmac("sha256", secret).update(`id:${value}`).digest("hex").slice(0, 32);
 }
 function timingSafeEqualHex(a, b) {
   if (!a || !b || a.length !== b.length) return false;
   try {
-    return crypto.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+    return crypto2.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
   } catch {
     return false;
   }
@@ -279,7 +287,7 @@ function timingSafeEqualHex(a, b) {
 function verifyWebhookSignature(rawBody, headerSig, secret) {
   if (!secret || !headerSig) return false;
   const cleanSig = headerSig.replace(/^sha256=/i, "").trim();
-  const expected = crypto.createHmac("sha256", secret).update(rawBody).digest("hex");
+  const expected = crypto2.createHmac("sha256", secret).update(rawBody).digest("hex");
   return timingSafeEqualHex(cleanSig, expected);
 }
 var customLogSink = null;
@@ -602,7 +610,7 @@ var DevelopmentMockProvider = class {
     return {
       accepted: true,
       provider: this.name,
-      providerRequestId: `mock-${crypto.randomUUID().slice(0, 8)}`,
+      providerRequestId: `mock-${crypto2.randomUUID().slice(0, 8)}`,
       deliveryStatus: "accepted_by_provider"
     };
   }
@@ -673,7 +681,7 @@ function checkAndRecordRateLimit(map, key, windowSeconds, maxRequests, nowMs = D
 }
 
 // server/whatsappOtp.ts
-import crypto2 from "node:crypto";
+import crypto3 from "node:crypto";
 var WHATSAPP_OTP_MESSAGES = {
   unavailable: "WhatsApp verification service is currently unavailable. Please contact the hospital.",
   invalidMobile: "Please enter a valid 10-digit Indian mobile number.",
@@ -914,7 +922,7 @@ var MSG91WhatsAppProvider = class {
       return {
         accepted: true,
         provider: this.name,
-        providerRequestId: json.data?.request_id || json.request_id || `msg91wa-${crypto2.randomUUID().slice(0, 8)}`,
+        providerRequestId: json.data?.request_id || json.request_id || `msg91wa-${crypto3.randomUUID().slice(0, 8)}`,
         deliveryStatus: "accepted_by_provider"
       };
     } catch (err) {
@@ -947,7 +955,7 @@ var DevelopmentMockWhatsAppProvider = class {
         safeMessage: "Mock WhatsApp provider is disabled in production."
       };
     }
-    const requestId = `wamock-${crypto2.randomUUID().slice(0, 8)}`;
+    const requestId = `wamock-${crypto3.randomUUID().slice(0, 8)}`;
     if (this.sink) {
       this.sink({ mobileE164: params.mobileE164, otpCode: params.otpCode, requestId });
     }
@@ -984,11 +992,11 @@ function createWhatsAppOtpProvider(config, hospitalOverride) {
 function verifyMetaWebhookSignature(rawBody, headerSignature, appSecret) {
   if (!headerSignature || !appSecret) return false;
   const cleaned = headerSignature.trim().toLowerCase();
-  const expected = `sha256=${crypto2.createHmac("sha256", appSecret).update(rawBody, "utf8").digest("hex")}`;
+  const expected = `sha256=${crypto3.createHmac("sha256", appSecret).update(rawBody, "utf8").digest("hex")}`;
   const a = Buffer.from(cleaned, "utf8");
   const b = Buffer.from(expected, "utf8");
   if (a.length !== b.length) return false;
-  return crypto2.timingSafeEqual(a, b);
+  return crypto3.timingSafeEqual(a, b);
 }
 function mapWhatsAppDeliveryToOtpStatus(raw) {
   const s = raw.trim().toLowerCase();
@@ -999,7 +1007,7 @@ function mapWhatsAppDeliveryToOtpStatus(raw) {
 }
 
 // server/videoProviders.ts
-import crypto3 from "node:crypto";
+import crypto4 from "node:crypto";
 
 // src/utils/googleMeetValidation.ts
 var GOOGLE_MEET_CODE_PATH_RE = /^\/([a-z]{3}-[a-z]{4}-[a-z]{3})\/?$/i;
@@ -1088,12 +1096,12 @@ var DEFAULT_ALLOWED_MANUAL_HOSTS = [
   "daily.co"
 ];
 function getEncryptionKey(serverSecret) {
-  return crypto3.createHash("sha256").update(`taqvion-meeting-enc:${serverSecret}`).digest();
+  return crypto4.createHash("sha256").update(`taqvion-meeting-enc:${serverSecret}`).digest();
 }
 function encryptMeetingUrl(url, serverSecret) {
-  const iv = crypto3.randomBytes(12);
+  const iv = crypto4.randomBytes(12);
   const key = getEncryptionKey(serverSecret);
-  const cipher = crypto3.createCipheriv("aes-256-gcm", key, iv);
+  const cipher = crypto4.createCipheriv("aes-256-gcm", key, iv);
   const encrypted = Buffer.concat([cipher.update(url, "utf8"), cipher.final()]);
   const authTag = cipher.getAuthTag();
   return `${iv.toString("base64url")}.${authTag.toString("base64url")}.${encrypted.toString("base64url")}`;
@@ -1104,7 +1112,7 @@ function decryptMeetingUrl(cipherText, serverSecret) {
     if (parts.length !== 3) return null;
     const [ivB64, tagB64, dataB64] = parts;
     const key = getEncryptionKey(serverSecret);
-    const decipher = crypto3.createDecipheriv("aes-256-gcm", key, Buffer.from(ivB64, "base64url"));
+    const decipher = crypto4.createDecipheriv("aes-256-gcm", key, Buffer.from(ivB64, "base64url"));
     decipher.setAuthTag(Buffer.from(tagB64, "base64url"));
     const decrypted = Buffer.concat([
       decipher.update(Buffer.from(dataB64, "base64url")),
@@ -1116,10 +1124,10 @@ function decryptMeetingUrl(cipherText, serverSecret) {
   }
 }
 function generateOpaqueConsultToken() {
-  return crypto3.randomBytes(24).toString("base64url");
+  return crypto4.randomBytes(24).toString("base64url");
 }
 function hashMeetingUrlForUniqueness(normalizedUrl, serverSecret) {
-  return crypto3.createHmac("sha256", `taqvion-url-uniq:${serverSecret}`).update(normalizedUrl.trim().toLowerCase(), "utf8").digest("hex");
+  return crypto4.createHmac("sha256", `taqvion-url-uniq:${serverSecret}`).update(normalizedUrl.trim().toLowerCase(), "utf8").digest("hex");
 }
 function normalizeJitsiBaseUrl(raw) {
   const value = (raw || process.env.JITSI_BASE_URL || "https://meet.jit.si").trim().replace(/\/+$/, "");
@@ -1172,7 +1180,7 @@ function createJitsiMeeting(ctx, baseUrl) {
   const origin = normalizeJitsiBaseUrl(baseUrl);
   const rawAppt = (ctx.appointmentId || ctx.teleconsultId || "VISIT").toUpperCase();
   const cleanAppt = rawAppt.replace(/[^A-Z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 20) || "VISIT";
-  const secureRandom = crypto3.randomBytes(8).toString("hex").toUpperCase();
+  const secureRandom = crypto4.randomBytes(8).toString("hex").toUpperCase();
   const opaqueRoomId = `HMS-TELE-${cleanAppt}-${secureRandom}`;
   const roomUrl = `${origin}/${opaqueRoomId}#config.prejoinPageEnabled=true&config.startWithAudioMuted=false&config.startWithVideoMuted=false&config.disableDeepLinking=true&config.localRecording.disable=true&config.fileRecordingsEnabled=false&config.liveStreamingEnabled=false`;
   return {
@@ -1231,7 +1239,7 @@ async function createGoogleMeetEvent(ctx, creds) {
   const startMs = new Date(ctx.startIso).getTime();
   const validStart = Number.isNaN(startMs) ? /* @__PURE__ */ new Date() : new Date(startMs);
   const validEnd = new Date(validStart.getTime() + Math.max(5, Math.min(180, ctx.durationMinutes || 20)) * 6e4);
-  const requestId = `hms-${ctx.teleconsultId || crypto3.randomUUID()}-${Date.now()}`;
+  const requestId = `hms-${ctx.teleconsultId || crypto4.randomUUID()}-${Date.now()}`;
   try {
     const gResp = await fetch(
       `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?conferenceDataVersion=1`,
@@ -1328,6 +1336,1386 @@ async function cancelGoogleMeetEvent(calendarEventId, creds) {
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : "Network error cancelling event." };
   }
+}
+
+// server/demoAccess.ts
+import crypto5 from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+// src/data/demoPanels.ts
+var DEMO_TENANT_ID = "ten-arogya";
+var DEMO_HOSPITAL_ID = "hosp-arogya-1";
+var DEMO_BRANCH_ID = "br-ahm";
+var DEMO_PUBLIC_LOGIN_URL = "https://tacvnhms.site/demo-login";
+var DEMO_PANEL_CATALOG = [
+  {
+    id: "hospital_owner",
+    label: "Hospital Owner",
+    shortLabel: "Owner",
+    description: "Executive revenue KPIs, occupancy, multi-branch analytics, and operations overview.",
+    category: "Management",
+    backingRoleCode: "hospital_owner",
+    backingUserId: "usr-arogya-owner",
+    defaultRoute: "/analytics/owner",
+    allowedRoutePrefixes: [
+      "/",
+      "/analytics/owner",
+      "/analytics/data-quality",
+      "/opd/reports",
+      "/billing",
+      "/insurance",
+      "/patients",
+      "/admin/organization",
+      "/governance/audit",
+      "/governance/break-glass",
+      "/ai-assistant",
+      "/ecosystem",
+      "/training"
+    ]
+  },
+  {
+    id: "hospital_admin",
+    label: "Hospital Admin",
+    shortLabel: "Admin",
+    description: "Departments, beds, tariffs, users/roles, branding, numbering, checklists & compliance.",
+    category: "Management",
+    backingRoleCode: "hospital_admin",
+    backingUserId: "usr-arogya-admin",
+    defaultRoute: "/admin/organization",
+    allowedRoutePrefixes: [
+      "/",
+      "/admin/organization",
+      "/admin/users-roles",
+      "/admin/services",
+      "/admin/numbering",
+      "/admin/branding",
+      "/admin/emr-templates",
+      "/admin/checklist",
+      "/patients",
+      "/opd/reports",
+      "/analytics/data-quality",
+      "/governance/compliance",
+      "/governance/audit",
+      "/governance/break-glass",
+      "/support/grievance",
+      "/ecosystem",
+      "/training"
+    ]
+  },
+  {
+    id: "doctor",
+    label: "Doctor",
+    shortLabel: "Doctor",
+    description: "OPD workbench, SOAP notes, e-prescriptions, results inbox, IPD rounds & telemedicine.",
+    category: "Clinical",
+    backingRoleCode: "doctor",
+    backingUserId: "usr-arogya-doc1",
+    defaultRoute: "/emr/home",
+    allowedRoutePrefixes: [
+      "/",
+      "/emr/home",
+      "/emr/encounter",
+      "/emr/results",
+      "/patients",
+      "/opd/appointments",
+      "/opd/schedules",
+      "/waiting-room",
+      "/telemedicine",
+      "/teleconsult/doctor",
+      "/ipd",
+      "/lis",
+      "/radiology",
+      "/ai-assistant",
+      "/ecosystem"
+    ]
+  },
+  {
+    id: "resident",
+    label: "Resident Doctor",
+    shortLabel: "Resident",
+    description: "Ward rounds, progress notes, draft orders, ER/ICU workflows & patient charts.",
+    category: "Clinical",
+    backingRoleCode: "resident",
+    backingUserId: "usr-arogya-resident",
+    defaultRoute: "/emr/home",
+    allowedRoutePrefixes: [
+      "/",
+      "/emr/home",
+      "/emr/encounter",
+      "/emr/results",
+      "/patients",
+      "/opd/appointments",
+      "/waiting-room",
+      "/ipd",
+      "/er",
+      "/icu",
+      "/ecosystem"
+    ]
+  },
+  {
+    id: "reception",
+    label: "Reception / OPD",
+    shortLabel: "Reception",
+    description: "Patient registration, UHID cards, OPD appointments, schedules & waiting-room board.",
+    category: "Operations",
+    backingRoleCode: "reception",
+    backingUserId: "usr-arogya-rec",
+    defaultRoute: "/opd/appointments",
+    allowedRoutePrefixes: [
+      "/",
+      "/patients",
+      "/opd/appointments",
+      "/opd/schedules",
+      "/waiting-room",
+      "/opd/waiting-board",
+      "/opd/reports",
+      "/billing",
+      "/telemedicine",
+      "/ecosystem"
+    ]
+  },
+  {
+    id: "patient_portal",
+    label: "Patient Portal",
+    shortLabel: "Patient",
+    description: "Self-service synthetic patient portal: released lab reports, Rx, appointments & bills.",
+    category: "Patient",
+    backingRoleCode: "patient_portal",
+    backingUserId: "usr-arogya-patient",
+    defaultRoute: "/portal",
+    allowedRoutePrefixes: ["/portal"]
+  },
+  {
+    id: "lab_tech",
+    label: "Laboratory (Technician)",
+    shortLabel: "Lab Tech",
+    description: "Specimen accessioning, barcodes, result entry, draft PDF preview & IQC tracking.",
+    category: "Diagnostics",
+    backingRoleCode: "lab_tech",
+    backingUserId: "usr-arogya-labtech",
+    defaultRoute: "/lis",
+    allowedRoutePrefixes: ["/", "/lis", "/patients", "/emr/results", "/ecosystem"]
+  },
+  {
+    id: "pathologist",
+    label: "Laboratory (Pathologist)",
+    shortLabel: "Pathologist",
+    description: "Dual-user validation, final report release, corrected report chain & PDF verification.",
+    category: "Diagnostics",
+    backingRoleCode: "pathologist",
+    backingUserId: "usr-arogya-path",
+    defaultRoute: "/lis",
+    allowedRoutePrefixes: ["/", "/lis", "/patients", "/emr/results", "/ecosystem"]
+  },
+  {
+    id: "pharmacy",
+    label: "Pharmacy",
+    shortLabel: "Pharmacy",
+    description: "FEFO batch dispensing, signed Rx fulfilment, near-expiry alerts & H1/narcotic register.",
+    category: "Operations",
+    backingRoleCode: "pharmacist",
+    backingUserId: "usr-arogya-pharm",
+    defaultRoute: "/pharmacy",
+    allowedRoutePrefixes: ["/", "/pharmacy", "/patients", "/ecosystem"]
+  },
+  {
+    id: "store",
+    label: "Central Store",
+    shortLabel: "Store",
+    description: "Indents, POs, GRN 3-way match, vendor ledger & stock adjustments.",
+    category: "Operations",
+    backingRoleCode: "store_manager",
+    backingUserId: "usr-arogya-store",
+    defaultRoute: "/store",
+    allowedRoutePrefixes: ["/", "/store", "/ecosystem"]
+  },
+  {
+    id: "billing",
+    label: "Billing & Revenue",
+    shortLabel: "Billing",
+    description: "OPD/IPD/Lab/Pharmacy bills, receipts, advances, credit notes & cashier closing.",
+    category: "Operations",
+    backingRoleCode: "billing",
+    backingUserId: "usr-arogya-billing",
+    defaultRoute: "/billing",
+    allowedRoutePrefixes: ["/", "/billing", "/patients", "/opd/reports", "/ecosystem"]
+  },
+  {
+    id: "tpa_desk",
+    label: "Insurance / TPA Desk",
+    shortLabel: "TPA Desk",
+    description: "Pre-authorisation, claims packages & insurer settlement reconciliation.",
+    category: "Operations",
+    backingRoleCode: "tpa_desk",
+    backingUserId: "usr-arogya-tpa",
+    defaultRoute: "/insurance",
+    allowedRoutePrefixes: ["/", "/insurance", "/billing", "/patients", "/ipd", "/ecosystem"]
+  },
+  {
+    id: "nursing",
+    label: "Nursing & IPD",
+    shortLabel: "Nursing",
+    description: "IPD admissions, bed board, MAR administration, vitals/IO, SBAR & discharge checklist.",
+    category: "Clinical",
+    backingRoleCode: "nurse",
+    backingUserId: "usr-arogya-nurse",
+    defaultRoute: "/ipd",
+    allowedRoutePrefixes: ["/", "/ipd", "/er", "/icu", "/patients", "/support/dietary", "/ecosystem"]
+  },
+  {
+    id: "diet_kitchen",
+    label: "Diet Kitchen",
+    shortLabel: "Dietary",
+    description: "Therapeutic diet orders, meal prep sheets, allergy alerts & kitchen dispatch.",
+    category: "Support",
+    backingRoleCode: "hospital_admin",
+    backingUserId: "usr-arogya-admin",
+    defaultRoute: "/support/dietary",
+    allowedRoutePrefixes: ["/", "/support/dietary", "/patients", "/ecosystem"],
+    extraPermissions: ["dietary.view", "dietary.create", "dietary.update", "dietary.print"]
+  },
+  {
+    id: "ot",
+    label: "OT (Operation Theatre)",
+    shortLabel: "OT",
+    description: "Surgical scheduling, theatre allocation, pre-op checklist & operative logs.",
+    category: "Clinical",
+    backingRoleCode: "hospital_admin",
+    backingUserId: "usr-arogya-admin",
+    defaultRoute: "/ot",
+    allowedRoutePrefixes: ["/", "/ot", "/patients", "/ipd", "/ecosystem"],
+    extraPermissions: ["ot.view", "ot.create", "ot.update", "ot.approve", "ot.print"]
+  },
+  {
+    id: "er_icu",
+    label: "ER & ICU",
+    shortLabel: "ER / ICU",
+    description: "Emergency triage, NEWS2 escalations, ICU flowsheet & critical care monitoring.",
+    category: "Clinical",
+    backingRoleCode: "nurse",
+    backingUserId: "usr-arogya-nurse",
+    defaultRoute: "/er",
+    allowedRoutePrefixes: ["/", "/er", "/icu", "/patients", "/ipd", "/ecosystem"],
+    extraPermissions: ["er.view", "er.create", "er.update", "icu.view", "icu.create", "icu.update"]
+  },
+  {
+    id: "radiology",
+    label: "Radiology",
+    shortLabel: "Radiology",
+    description: "Imaging worklist, modality scheduling, structured reporting & final report sign-off.",
+    category: "Diagnostics",
+    backingRoleCode: "hospital_admin",
+    backingUserId: "usr-arogya-admin",
+    defaultRoute: "/radiology",
+    allowedRoutePrefixes: ["/", "/radiology", "/patients", "/ecosystem"],
+    extraPermissions: ["radiology.view", "radiology.create", "radiology.update", "radiology.sign", "radiology.print"]
+  },
+  {
+    id: "blood_bank",
+    label: "Blood Bank",
+    shortLabel: "Blood Bank",
+    description: "Donor registry, blood component inventory, crossmatch & transfusion reactions.",
+    category: "Support",
+    backingRoleCode: "hospital_admin",
+    backingUserId: "usr-arogya-admin",
+    defaultRoute: "/support/blood-bank",
+    allowedRoutePrefixes: ["/", "/support/blood-bank", "/patients", "/ecosystem"],
+    extraPermissions: ["blood_bank.view", "blood_bank.create", "blood_bank.update", "blood_bank.approve"]
+  },
+  {
+    id: "cssd",
+    label: "CSSD",
+    shortLabel: "CSSD",
+    description: "Sterilisation cycles, instrument sets, biological indicators & batch recalls.",
+    category: "Support",
+    backingRoleCode: "hospital_admin",
+    backingUserId: "usr-arogya-admin",
+    defaultRoute: "/support/cssd",
+    allowedRoutePrefixes: ["/", "/support/cssd", "/ecosystem"],
+    extraPermissions: ["cssd.view", "cssd.create", "cssd.update", "cssd.approve"]
+  },
+  {
+    id: "housekeeping",
+    label: "Housekeeping & Linen",
+    shortLabel: "Housekeeping",
+    description: "Bed turnaround tasks, cleaning checklists, linen logs & BMW tracking.",
+    category: "Support",
+    backingRoleCode: "hospital_admin",
+    backingUserId: "usr-arogya-admin",
+    defaultRoute: "/support/housekeeping",
+    allowedRoutePrefixes: ["/", "/support/housekeeping", "/ecosystem"],
+    extraPermissions: ["housekeeping.view", "housekeeping.create", "housekeeping.update"]
+  },
+  {
+    id: "biomedical",
+    label: "Biomedical Engineering",
+    shortLabel: "Biomedical",
+    description: "Medical equipment inventory, calibration alerts, PM schedules & breakdowns.",
+    category: "Support",
+    backingRoleCode: "hospital_admin",
+    backingUserId: "usr-arogya-admin",
+    defaultRoute: "/support/biomedical",
+    allowedRoutePrefixes: ["/", "/support/biomedical", "/ecosystem"],
+    extraPermissions: ["biomedical.view", "biomedical.create", "biomedical.update"]
+  },
+  {
+    id: "ambulance",
+    label: "Ambulance & Fleet",
+    shortLabel: "Ambulance",
+    description: "Fleet readiness, emergency trip dispatch & transport logs.",
+    category: "Support",
+    backingRoleCode: "hospital_admin",
+    backingUserId: "usr-arogya-admin",
+    defaultRoute: "/support/ambulance",
+    allowedRoutePrefixes: ["/", "/support/ambulance", "/ecosystem"],
+    extraPermissions: ["ambulance.view", "ambulance.create", "ambulance.update"]
+  },
+  {
+    id: "hr_payroll",
+    label: "HR & Payroll",
+    shortLabel: "HR / Payroll",
+    description: "Employee directory, shift rosters, attendance, leave & licence compliance.",
+    category: "Support",
+    backingRoleCode: "hospital_admin",
+    backingUserId: "usr-arogya-admin",
+    defaultRoute: "/support/hr-payroll",
+    allowedRoutePrefixes: ["/", "/support/hr-payroll", "/ecosystem"],
+    extraPermissions: ["hr_payroll.view", "hr_payroll.create", "hr_payroll.update", "hr_payroll.export", "hr_payroll.print"]
+  }
+];
+var ALL_DEMO_PANEL_IDS = DEMO_PANEL_CATALOG.map((p) => p.id);
+var DEMO_PANEL_MAP = Object.fromEntries(
+  DEMO_PANEL_CATALOG.map((p) => [p.id, p])
+);
+function getDemoPanelById(panelId) {
+  if (!panelId) return void 0;
+  return DEMO_PANEL_MAP[panelId];
+}
+function isValidDemoPanelId(panelId) {
+  return Boolean(DEMO_PANEL_MAP[panelId]);
+}
+function validateDemoPasswordStrength(password) {
+  if (!password || password.length < 8) {
+    return { valid: false, error: "Password must be at least 8 characters long." };
+  }
+  if (password.length > 128) {
+    return { valid: false, error: "Password must not exceed 128 characters." };
+  }
+  if (!/[a-z]/.test(password)) {
+    return { valid: false, error: "Password must include at least one lowercase letter." };
+  }
+  if (!/[A-Z]/.test(password)) {
+    return { valid: false, error: "Password must include at least one uppercase letter." };
+  }
+  if (!/[0-9]/.test(password)) {
+    return { valid: false, error: "Password must include at least one number." };
+  }
+  if (!/[^a-zA-Z0-9]/.test(password)) {
+    return { valid: false, error: "Password must include at least one special character (e.g. @, #, !, $)." };
+  }
+  return { valid: true };
+}
+
+// server/demoAccess.ts
+var MAX_AUDIT_LOGS = 2e3;
+var LOGIN_IP_WINDOW_MS = 15 * 6e4;
+var LOGIN_IP_MAX_ATTEMPTS = 25;
+var ACCOUNT_FAIL_THRESHOLD = 5;
+var ACCOUNT_LOCKOUT_MS = 15 * 6e4;
+var SESSION_MAX_TTL_SECONDS = 60 * 60 * 12;
+function generateSecurePasswordServer(length = 14) {
+  const upper = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+  const lower = "abcdefghijkmnpqrstuvwxyz";
+  const digits = "23456789";
+  const symbols = "!@#$%&*?";
+  const all = upper + lower + digits + symbols;
+  const pick = (pool2) => pool2[crypto5.randomInt(pool2.length)];
+  const chars = [pick(upper), pick(lower), pick(digits), pick(symbols)];
+  while (chars.length < length) chars.push(pick(all));
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = crypto5.randomInt(i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join("");
+}
+function computeExpiryFromPreset(preset, customExpiresAt) {
+  const now = Date.now();
+  const dayMs = 24 * 60 * 6e4;
+  switch (preset) {
+    case "1d":
+      return { ok: true, expiresAt: new Date(now + dayMs).toISOString() };
+    case "3d":
+      return { ok: true, expiresAt: new Date(now + 3 * dayMs).toISOString() };
+    case "7d":
+    case void 0:
+      return { ok: true, expiresAt: new Date(now + 7 * dayMs).toISOString() };
+    case "15d":
+      return { ok: true, expiresAt: new Date(now + 15 * dayMs).toISOString() };
+    case "30d":
+      return { ok: true, expiresAt: new Date(now + 30 * dayMs).toISOString() };
+    case "never":
+      return { ok: true, expiresAt: null };
+    case "custom": {
+      if (!customExpiresAt) {
+        return { ok: false, message: "Custom expiration date and time is required." };
+      }
+      const parsed = Date.parse(customExpiresAt);
+      if (Number.isNaN(parsed) || parsed <= now) {
+        return { ok: false, message: "Custom expiration date/time must be in the future." };
+      }
+      return { ok: true, expiresAt: new Date(parsed).toISOString() };
+    }
+    default:
+      return { ok: false, message: "Invalid demo validity option." };
+  }
+}
+function sanitizePanels(raw) {
+  if (!Array.isArray(raw)) return [];
+  const unique = /* @__PURE__ */ new Set();
+  for (const item of raw) {
+    const id = String(item || "").trim();
+    if (id === "all" || id === "*") {
+      ALL_DEMO_PANEL_IDS.forEach((p) => unique.add(p));
+      break;
+    }
+    if (isValidDemoPanelId(id)) unique.add(id);
+  }
+  return [...unique];
+}
+function getEffectiveStatus(account, nowMs = Date.now()) {
+  if (account.status === "revoked") return "revoked";
+  if (account.status === "inactive") return "inactive";
+  if (account.expiresAt && Date.parse(account.expiresAt) <= nowMs) return "expired";
+  return "active";
+}
+function buildDemoSessionPayload(db, account, panelId, token) {
+  const panel = getDemoPanelById(panelId) ?? getDemoPanelById(account.allowedPanels[0]);
+  const tenant = db.tenants.find((t) => t.id === DEMO_TENANT_ID && t.deletedAt === null);
+  const hospital = db.hospitals.find((h) => h.id === DEMO_HOSPITAL_ID && h.deletedAt === null);
+  const branch = db.branches.find((b) => b.id === DEMO_BRANCH_ID && b.deletedAt === null);
+  const backingUser = db.users.find((u) => u.id === panel.backingUserId && u.deletedAt === null);
+  const role = db.roles.find(
+    (r) => r.tenantId === DEMO_TENANT_ID && r.code === panel.backingRoleCode && r.deletedAt === null
+  );
+  const permSet = new Set(role?.permissions ?? []);
+  for (const p of panel.extraPermissions ?? []) {
+    permSet.add(p);
+  }
+  for (const p of [...permSet]) {
+    if (p.startsWith("platform_")) permSet.delete(p);
+  }
+  return {
+    userId: panel.backingRoleCode === "patient_portal" ? "pat-arogya-1" : backingUser?.id ?? `demo-${account.id}`,
+    userName: `${account.clientName} (Demo \xB7 ${panel.shortLabel})`,
+    userEmail: account.email,
+    tenantId: DEMO_TENANT_ID,
+    hospitalId: DEMO_HOSPITAL_ID,
+    branchId: branch?.id ?? DEMO_BRANCH_ID,
+    allowedBranchIds: db.branches.filter((b) => b.tenantId === DEMO_TENANT_ID && b.deletedAt === null).map((b) => b.id),
+    activeRoleId: role?.id ?? `role-demo-${panel.id}`,
+    activeRoleCode: panel.backingRoleCode,
+    activeRoleName: `Demo \xB7 ${panel.label}`,
+    availableRoleIds: role ? [role.id] : [],
+    permissions: [...permSet],
+    isSuperAdmin: false,
+    isDemoAccess: true,
+    demoAccountId: account.id,
+    demoClientName: account.clientName,
+    demoOrganizationName: account.organizationName,
+    demoActivePanel: panel.id,
+    demoAllowedPanels: [...account.allowedPanels],
+    demoExpiresAt: account.expiresAt,
+    loginAt: (/* @__PURE__ */ new Date()).toISOString(),
+    sessionToken: token,
+    availableHospitals: [
+      {
+        membershipId: `demo-mem-${account.id}`,
+        tenantId: DEMO_TENANT_ID,
+        tenantName: `${tenant?.name ?? "Arogya Care Hospitals"} (Demo)`,
+        hospitalId: DEMO_HOSPITAL_ID,
+        hospitalName: `${hospital?.name ?? "Arogya Multispecialty Hospital"} (Demo)`,
+        branchId: branch?.id ?? DEMO_BRANCH_ID,
+        roleIds: role ? [role.id] : []
+      }
+    ],
+    passwordResetRequired: false
+  };
+}
+function createDemoAccessController(deps) {
+  const storeFile = path.resolve(deps.dataDir, "taqvion_demo_access.json");
+  let state = { accounts: [], sessions: [], auditLogs: [] };
+  const ipRateBuckets = /* @__PURE__ */ new Map();
+  const accountFailState = /* @__PURE__ */ new Map();
+  const loadState = () => {
+    try {
+      if (fs.existsSync(storeFile)) {
+        const raw = JSON.parse(fs.readFileSync(storeFile, "utf8"));
+        state = {
+          accounts: Array.isArray(raw.accounts) ? raw.accounts : [],
+          sessions: Array.isArray(raw.sessions) ? raw.sessions : [],
+          auditLogs: Array.isArray(raw.auditLogs) ? raw.auditLogs : []
+        };
+      }
+    } catch {
+      state = { accounts: [], sessions: [], auditLogs: [] };
+    }
+  };
+  loadState();
+  const persistState = () => {
+    deps.writeFileAtomic(storeFile, JSON.stringify(state, null, 2));
+  };
+  const addAudit = (entry) => {
+    state.auditLogs.unshift({
+      ...entry,
+      id: `daud-${crypto5.randomBytes(6).toString("hex")}`,
+      timestamp: (/* @__PURE__ */ new Date()).toISOString()
+    });
+    if (state.auditLogs.length > MAX_AUDIT_LOGS) {
+      state.auditLogs = state.auditLogs.slice(0, MAX_AUDIT_LOGS);
+    }
+  };
+  const countActiveSessions = (accountId, nowMs = Date.now()) => state.sessions.filter(
+    (s) => s.demoAccountId === accountId && !s.revokedAt && Date.parse(s.expiresAt) > nowMs
+  ).length;
+  const toSummary = (account, nowMs = Date.now()) => ({
+    id: account.id,
+    clientName: account.clientName,
+    organizationName: account.organizationName,
+    email: account.email,
+    contactNumber: account.contactNumber,
+    allowedPanels: [...account.allowedPanels],
+    status: account.status,
+    effectiveStatus: getEffectiveStatus(account, nowMs),
+    expiresAt: account.expiresAt,
+    createdBy: account.createdBy,
+    createdByName: account.createdByName,
+    createdAt: account.createdAt,
+    updatedAt: account.updatedAt,
+    lastLoginAt: account.lastLoginAt,
+    notes: account.notes,
+    activeSessionCount: countActiveSessions(account.id, nowMs)
+  });
+  const revokeAllSessionsForAccount = (accountId) => {
+    const ts = (/* @__PURE__ */ new Date()).toISOString();
+    for (const sess of state.sessions) {
+      if (sess.demoAccountId === accountId && !sess.revokedAt) {
+        sess.revokedAt = ts;
+        deps.revokeJti(sess.jti);
+      }
+    }
+  };
+  const computeStats = (nowMs = Date.now()) => {
+    const soonThreshold = nowMs + 48 * 60 * 6e4;
+    let activeAccounts = 0;
+    let expiredAccounts = 0;
+    let inactiveOrRevokedAccounts = 0;
+    let expiringSoonAccounts = 0;
+    for (const acc of state.accounts) {
+      const eff = getEffectiveStatus(acc, nowMs);
+      if (eff === "active") {
+        activeAccounts += 1;
+        if (acc.expiresAt) {
+          const expMs = Date.parse(acc.expiresAt);
+          if (expMs > nowMs && expMs <= soonThreshold) expiringSoonAccounts += 1;
+        }
+      } else if (eff === "expired") {
+        expiredAccounts += 1;
+      } else {
+        inactiveOrRevokedAccounts += 1;
+      }
+    }
+    const activeAccountIds = new Set(
+      state.accounts.filter((a) => getEffectiveStatus(a, nowMs) === "active").map((a) => a.id)
+    );
+    const activeSessions = state.sessions.filter(
+      (s) => activeAccountIds.has(s.demoAccountId) && !s.revokedAt && Date.parse(s.expiresAt) > nowMs
+    ).length;
+    return {
+      totalAccounts: state.accounts.length,
+      activeAccounts,
+      expiredAccounts,
+      inactiveOrRevokedAccounts,
+      activeSessions,
+      expiringSoonAccounts
+    };
+  };
+  const getIpKey = (req) => {
+    const fwd = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+    const raw = fwd || req.ip || req.socket?.remoteAddress || "unknown";
+    return crypto5.createHash("sha256").update(`demo-ip:${raw}`).digest("hex").slice(0, 24);
+  };
+  const checkIpRateLimit = (ipKey) => {
+    const now = Date.now();
+    const list = (ipRateBuckets.get(ipKey) ?? []).filter((t) => now - t < LOGIN_IP_WINDOW_MS);
+    if (list.length >= LOGIN_IP_MAX_ATTEMPTS) {
+      ipRateBuckets.set(ipKey, list);
+      return false;
+    }
+    list.push(now);
+    ipRateBuckets.set(ipKey, list);
+    return true;
+  };
+  const validateTokenClaims = (parsed) => {
+    if (parsed.kind !== "demo_access") {
+      return { ok: false, code: "INVALID_DEMO_TOKEN", message: "Your demo session has expired. Please log in again." };
+    }
+    const demoAccountId = typeof parsed.demoAccountId === "string" ? parsed.demoAccountId : "";
+    const demoSessionId = typeof parsed.demoSessionId === "string" ? parsed.demoSessionId : "";
+    const jti = typeof parsed.jti === "string" ? parsed.jti : "";
+    const nowMs = Date.now();
+    const sess = state.sessions.find((s) => s.id === demoSessionId && s.jti === jti);
+    if (!sess || sess.revokedAt) {
+      return { ok: false, code: "SESSION_REVOKED", message: "Your demo session has expired. Please log in again." };
+    }
+    if (Date.parse(sess.expiresAt) <= nowMs) {
+      return { ok: false, code: "SESSION_EXPIRED", message: "Your demo session has expired. Please log in again." };
+    }
+    const account = state.accounts.find((a) => a.id === demoAccountId);
+    if (!account) {
+      return { ok: false, code: "ACCOUNT_UNAVAILABLE", message: "Your demo access is currently unavailable. Please contact TAQVION." };
+    }
+    const eff = getEffectiveStatus(account, nowMs);
+    if (eff === "expired") {
+      return {
+        ok: false,
+        code: "DEMO_EXPIRED",
+        message: "Your demo access has expired. Please contact TAQVION for renewed access."
+      };
+    }
+    if (eff !== "active") {
+      return {
+        ok: false,
+        code: "DEMO_UNAVAILABLE",
+        message: "Your demo access is currently unavailable. Please contact TAQVION."
+      };
+    }
+    if (account.allowedPanels.length === 0) {
+      return {
+        ok: false,
+        code: "NO_PANELS",
+        message: "You do not have permission to access this demo panel."
+      };
+    }
+    const activePanel = account.allowedPanels.includes(sess.activePanelId) ? sess.activePanelId : account.allowedPanels[0];
+    sess.lastSeenAt = new Date(nowMs).toISOString();
+    return {
+      ok: true,
+      claims: {
+        sub: `demo:${account.id}`,
+        email: account.email,
+        tenantId: DEMO_TENANT_ID,
+        hospitalId: DEMO_HOSPITAL_ID,
+        isSuperAdmin: false,
+        isDemoAccess: true,
+        demoAccountId: account.id,
+        demoSessionId: sess.id,
+        demoActivePanel: activePanel,
+        demoAllowedPanels: [...account.allowedPanels],
+        demoExpiresAt: account.expiresAt,
+        demoClientName: account.clientName,
+        demoOrganizationName: account.organizationName,
+        jti,
+        exp: typeof parsed.exp === "number" ? parsed.exp : Math.floor(Date.parse(sess.expiresAt) / 1e3)
+      }
+    };
+  };
+  const requireDemoAuth = (req, res) => {
+    const auth = String(req.headers.authorization || "");
+    if (!auth.startsWith("Bearer ")) {
+      res.status(401).json({ code: "SESSION_EXPIRED", message: "Your demo session has expired. Please log in again." });
+      return null;
+    }
+    const token = auth.slice(7).trim();
+    const parsed = deps.verifyToken(token);
+    if (!parsed) {
+      res.status(401).json({ code: "SESSION_EXPIRED", message: "Your demo session has expired. Please log in again." });
+      return null;
+    }
+    const checked = validateTokenClaims(parsed);
+    if (!checked.ok) {
+      res.status(checked.code === "DEMO_EXPIRED" || checked.code === "DEMO_UNAVAILABLE" || checked.code === "NO_PANELS" ? 403 : 401).json({
+        code: checked.code,
+        message: checked.message
+      });
+      return null;
+    }
+    return checked.claims;
+  };
+  const registerRoutes = (app) => {
+    app.post("/api/demo/auth/login", (req, res) => {
+      const ipKey = getIpKey(req);
+      if (!checkIpRateLimit(ipKey)) {
+        res.status(429).json({
+          code: "RATE_LIMITED",
+          message: "Too many login attempts. Please wait a few minutes before trying again."
+        });
+        return;
+      }
+      const email = String(req.body?.email || "").trim().toLowerCase();
+      const password = String(req.body?.password || "");
+      if (!email || !password) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Email and password are required." });
+        return;
+      }
+      const nowMs = Date.now();
+      const failRec = accountFailState.get(email);
+      if (failRec && failRec.lockedUntil > nowMs) {
+        res.status(429).json({
+          code: "ACCOUNT_LOCKED",
+          message: "Too many failed attempts. Please wait 15 minutes or contact TAQVION."
+        });
+        return;
+      }
+      const account = state.accounts.find((a) => a.email.trim().toLowerCase() === email);
+      if (!account) {
+        addAudit({
+          demoAccountId: null,
+          clientEmail: email,
+          action: "login_failed",
+          actorName: email,
+          details: "Failed demo login attempt (unknown credentials)"
+        });
+        persistState();
+        res.status(401).json({ code: "INVALID_CREDENTIALS", message: "Invalid email or password." });
+        return;
+      }
+      const pwOk = deps.verifyPasswordScrypt(password, account.passwordSalt, account.passwordHash);
+      if (!pwOk) {
+        const nextFails = (failRec?.fails ?? 0) + 1;
+        accountFailState.set(email, {
+          fails: nextFails >= ACCOUNT_FAIL_THRESHOLD ? 0 : nextFails,
+          lockedUntil: nextFails >= ACCOUNT_FAIL_THRESHOLD ? nowMs + ACCOUNT_LOCKOUT_MS : 0
+        });
+        addAudit({
+          demoAccountId: account.id,
+          clientEmail: account.email,
+          clientName: account.clientName,
+          action: "login_failed",
+          actorName: account.clientName,
+          details: "Failed demo login attempt (invalid password)"
+        });
+        persistState();
+        res.status(401).json({ code: "INVALID_CREDENTIALS", message: "Invalid email or password." });
+        return;
+      }
+      accountFailState.delete(email);
+      const eff = getEffectiveStatus(account, nowMs);
+      if (eff === "expired") {
+        addAudit({
+          demoAccountId: account.id,
+          clientEmail: account.email,
+          clientName: account.clientName,
+          action: "login_failed",
+          actorName: account.clientName,
+          details: "Blocked login attempt on expired demo account"
+        });
+        persistState();
+        res.status(403).json({
+          code: "DEMO_EXPIRED",
+          message: "Your demo access has expired. Please contact TAQVION for renewed access."
+        });
+        return;
+      }
+      if (eff !== "active") {
+        addAudit({
+          demoAccountId: account.id,
+          clientEmail: account.email,
+          clientName: account.clientName,
+          action: "login_failed",
+          actorName: account.clientName,
+          details: `Blocked login attempt on ${eff} demo account`
+        });
+        persistState();
+        res.status(403).json({
+          code: "DEMO_UNAVAILABLE",
+          message: "Your demo access is currently unavailable. Please contact TAQVION."
+        });
+        return;
+      }
+      if (account.allowedPanels.length === 0) {
+        res.status(403).json({
+          code: "NO_PANELS",
+          message: "You do not have permission to access this demo panel."
+        });
+        return;
+      }
+      const activePanelId = account.allowedPanels[0];
+      const maxAccountTtl = account.expiresAt ? Math.max(60, Math.floor((Date.parse(account.expiresAt) - nowMs) / 1e3)) : SESSION_MAX_TTL_SECONDS;
+      const ttlSeconds = Math.min(SESSION_MAX_TTL_SECONDS, maxAccountTtl);
+      const sessionId = `dsess-${crypto5.randomUUID()}`;
+      const { token, jti, exp } = deps.signToken(
+        {
+          kind: "demo_access",
+          sub: `demo:${account.id}`,
+          email: account.email,
+          tenantId: DEMO_TENANT_ID,
+          hospitalId: DEMO_HOSPITAL_ID,
+          isSuperAdmin: false,
+          isDemoAccess: true,
+          demoAccountId: account.id,
+          demoSessionId: sessionId,
+          demoActivePanel: activePanelId
+        },
+        ttlSeconds
+      );
+      const ts = new Date(nowMs).toISOString();
+      state.sessions.unshift({
+        id: sessionId,
+        jti,
+        demoAccountId: account.id,
+        activePanelId,
+        createdAt: ts,
+        expiresAt: new Date(exp * 1e3).toISOString(),
+        revokedAt: null,
+        lastSeenAt: ts,
+        userAgent: String(req.headers["user-agent"] || "").slice(0, 180)
+      });
+      if (state.sessions.length > 500) {
+        state.sessions = state.sessions.slice(0, 500);
+      }
+      account.lastLoginAt = ts;
+      account.updatedAt = ts;
+      addAudit({
+        demoAccountId: account.id,
+        clientEmail: account.email,
+        clientName: account.clientName,
+        action: "login_success",
+        panel: activePanelId,
+        actorName: account.clientName,
+        details: `Demo login succeeded (${account.allowedPanels.length} authorized panel(s))`
+      });
+      persistState();
+      const session = buildDemoSessionPayload(deps.getServerDb(), account, activePanelId, token);
+      const authorizedPanels = account.allowedPanels.map((id) => getDemoPanelById(id)).filter((p) => Boolean(p));
+      res.json({
+        accessToken: token,
+        expiresAt: new Date(exp * 1e3).toISOString(),
+        demoAccount: toSummary(account, nowMs),
+        authorizedPanels,
+        activePanelId,
+        landingRoute: authorizedPanels.length === 1 ? authorizedPanels[0].defaultRoute : "/demo/panels",
+        session
+      });
+    });
+    app.post("/api/demo/auth/logout", (req, res) => {
+      const auth = String(req.headers.authorization || "");
+      if (auth.startsWith("Bearer ")) {
+        const token = auth.slice(7).trim();
+        const parsed = deps.verifyToken(token);
+        if (parsed && parsed.kind === "demo_access") {
+          const jti = typeof parsed.jti === "string" ? parsed.jti : "";
+          const sid = typeof parsed.demoSessionId === "string" ? parsed.demoSessionId : "";
+          const accId = typeof parsed.demoAccountId === "string" ? parsed.demoAccountId : "";
+          const sess = state.sessions.find((s) => s.id === sid || jti && s.jti === jti);
+          if (sess && !sess.revokedAt) {
+            sess.revokedAt = (/* @__PURE__ */ new Date()).toISOString();
+          }
+          if (jti) deps.revokeJti(jti);
+          const acc = state.accounts.find((a) => a.id === accId);
+          addAudit({
+            demoAccountId: acc?.id ?? null,
+            clientEmail: acc?.email ?? String(parsed.email || "unknown"),
+            clientName: acc?.clientName,
+            action: "logout",
+            panel: sess?.activePanelId,
+            actorName: acc?.clientName ?? "Demo User",
+            details: "Demo session logged out and invalidated"
+          });
+          persistState();
+        }
+      }
+      res.json({ ok: true });
+    });
+    app.get("/api/demo/auth/me", (req, res) => {
+      const claims = requireDemoAuth(req, res);
+      if (!claims) return;
+      const account = state.accounts.find((a) => a.id === claims.demoAccountId);
+      if (!account) {
+        res.status(403).json({
+          code: "DEMO_UNAVAILABLE",
+          message: "Your demo access is currently unavailable. Please contact TAQVION."
+        });
+        return;
+      }
+      const token = String(req.headers.authorization || "").slice(7).trim();
+      const session = buildDemoSessionPayload(deps.getServerDb(), account, claims.demoActivePanel, token);
+      const authorizedPanels = account.allowedPanels.map((id) => getDemoPanelById(id)).filter((p) => Boolean(p));
+      res.json({
+        demoAccount: toSummary(account),
+        activePanelId: claims.demoActivePanel,
+        authorizedPanels,
+        session
+      });
+    });
+    app.get("/api/demo/authorized-panels", (req, res) => {
+      const claims = requireDemoAuth(req, res);
+      if (!claims) return;
+      const account = state.accounts.find((a) => a.id === claims.demoAccountId);
+      if (!account) {
+        res.status(403).json({
+          code: "DEMO_UNAVAILABLE",
+          message: "Your demo access is currently unavailable. Please contact TAQVION."
+        });
+        return;
+      }
+      const authorizedPanels = account.allowedPanels.map((id) => getDemoPanelById(id)).filter((p) => Boolean(p));
+      res.json({
+        activePanelId: claims.demoActivePanel,
+        expiresAt: account.expiresAt,
+        panels: authorizedPanels
+      });
+    });
+    app.post("/api/demo/auth/switch-panel", (req, res) => {
+      const claims = requireDemoAuth(req, res);
+      if (!claims) return;
+      const panelId = String(req.body?.panelId || "").trim();
+      const account = state.accounts.find((a) => a.id === claims.demoAccountId);
+      if (!account) {
+        res.status(403).json({
+          code: "DEMO_UNAVAILABLE",
+          message: "Your demo access is currently unavailable. Please contact TAQVION."
+        });
+        return;
+      }
+      if (!isValidDemoPanelId(panelId) || !account.allowedPanels.includes(panelId)) {
+        addAudit({
+          demoAccountId: account.id,
+          clientEmail: account.email,
+          clientName: account.clientName,
+          action: "access_denied",
+          panel: panelId || "unknown",
+          actorName: account.clientName,
+          details: `Blocked unauthorized panel switch attempt (${panelId || "unknown"})`
+        });
+        persistState();
+        res.status(403).json({
+          code: "PANEL_FORBIDDEN",
+          message: "You do not have permission to access this demo panel."
+        });
+        return;
+      }
+      const sess = state.sessions.find((s) => s.id === claims.demoSessionId);
+      if (sess) {
+        sess.activePanelId = panelId;
+        sess.lastSeenAt = (/* @__PURE__ */ new Date()).toISOString();
+      }
+      addAudit({
+        demoAccountId: account.id,
+        clientEmail: account.email,
+        clientName: account.clientName,
+        action: "panel_switch",
+        panel: panelId,
+        actorName: account.clientName,
+        details: `Switched to demo panel: ${getDemoPanelById(panelId)?.label ?? panelId}`
+      });
+      persistState();
+      const token = String(req.headers.authorization || "").slice(7).trim();
+      const session = buildDemoSessionPayload(deps.getServerDb(), account, panelId, token);
+      const panel = getDemoPanelById(panelId);
+      res.json({
+        activePanelId: panelId,
+        panel,
+        defaultRoute: panel.defaultRoute,
+        session
+      });
+    });
+    app.get("/api/admin/demo-accounts", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const nowMs = Date.now();
+      const search = String(req.query.search || "").trim().toLowerCase();
+      const statusFilter = String(req.query.status || "all").trim().toLowerCase();
+      const expiryFilter = String(req.query.expiry || "all").trim().toLowerCase();
+      const soonThreshold = nowMs + 48 * 60 * 6e4;
+      const accounts = state.accounts.map((a) => toSummary(a, nowMs)).filter((a) => {
+        if (search) {
+          const hay = `${a.clientName} ${a.organizationName} ${a.email} ${a.contactNumber}`.toLowerCase();
+          if (!hay.includes(search)) return false;
+        }
+        if (statusFilter !== "all" && a.effectiveStatus !== statusFilter) return false;
+        if (expiryFilter === "expiring_soon") {
+          if (!a.expiresAt) return false;
+          const ms = Date.parse(a.expiresAt);
+          if (!(a.effectiveStatus === "active" && ms > nowMs && ms <= soonThreshold)) return false;
+        } else if (expiryFilter === "expired") {
+          if (a.effectiveStatus !== "expired") return false;
+        } else if (expiryFilter === "no_expiry") {
+          if (a.expiresAt !== null) return false;
+        }
+        return true;
+      }).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      res.json({
+        stats: computeStats(nowMs),
+        accounts,
+        panelCatalog: DEMO_PANEL_CATALOG,
+        defaultLoginUrl: DEMO_PUBLIC_LOGIN_URL
+      });
+    });
+    app.get("/api/admin/demo-accounts-audit", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const accountId = String(req.query.demoAccountId || "").trim();
+      const limit = Math.min(250, Math.max(10, Number(req.query.limit) || 100));
+      const logs = state.auditLogs.filter((l) => !accountId ? true : l.demoAccountId === accountId).slice(0, limit);
+      res.json({ auditLogs: logs, logs });
+    });
+    app.get("/api/admin/demo-accounts/:id", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const account = state.accounts.find((a) => a.id === req.params.id);
+      if (!account) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Demo account not found." });
+        return;
+      }
+      const logs = state.auditLogs.filter((l) => l.demoAccountId === account.id).slice(0, 100);
+      const nowMs = Date.now();
+      const sessions = state.sessions.filter((s) => s.demoAccountId === account.id).slice(0, 20).map((s) => ({
+        id: s.id,
+        activePanelId: s.activePanelId,
+        createdAt: s.createdAt,
+        expiresAt: s.expiresAt,
+        lastSeenAt: s.lastSeenAt,
+        revokedAt: s.revokedAt,
+        userAgent: s.userAgent || "",
+        isActive: !s.revokedAt && Date.parse(s.expiresAt) > nowMs
+      }));
+      const activeSessions = sessions.filter((s) => s.isActive);
+      res.json({
+        account: toSummary(account, nowMs),
+        auditLogs: logs,
+        logs,
+        activeSessions,
+        sessions
+      });
+    });
+    app.post("/api/admin/demo-accounts", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const clientName = String(req.body?.clientName || "").trim();
+      const organizationName = String(req.body?.organizationName || "").trim();
+      const email = String(req.body?.email || "").trim().toLowerCase();
+      const contactNumber = String(req.body?.contactNumber || "").trim();
+      const notes = String(req.body?.notes || "").trim();
+      const rawStatus = String(req.body?.status || "active").trim().toLowerCase();
+      const status = rawStatus === "inactive" ? "inactive" : "active";
+      const autoGenerate = Boolean(req.body?.autoGeneratePassword);
+      const requestedPassword = String(req.body?.password || "");
+      const allowedPanels = sanitizePanels(req.body?.allowedPanels);
+      const validityPreset = String(req.body?.validityPreset || "7d");
+      const customExpiresAt = req.body?.customExpiresAt ? String(req.body.customExpiresAt) : null;
+      if (!clientName) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Client / Prospect Name is required." });
+        return;
+      }
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "A valid client email address is required." });
+        return;
+      }
+      if (state.accounts.some((a) => a.email.trim().toLowerCase() === email)) {
+        res.status(409).json({ code: "DUPLICATE_EMAIL", message: "A demo account with this email already exists." });
+        return;
+      }
+      if (allowedPanels.length === 0) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Select at least one authorized demo panel." });
+        return;
+      }
+      const expResult = computeExpiryFromPreset(validityPreset, customExpiresAt);
+      if (!expResult.ok) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: expResult.message });
+        return;
+      }
+      const plainPassword = autoGenerate ? generateSecurePasswordServer(14) : requestedPassword;
+      const strength = validateDemoPasswordStrength(plainPassword);
+      if (!strength.valid) {
+        res.status(400).json({ code: "WEAK_PASSWORD", message: strength.error });
+        return;
+      }
+      const { salt, hash } = deps.hashPasswordScrypt(plainPassword);
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const account = {
+        id: `dacc-${crypto5.randomBytes(6).toString("hex")}`,
+        clientName,
+        organizationName,
+        email,
+        contactNumber,
+        passwordSalt: salt,
+        passwordHash: hash,
+        allowedPanels,
+        status,
+        expiresAt: expResult.expiresAt,
+        createdBy: admin.sub,
+        createdByName: admin.userName,
+        createdAt: ts,
+        updatedAt: ts,
+        lastLoginAt: null,
+        notes
+      };
+      state.accounts.unshift(account);
+      addAudit({
+        demoAccountId: account.id,
+        clientEmail: account.email,
+        clientName: account.clientName,
+        action: "account_created",
+        actorName: admin.userName,
+        details: `Created demo account with ${allowedPanels.length} panel(s) (${validityPreset})`
+      });
+      persistState();
+      res.status(201).json({
+        account: toSummary(account),
+        password: plainPassword,
+        loginUrl: DEMO_PUBLIC_LOGIN_URL
+      });
+    });
+    app.patch("/api/admin/demo-accounts/:id", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const account = state.accounts.find((a) => a.id === req.params.id);
+      if (!account) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Demo account not found." });
+        return;
+      }
+      let permChanged = false;
+      if (typeof req.body?.clientName === "string" && req.body.clientName.trim()) {
+        account.clientName = req.body.clientName.trim();
+      }
+      if (typeof req.body?.organizationName === "string") {
+        account.organizationName = req.body.organizationName.trim();
+      }
+      if (typeof req.body?.contactNumber === "string") {
+        account.contactNumber = req.body.contactNumber.trim();
+      }
+      if (typeof req.body?.notes === "string") {
+        account.notes = req.body.notes.trim();
+      }
+      if (Array.isArray(req.body?.allowedPanels)) {
+        const nextPanels = sanitizePanels(req.body.allowedPanels);
+        if (nextPanels.length === 0) {
+          res.status(400).json({ code: "VALIDATION_ERROR", message: "At least one demo panel must remain authorized." });
+          return;
+        }
+        account.allowedPanels = nextPanels;
+        permChanged = true;
+        for (const sess of state.sessions) {
+          if (sess.demoAccountId === account.id && !sess.revokedAt && !nextPanels.includes(sess.activePanelId)) {
+            sess.activePanelId = nextPanels[0];
+          }
+        }
+      }
+      account.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      addAudit({
+        demoAccountId: account.id,
+        clientEmail: account.email,
+        clientName: account.clientName,
+        action: permChanged ? "permissions_updated" : "account_updated",
+        actorName: admin.userName,
+        details: permChanged ? `Updated authorized panels (${account.allowedPanels.length} panels)` : "Updated demo account details"
+      });
+      persistState();
+      res.json({ account: toSummary(account) });
+    });
+    app.post("/api/admin/demo-accounts/:id/reset-password", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const account = state.accounts.find((a) => a.id === req.params.id);
+      if (!account) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Demo account not found." });
+        return;
+      }
+      const autoGenerate = Boolean(req.body?.autoGeneratePassword);
+      const requestedPassword = String(req.body?.password || "");
+      const plainPassword = autoGenerate ? generateSecurePasswordServer(14) : requestedPassword;
+      const strength = validateDemoPasswordStrength(plainPassword);
+      if (!strength.valid) {
+        res.status(400).json({ code: "WEAK_PASSWORD", message: strength.error });
+        return;
+      }
+      const { salt, hash } = deps.hashPasswordScrypt(plainPassword);
+      account.passwordSalt = salt;
+      account.passwordHash = hash;
+      account.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      accountFailState.delete(account.email.trim().toLowerCase());
+      revokeAllSessionsForAccount(account.id);
+      addAudit({
+        demoAccountId: account.id,
+        clientEmail: account.email,
+        clientName: account.clientName,
+        action: "password_reset",
+        actorName: admin.userName,
+        details: "Reset demo password and invalidated all previous sessions"
+      });
+      persistState();
+      res.json({
+        account: toSummary(account),
+        password: plainPassword,
+        loginUrl: DEMO_PUBLIC_LOGIN_URL
+      });
+    });
+    app.post("/api/admin/demo-accounts/:id/extend", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const account = state.accounts.find((a) => a.id === req.params.id);
+      if (!account) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Demo account not found." });
+        return;
+      }
+      const preset = String(req.body?.validityPreset || "7d");
+      const customExpiresAt = req.body?.customExpiresAt ? String(req.body.customExpiresAt) : null;
+      const expResult = computeExpiryFromPreset(preset, customExpiresAt);
+      if (!expResult.ok) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: expResult.message });
+        return;
+      }
+      account.expiresAt = expResult.expiresAt;
+      if (account.status === "active" || account.status === "inactive") {
+        account.status = "active";
+      }
+      account.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      addAudit({
+        demoAccountId: account.id,
+        clientEmail: account.email,
+        clientName: account.clientName,
+        action: "validity_extended",
+        actorName: admin.userName,
+        details: `Extended demo validity (${preset})${expResult.expiresAt ? ` -> ${expResult.expiresAt}` : " (no expiry)"}`
+      });
+      persistState();
+      res.json({ account: toSummary(account) });
+    });
+    app.post("/api/admin/demo-accounts/:id/disable", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const account = state.accounts.find((a) => a.id === req.params.id);
+      if (!account) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Demo account not found." });
+        return;
+      }
+      account.status = "inactive";
+      account.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      revokeAllSessionsForAccount(account.id);
+      addAudit({
+        demoAccountId: account.id,
+        clientEmail: account.email,
+        clientName: account.clientName,
+        action: "account_disabled",
+        actorName: admin.userName,
+        details: "Disabled demo account and invalidated all active sessions"
+      });
+      persistState();
+      res.json({ account: toSummary(account) });
+    });
+    app.post("/api/admin/demo-accounts/:id/enable", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const account = state.accounts.find((a) => a.id === req.params.id);
+      if (!account) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Demo account not found." });
+        return;
+      }
+      account.status = "active";
+      account.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      addAudit({
+        demoAccountId: account.id,
+        clientEmail: account.email,
+        clientName: account.clientName,
+        action: "account_enabled",
+        actorName: admin.userName,
+        details: "Re-enabled demo account"
+      });
+      persistState();
+      res.json({ account: toSummary(account) });
+    });
+    app.post("/api/admin/demo-accounts/:id/revoke", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const account = state.accounts.find((a) => a.id === req.params.id);
+      if (!account) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Demo account not found." });
+        return;
+      }
+      account.status = "revoked";
+      account.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      revokeAllSessionsForAccount(account.id);
+      addAudit({
+        demoAccountId: account.id,
+        clientEmail: account.email,
+        clientName: account.clientName,
+        action: "account_revoked",
+        actorName: admin.userName,
+        details: "Revoked demo access and terminated all active sessions"
+      });
+      persistState();
+      res.json({ account: toSummary(account) });
+    });
+    app.delete("/api/admin/demo-accounts/:id", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const idx = state.accounts.findIndex((a) => a.id === req.params.id);
+      if (idx === -1) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Demo account not found." });
+        return;
+      }
+      const [removed] = state.accounts.splice(idx, 1);
+      revokeAllSessionsForAccount(removed.id);
+      state.sessions = state.sessions.filter((s) => s.demoAccountId !== removed.id);
+      addAudit({
+        demoAccountId: null,
+        clientEmail: removed.email,
+        clientName: removed.clientName,
+        action: "account_deleted",
+        actorName: admin.userName,
+        details: "Deleted demo account and terminated all sessions"
+      });
+      persistState();
+      res.json({ ok: true });
+    });
+  };
+  const revokeSessionByParsed = (parsed) => {
+    if (parsed.kind !== "demo_access") return;
+    const jti = typeof parsed.jti === "string" ? parsed.jti : "";
+    const sid = typeof parsed.demoSessionId === "string" ? parsed.demoSessionId : "";
+    const accId = typeof parsed.demoAccountId === "string" ? parsed.demoAccountId : "";
+    const sess = state.sessions.find((s) => s.id === sid || jti && s.jti === jti);
+    if (sess && !sess.revokedAt) {
+      sess.revokedAt = (/* @__PURE__ */ new Date()).toISOString();
+    }
+    if (jti) deps.revokeJti(jti);
+    const acc = state.accounts.find((a) => a.id === accId);
+    addAudit({
+      demoAccountId: acc?.id ?? null,
+      clientEmail: acc?.email ?? String(parsed.email || "unknown"),
+      clientName: acc?.clientName,
+      action: "logout",
+      panel: sess?.activePanelId,
+      actorName: acc?.clientName ?? "Demo User",
+      details: "Demo session logged out and invalidated"
+    });
+    persistState();
+  };
+  const exportState = () => ({
+    accounts: state.accounts.map((a) => ({ ...a, allowedPanels: [...a.allowedPanels] })),
+    sessions: state.sessions.map((s) => ({ ...s })),
+    auditLogs: state.auditLogs.map((l) => ({ ...l }))
+  });
+  const hydrateState = (raw) => {
+    if (!raw || typeof raw !== "object") return;
+    const obj = raw;
+    state = {
+      accounts: Array.isArray(obj.accounts) ? obj.accounts : [],
+      sessions: Array.isArray(obj.sessions) ? obj.sessions : [],
+      auditLogs: Array.isArray(obj.auditLogs) ? obj.auditLogs : []
+    };
+  };
+  return {
+    registerRoutes,
+    validateTokenClaims,
+    requireDemoAuth,
+    revokeSessionByParsed,
+    computeStats,
+    exportState,
+    hydrateState,
+    getAccountCount: () => state.accounts.length
+  };
 }
 
 // src/api/storage.ts
@@ -1489,6 +2877,11 @@ var ROLE_TEMPLATES = {
       "ot.view",
       "ot.approve",
       "radiology.view",
+      "store.view",
+      "store.create",
+      "store.update",
+      "store.approve",
+      "store.export",
       "blood_bank.view",
       "blood_bank.approve",
       "cssd.view",
@@ -8803,15 +10196,16 @@ function normalizeDepartmentLabel(raw) {
 // server-api.ts
 var DJANGO_BACKEND_URL = (process.env.DJANGO_BACKEND_URL || "").trim().replace(/\/+$/, "");
 var IS_VERCEL = Boolean(process.env.VERCEL);
-var TOKEN_SECRET = process.env.JWT_SECRET || crypto4.randomBytes(32).toString("hex");
-var DATA_DIR = IS_VERCEL ? path.resolve("/tmp", "taqvion-data") : path.resolve(process.cwd(), ".data");
-var BACKUP_DIR = path.resolve(DATA_DIR, "backups");
-var DB_FILE = path.resolve(DATA_DIR, "taqvion_server_db.json");
-var CREDS_FILE = path.resolve(DATA_DIR, "taqvion_server_creds.json");
-var META_FILE = path.resolve(DATA_DIR, "taqvion_server_meta.json");
-var INTEGRATIONS_FILE = path.resolve(DATA_DIR, "taqvion_server_integrations.json");
-var OTP_STATE_FILE = path.resolve(DATA_DIR, "taqvion_server_otp_state.json");
-var LOCAL_SECRET_FILE = path.resolve(DATA_DIR, ".local_signing_secret");
+var TOKEN_SECRET = process.env.JWT_SECRET || crypto6.randomBytes(32).toString("hex");
+var DATA_DIR = IS_VERCEL ? path2.resolve("/tmp", "taqvion-data") : path2.resolve(process.cwd(), ".data");
+var BACKUP_DIR = path2.resolve(DATA_DIR, "backups");
+var DB_FILE = path2.resolve(DATA_DIR, "taqvion_server_db.json");
+var CREDS_FILE = path2.resolve(DATA_DIR, "taqvion_server_creds.json");
+var META_FILE = path2.resolve(DATA_DIR, "taqvion_server_meta.json");
+var INTEGRATIONS_FILE = path2.resolve(DATA_DIR, "taqvion_server_integrations.json");
+var OTP_STATE_FILE = path2.resolve(DATA_DIR, "taqvion_server_otp_state.json");
+var DEMO_ACCESS_FILE = path2.resolve(DATA_DIR, "taqvion_demo_access.json");
+var LOCAL_SECRET_FILE = path2.resolve(DATA_DIR, ".local_signing_secret");
 var FOUNDER_USER_ID = "usr-founder-super";
 var FOUNDER_MEMBERSHIP_ID = "mem-founder-super";
 var FOUNDER_USERNAME = "taqvion.founder";
@@ -8836,12 +10230,13 @@ var AUTO_BACKUP_MIN_INTERVAL_MS = 2e4;
 var lastAutoBackupRunMs = 0;
 var sseClients = /* @__PURE__ */ new Set();
 var revokedTokenJtis = /* @__PURE__ */ new Set();
+var activeDemoAccessController = null;
 function ensureDataDirs() {
-  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  fs2.mkdirSync(BACKUP_DIR, { recursive: true });
 }
 function writeFileAtomic(targetPath, content) {
-  const resolved = path.resolve(targetPath);
-  if (!resolved.startsWith(DATA_DIR + path.sep)) {
+  const resolved = path2.resolve(targetPath);
+  if (!resolved.startsWith(DATA_DIR + path2.sep)) {
     throw new Error("Refusing write outside data directory.");
   }
   if (resolved === DB_FILE) markPgDirty("db");
@@ -8849,11 +10244,12 @@ function writeFileAtomic(targetPath, content) {
   else if (resolved === META_FILE) markPgDirty("meta");
   else if (resolved === INTEGRATIONS_FILE) markPgDirty("integrations");
   else if (resolved === OTP_STATE_FILE) markPgDirty("otp_state");
+  else if (resolved === DEMO_ACCESS_FILE) markPgDirty("demo_access");
   try {
-    fs.mkdirSync(path.dirname(resolved), { recursive: true });
+    fs2.mkdirSync(path2.dirname(resolved), { recursive: true });
     const tmpPath = `${resolved}.tmp-${process.pid}-${Date.now()}`;
-    fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 384 });
-    fs.renameSync(tmpPath, resolved);
+    fs2.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 384 });
+    fs2.renameSync(tmpPath, resolved);
   } catch (err) {
     if (!isPgEnabled()) {
       throw err;
@@ -8861,8 +10257,8 @@ function writeFileAtomic(targetPath, content) {
   }
 }
 function hashPasswordScrypt(password, salt) {
-  const usedSalt = salt || crypto4.randomBytes(16).toString("hex");
-  const derived = crypto4.scryptSync(password, usedSalt, 64).toString("hex");
+  const usedSalt = salt || crypto6.randomBytes(16).toString("hex");
+  const derived = crypto6.scryptSync(password, usedSalt, 64).toString("hex");
   return { salt: usedSalt, hash: derived };
 }
 function isValidCredEntry(entry) {
@@ -8874,29 +10270,30 @@ function verifyPasswordScrypt(password, salt, storedHash) {
   if (typeof salt !== "string" || salt.length === 0) return false;
   if (typeof storedHash !== "string" || !/^[0-9a-f]{128}$/i.test(storedHash)) return false;
   try {
-    const derived = crypto4.scryptSync(password, salt, 64);
+    const derived = crypto6.scryptSync(password, salt, 64);
     const expected = Buffer.from(storedHash, "hex");
     if (derived.length !== expected.length) return false;
-    return crypto4.timingSafeEqual(derived, expected);
+    return crypto6.timingSafeEqual(derived, expected);
   } catch {
     return false;
   }
 }
-function signToken(payload) {
-  const jti = crypto4.randomUUID();
-  const exp = Math.floor(Date.now() / 1e3) + 60 * 60 * 12;
+function signToken(payload, ttlSeconds = 60 * 60 * 12) {
+  const jti = crypto6.randomUUID();
+  const safeTtl = Math.max(60, Math.floor(ttlSeconds));
+  const exp = Math.floor(Date.now() / 1e3) + safeTtl;
   const fullPayload = Buffer.from(JSON.stringify({ ...payload, jti, exp })).toString("base64url");
-  const sig = crypto4.createHmac("sha256", TOKEN_SECRET).update(fullPayload).digest("base64url");
+  const sig = crypto6.createHmac("sha256", TOKEN_SECRET).update(fullPayload).digest("base64url");
   return { token: `${fullPayload}.${sig}`, jti, exp };
 }
 function verifyToken(token) {
   const parts = token.split(".");
   if (parts.length !== 2) return null;
   const [body, sig] = parts;
-  const expectedSig = crypto4.createHmac("sha256", TOKEN_SECRET).update(body).digest("base64url");
+  const expectedSig = crypto6.createHmac("sha256", TOKEN_SECRET).update(body).digest("base64url");
   const a = Buffer.from(sig);
   const b = Buffer.from(expectedSig);
-  if (a.length !== b.length || !crypto4.timingSafeEqual(a, b)) return null;
+  if (a.length !== b.length || !crypto6.timingSafeEqual(a, b)) return null;
   try {
     const parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
     if (typeof parsed.exp !== "number" || parsed.exp < Math.floor(Date.now() / 1e3)) return null;
@@ -8913,11 +10310,13 @@ var serverIntegrations = {};
 var serverOtpState = createEmptyOtpState();
 var pgLoaded = false;
 var pgLastCredsUpdatedAt = null;
+var pgLastDemoAccessUpdatedAt = null;
+var pendingDemoAccessPgSnapshot = null;
 var pendingPgDirty = /* @__PURE__ */ new Set();
 function getOtpHashSecret() {
   const fromEnv = normalizeEnvValue(process.env.OTP_HASH_SECRET);
   if (fromEnv) return fromEnv;
-  return crypto4.createHash("sha256").update(`otp:${TOKEN_SECRET}`).digest("hex");
+  return crypto6.createHash("sha256").update(`otp:${TOKEN_SECRET}`).digest("hex");
 }
 function persistOtpState() {
   pruneOtpState(serverOtpState);
@@ -8937,7 +10336,11 @@ async function flushPgWrites() {
     if (k === "meta") entries.push({ key: "meta", value: serverMeta });
     if (k === "integrations") entries.push({ key: "integrations", value: serverIntegrations });
     if (k === "otp_state") entries.push({ key: "otp_state", value: serverOtpState });
+    if (k === "demo_access" && activeDemoAccessController) {
+      entries.push({ key: "demo_access", value: activeDemoAccessController.exportState() });
+    }
   }
+  if (entries.length === 0) return;
   try {
     await savePgEntries(entries);
   } catch (err) {
@@ -8995,6 +10398,40 @@ function syncCredsFromUsers(users) {
   if (changed) {
     writeFileAtomic(CREDS_FILE, JSON.stringify(serverCreds, null, 2));
   }
+}
+var REQUIRED_HOSPITAL_OWNER_STORE_PERMISSIONS = [
+  "store.view",
+  "store.create",
+  "store.update",
+  "store.approve",
+  "store.export"
+];
+function reconcileStoreOwnerPermissions() {
+  const ts = (/* @__PURE__ */ new Date()).toISOString();
+  let changed = false;
+  for (const r of serverDb.roles || []) {
+    if (r.code === "hospital_owner" && r.isSystem && r.deletedAt === null && Array.isArray(r.permissions)) {
+      let roleChanged = false;
+      for (const perm of REQUIRED_HOSPITAL_OWNER_STORE_PERMISSIONS) {
+        if (!r.permissions.includes(perm)) {
+          r.permissions.push(perm);
+          roleChanged = true;
+        }
+      }
+      if (roleChanged) {
+        r.version = (r.version || 1) + 1;
+        r.updatedAt = ts;
+        changed = true;
+      }
+    }
+  }
+  if (changed) {
+    try {
+      writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
+    } catch {
+    }
+  }
+  return changed;
 }
 function reconcileFounderAccount() {
   const ts = (/* @__PURE__ */ new Date()).toISOString();
@@ -9235,14 +10672,14 @@ function sanitizeDbForClient(db) {
 }
 function listBackupFiles() {
   try {
-    if (!fs.existsSync(BACKUP_DIR)) return [];
-    return fs.readdirSync(BACKUP_DIR).filter((f) => f.endsWith(".json")).sort().reverse();
+    if (!fs2.existsSync(BACKUP_DIR)) return [];
+    return fs2.readdirSync(BACKUP_DIR).filter((f) => f.endsWith(".json")).sort().reverse();
   } catch {
     return [];
   }
 }
 function sha256Hex(content) {
-  return crypto4.createHash("sha256").update(content, "utf8").digest("hex");
+  return crypto6.createHash("sha256").update(content, "utf8").digest("hex");
 }
 function createBackupSnapshot(prefix = "auto", force = false) {
   if (IS_VERCEL && prefix === "auto") {
@@ -9264,7 +10701,7 @@ function createBackupSnapshot(prefix = "auto", force = false) {
   const checksum = sha256Hex(payload);
   const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
   const fileName = `${prefix}-rev${serverMeta.revision}-${stamp}.json`;
-  const target = path.resolve(BACKUP_DIR, fileName);
+  const target = path2.resolve(BACKUP_DIR, fileName);
   writeFileAtomic(target, payload);
   const bytes = Buffer.byteLength(payload, "utf8");
   const createdAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -9272,9 +10709,9 @@ function createBackupSnapshot(prefix = "auto", force = false) {
   if (files.length > MAX_ROLLING_BACKUPS) {
     for (const stale of files.slice(MAX_ROLLING_BACKUPS)) {
       try {
-        const stalePath = path.resolve(BACKUP_DIR, stale);
-        if (stalePath.startsWith(BACKUP_DIR + path.sep)) {
-          fs.unlinkSync(stalePath);
+        const stalePath = path2.resolve(BACKUP_DIR, stale);
+        if (stalePath.startsWith(BACKUP_DIR + path2.sep)) {
+          fs2.unlinkSync(stalePath);
         }
       } catch {
       }
@@ -9302,7 +10739,7 @@ function getBackupStatusSummary() {
     maxRollingBackups: MAX_ROLLING_BACKUPS,
     recentBackups: files.slice(0, 8).map((name) => {
       try {
-        const st = fs.statSync(path.resolve(BACKUP_DIR, name));
+        const st = fs2.statSync(path2.resolve(BACKUP_DIR, name));
         return { name, bytes: st.size, createdAt: st.mtime.toISOString() };
       } catch {
         return { name, bytes: 0, createdAt: "" };
@@ -9314,8 +10751,8 @@ function loadServerState() {
   ensureDataDirs();
   if (!normalizeEnvValue(process.env.JWT_SECRET)) {
     try {
-      if (fs.existsSync(LOCAL_SECRET_FILE)) {
-        const persisted = fs.readFileSync(LOCAL_SECRET_FILE, "utf8").trim();
+      if (fs2.existsSync(LOCAL_SECRET_FILE)) {
+        const persisted = fs2.readFileSync(LOCAL_SECRET_FILE, "utf8").trim();
         if (persisted.length >= 32) {
           TOKEN_SECRET = persisted;
         } else {
@@ -9327,27 +10764,27 @@ function loadServerState() {
     } catch {
     }
   }
-  if (fs.existsSync(CREDS_FILE)) {
+  if (fs2.existsSync(CREDS_FILE)) {
     try {
-      serverCreds = JSON.parse(fs.readFileSync(CREDS_FILE, "utf8"));
+      serverCreds = JSON.parse(fs2.readFileSync(CREDS_FILE, "utf8"));
     } catch {
       serverCreds = {};
     }
   } else {
     serverCreds = {};
   }
-  if (fs.existsSync(INTEGRATIONS_FILE)) {
+  if (fs2.existsSync(INTEGRATIONS_FILE)) {
     try {
-      serverIntegrations = JSON.parse(fs.readFileSync(INTEGRATIONS_FILE, "utf8"));
+      serverIntegrations = JSON.parse(fs2.readFileSync(INTEGRATIONS_FILE, "utf8"));
     } catch {
       serverIntegrations = {};
     }
   } else {
     serverIntegrations = {};
   }
-  if (fs.existsSync(OTP_STATE_FILE)) {
+  if (fs2.existsSync(OTP_STATE_FILE)) {
     try {
-      const rawOtp = JSON.parse(fs.readFileSync(OTP_STATE_FILE, "utf8"));
+      const rawOtp = JSON.parse(fs2.readFileSync(OTP_STATE_FILE, "utf8"));
       serverOtpState = {
         version: 1,
         challenges: Array.isArray(rawOtp.challenges) ? rawOtp.challenges : [],
@@ -9361,20 +10798,21 @@ function loadServerState() {
   } else {
     serverOtpState = createEmptyOtpState();
   }
-  if (fs.existsSync(META_FILE)) {
+  if (fs2.existsSync(META_FILE)) {
     try {
-      serverMeta = JSON.parse(fs.readFileSync(META_FILE, "utf8"));
+      serverMeta = JSON.parse(fs2.readFileSync(META_FILE, "utf8"));
       if (!serverMeta.tombstones) serverMeta.tombstones = {};
       if (!Array.isArray(serverMeta.processedMutations)) serverMeta.processedMutations = [];
     } catch {
       serverMeta = { revision: 1, updatedAt: (/* @__PURE__ */ new Date()).toISOString(), processedMutations: [], tombstones: {} };
     }
   }
-  if (fs.existsSync(DB_FILE)) {
+  if (fs2.existsSync(DB_FILE)) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
+      const parsed = JSON.parse(fs2.readFileSync(DB_FILE, "utf8"));
       if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
         serverDb = parsed;
+        reconcileStoreOwnerPermissions();
         syncCredsFromUsers(serverDb.users);
         reconcileFounderAccount();
         if (listBackupFiles().length === 0) {
@@ -9407,6 +10845,7 @@ async function ensurePgStateLoaded(forceCheck = true) {
       const parsed = bundle.db;
       if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
         serverDb = parsed;
+        reconcileStoreOwnerPermissions();
         serverCreds = bundle.creds || {};
         if (bundle.integrations && typeof bundle.integrations === "object") {
           serverIntegrations = bundle.integrations;
@@ -9433,12 +10872,17 @@ async function ensurePgStateLoaded(forceCheck = true) {
           lastBackupChecksum: m.lastBackupChecksum ?? null,
           backupCount: m.backupCount ?? 0
         };
+        if (bundle.demo_access && typeof bundle.demo_access === "object") {
+          pendingDemoAccessPgSnapshot = bundle.demo_access;
+          activeDemoAccessController?.hydrateState(bundle.demo_access);
+        }
         const reconciled = reconcileFounderAccount();
         if (reconciled) {
           await flushPgWrites();
         }
         const info2 = await getPgMetaRevision();
         pgLastCredsUpdatedAt = info2?.credsUpdatedAt ?? null;
+        pgLastDemoAccessUpdatedAt = info2?.demoAccessUpdatedAt ?? null;
         pgLoaded = true;
         return;
       }
@@ -9454,12 +10898,13 @@ async function ensurePgStateLoaded(forceCheck = true) {
     await flushPgWrites();
     const info = await getPgMetaRevision();
     pgLastCredsUpdatedAt = info?.credsUpdatedAt ?? null;
+    pgLastDemoAccessUpdatedAt = info?.demoAccessUpdatedAt ?? null;
     pgLoaded = true;
     return;
   }
   if (forceCheck) {
     const info = await getPgMetaRevision();
-    if (info && (info.revision > serverMeta.revision || info.credsUpdatedAt && info.credsUpdatedAt !== pgLastCredsUpdatedAt)) {
+    if (info && (info.revision > serverMeta.revision || info.credsUpdatedAt && info.credsUpdatedAt !== pgLastCredsUpdatedAt || info.demoAccessUpdatedAt && info.demoAccessUpdatedAt !== pgLastDemoAccessUpdatedAt)) {
       const bundle = await loadPgBundle();
       if (bundle) {
         const parsed = bundle.db;
@@ -9479,6 +10924,10 @@ async function ensurePgStateLoaded(forceCheck = true) {
               dailyCounter: rawOtp.dailyCounter && typeof rawOtp.dailyCounter.dateKey === "string" ? rawOtp.dailyCounter : { dateKey: todayDateKey(), count: 0 }
             };
           }
+          if (bundle.demo_access && typeof bundle.demo_access === "object") {
+            pendingDemoAccessPgSnapshot = bundle.demo_access;
+            activeDemoAccessController?.hydrateState(bundle.demo_access);
+          }
           const m = bundle.meta || {};
           serverMeta = {
             ...serverMeta,
@@ -9487,11 +10936,13 @@ async function ensurePgStateLoaded(forceCheck = true) {
             tombstones: m.tombstones && typeof m.tombstones === "object" ? m.tombstones : {}
           };
           pgLastCredsUpdatedAt = info.credsUpdatedAt ?? pgLastCredsUpdatedAt;
+          pgLastDemoAccessUpdatedAt = info.demoAccessUpdatedAt ?? pgLastDemoAccessUpdatedAt;
           const reconciled = reconcileFounderAccount();
           if (reconciled) {
             await flushPgWrites();
             const refreshed = await getPgMetaRevision();
             pgLastCredsUpdatedAt = refreshed?.credsUpdatedAt ?? pgLastCredsUpdatedAt;
+            pgLastDemoAccessUpdatedAt = refreshed?.demoAccessUpdatedAt ?? pgLastDemoAccessUpdatedAt;
           }
         }
       }
@@ -9559,6 +11010,7 @@ function analyzeDb(db) {
   };
 }
 function getAllowedTenantsForClaims(claims) {
+  if (claims.isDemoAccess) return /* @__PURE__ */ new Set([DEMO_TENANT_ID]);
   if (claims.isSuperAdmin) return null;
   const set = /* @__PURE__ */ new Set();
   for (const m of serverDb.memberships || []) {
@@ -9581,6 +11033,12 @@ function extractAuthClaims(req, allowQueryToken = false) {
   const parsed = verifyToken(token);
   if (!parsed || typeof parsed.sub !== "string") return null;
   if (parsed.kind === "guest_consult" || parsed.kind === "patient_select") return null;
+  if (parsed.kind === "demo_access") {
+    if (!activeDemoAccessController) return null;
+    const result = activeDemoAccessController.validateTokenClaims(parsed);
+    if (!result.ok) return null;
+    return result.claims;
+  }
   if (parsed.kind === "patient_otp" || parsed.kind === "patient_portal") {
     const patientId = typeof parsed.patientId === "string" ? parsed.patientId : parsed.sub;
     const tenantId = String(parsed.tenantId || "");
@@ -9792,7 +11250,7 @@ function filterDbForPatientSession(db, claims) {
     appointments: (sanitized.appointments || []).filter((a) => a.tenantId === tid && allowedPatientIds.has(a.patientId) && a.deletedAt === null),
     queueTokens: (sanitized.queueTokens || []).filter((q) => q.tenantId === tid && allowedPatientIds.has(q.patientId) && q.deletedAt === null),
     labReportVersions: (sanitized.labReportVersions || []).filter(
-      (r) => r.tenantId === tid && allowedPatientIds.has(r.patientId) && r.status === "released" && r.deletedAt === null
+      (r) => r.tenantId === tid && allowedPatientIds.has(r.patientId) && allowedPatients.some((p) => p.id === r.patientId && p.hospitalId === r.hospitalId) && r.status === "released" && !r.isDraftPreview && r.deletedAt === null
     ),
     radOrders: (sanitized.radOrders || []).filter(
       (r) => r.tenantId === tid && allowedPatientIds.has(r.patientId) && r.status === "final" && r.deletedAt === null
@@ -9845,7 +11303,7 @@ function appendServerAudit(actor, action, resource, recordId, summary) {
   serverDb.auditSequence = (serverDb.auditSequence || 0) + 1;
   serverDb.auditEvents = serverDb.auditEvents || [];
   serverDb.auditEvents.unshift({
-    id: `aud-${crypto4.randomBytes(6).toString("hex")}`,
+    id: `aud-${crypto6.randomBytes(6).toString("hex")}`,
     tenantId: actor.tenantId,
     hospitalId: actor.hospitalId,
     branchId: actor.branchId,
@@ -9866,7 +11324,7 @@ function appendServerAudit(actor, action, resource, recordId, summary) {
     deletedAt: null
   });
 }
-function filterDbForAllowedTenants(db, allowedTenantIds) {
+function filterDbForAllowedTenants(db, allowedTenantIds, includePlatform = true) {
   const sanitized = sanitizeDbForClient(db);
   if (allowedTenantIds === null) return sanitized;
   const branchToTenant = /* @__PURE__ */ new Map();
@@ -9900,13 +11358,13 @@ function filterDbForAllowedTenants(db, allowedTenantIds) {
       filtered[key] = value.filter((row) => {
         const rec = row;
         if (typeof rec.tenantId === "string") {
-          return allowedTenantIds.has(rec.tenantId) || rec.tenantId === "platform";
+          return allowedTenantIds.has(rec.tenantId) || includePlatform && rec.tenantId === "platform";
         }
         if (typeof rec.branchId === "string") {
           const tid = branchToTenant.get(rec.branchId);
           return tid ? allowedTenantIds.has(tid) : false;
         }
-        return true;
+        return includePlatform;
       });
     }
   }
@@ -10063,7 +11521,7 @@ async function createApiApp() {
     next();
   });
   if (isPgEnabled() && !DJANGO_BACKEND_URL) {
-    app.use("/api/v1", async (req, res, next) => {
+    app.use(["/api/v1", "/api/admin", "/api/demo"], async (req, res, next) => {
       try {
         if (req.path !== "/sync/events") {
           await ensurePgStateLoaded(true);
@@ -10076,6 +11534,7 @@ async function createApiApp() {
           flushPgWrites().then(async () => {
             const info = await getPgMetaRevision().catch(() => null);
             if (info?.credsUpdatedAt) pgLastCredsUpdatedAt = info.credsUpdatedAt;
+            if (info?.demoAccessUpdatedAt) pgLastDemoAccessUpdatedAt = info.demoAccessUpdatedAt;
             origJson(body);
           }).catch((err) => {
             console.error("[taqvion] pg flush error:", err);
@@ -10116,6 +11575,73 @@ async function createApiApp() {
       }
     });
   } else {
+    activeDemoAccessController = createDemoAccessController({
+      dataDir: DATA_DIR,
+      getServerDb: () => serverDb,
+      hashPasswordScrypt,
+      verifyPasswordScrypt,
+      signToken,
+      verifyToken,
+      revokeJti: (jti) => revokedTokenJtis.add(jti),
+      requireSuperAdmin: (req, res) => {
+        const claims = requireAuth(req, res);
+        if (!claims) return null;
+        if (!claims.isSuperAdmin || claims.isDemoAccess) {
+          res.status(403).json({
+            code: "FORBIDDEN",
+            message: "Founder / Platform Super Admin access required."
+          });
+          return null;
+        }
+        const liveUser = serverDb.users.find((u) => u.id === claims.sub && u.deletedAt === null);
+        return {
+          sub: claims.sub,
+          email: claims.email,
+          userName: liveUser?.fullName || "Platform Super Admin"
+        };
+      },
+      writeFileAtomic
+    });
+    if (pendingDemoAccessPgSnapshot) {
+      activeDemoAccessController.hydrateState(pendingDemoAccessPgSnapshot);
+    }
+    activeDemoAccessController.registerRoutes(app);
+    app.use("/api/v1", (req, res, next) => {
+      const auth = String(req.headers.authorization || "");
+      const queryToken = req.path === "/sync/events" && typeof req.query.token === "string" ? req.query.token.trim() : "";
+      const rawToken = auth.startsWith("Bearer ") ? auth.slice(7).trim() : queryToken;
+      if (!rawToken) {
+        next();
+        return;
+      }
+      const parsed = verifyToken(rawToken);
+      if (!parsed || parsed.kind !== "demo_access") {
+        next();
+        return;
+      }
+      const method = req.method.toUpperCase();
+      const isAllowedRead = method === "GET" || method === "HEAD" || method === "OPTIONS";
+      const isLogout = method === "POST" && req.path === "/auth/logout";
+      if (isLogout) {
+        next();
+        return;
+      }
+      if (!isAllowedRead) {
+        res.status(403).json({
+          code: "DEMO_SANDBOX_READ_ONLY",
+          message: "This action is restricted inside the isolated demo environment."
+        });
+        return;
+      }
+      if (req.path.startsWith("/backups") || req.path.startsWith("/migration") || req.path.startsWith("/integrations/google") || req.path.startsWith("/integrations/whatsapp") || req.path.startsWith("/integrations/video") || req.path.startsWith("/admin/")) {
+        res.status(403).json({
+          code: "DEMO_FORBIDDEN",
+          message: "You do not have permission to access this demo panel."
+        });
+        return;
+      }
+      next();
+    });
     app.get("/api/v1/health", (_req, res) => {
       const backup = getBackupStatusSummary();
       res.json({
@@ -10152,7 +11678,7 @@ async function createApiApp() {
       res.setHeader("X-Accel-Buffering", "no");
       res.flushHeaders?.();
       const client = {
-        id: crypto4.randomUUID(),
+        id: crypto6.randomUUID(),
         res,
         userId: claims.sub,
         isSuperAdmin: claims.isSuperAdmin,
@@ -10343,6 +11869,13 @@ async function createApiApp() {
         return;
       }
       const verifiedSuperAdmin = isFounderAccount(user);
+      if (!verifiedSuperAdmin && user.isDemoAccount) {
+        res.status(403).json({
+          code: "DEMO_AUTH_REQUIRED",
+          message: "Demo accounts require authorized credentials. Please sign in using Login for Demo View."
+        });
+        return;
+      }
       const allMemberships = serverDb.memberships.filter(
         (m) => m.userId === user.id && m.deletedAt === null
       );
@@ -10382,6 +11915,9 @@ async function createApiApp() {
       if (!activeRole) {
         res.status(403).json({ code: "ROLE_MISSING", message: "Assigned role definition is missing." });
         return;
+      }
+      if (activeRole.code === "hospital_owner" && activeRole.isSystem) {
+        reconcileStoreOwnerPermissions();
       }
       if (activeRole.code === "super_admin" && !verifiedSuperAdmin) {
         res.status(403).json({ code: "FORBIDDEN", message: "Platform Super Admin access is restricted." });
@@ -10442,153 +11978,18 @@ async function createApiApp() {
         session
       });
     });
-    const isAllowedHospitalDemoUser = (u) => {
-      if (u.deletedAt !== null || !u.isActive || !u.isDemoAccount) return false;
-      if (u.isSuperAdmin || isFounderAccount(u)) return false;
-      const normEmail = u.email.trim().toLowerCase();
-      if (normEmail === getFounderEmail() || normEmail === "superadmin@taqvion.ai") return false;
-      if (u.tenantId === "platform") return false;
-      const usableMems = (serverDb.memberships || []).filter(
-        (m) => m.userId === u.id && m.deletedAt === null && m.isActive && m.status !== "revoked"
-      );
-      const roleIds = new Set(usableMems.flatMap((m) => m.roleIds || []));
-      const roles = (serverDb.roles || []).filter((r) => roleIds.has(r.id) && r.deletedAt === null);
-      if (roles.length === 0) return false;
-      if (roles.every((r) => r.code === "patient_portal")) return false;
-      return true;
-    };
-    const getUsableHospitalMemberships = (userId) => serverDb.memberships.filter((m) => {
-      if (m.userId !== userId || m.deletedAt !== null) return false;
-      if (!m.isActive || m.status === "inactive" || m.status === "revoked") return false;
-      if (!Array.isArray(m.roleIds) || m.roleIds.length === 0) return false;
-      if (m.tenantId === "platform") return false;
-      const tenant = serverDb.tenants.find((t) => t.id === m.tenantId && t.deletedAt === null);
-      return Boolean(tenant && tenant.subscriptionStatus !== "suspended");
-    });
     app.get("/api/v1/auth/demo-accounts", (_req, res) => {
-      const accounts = serverDb.users.filter((u) => isAllowedHospitalDemoUser(u)).map((u) => {
-        const usableMems = getUsableHospitalMemberships(u.id);
-        const mem = usableMems[0];
-        if (!mem) return null;
-        const roles = mem.roleIds.map((rid) => serverDb.roles.find((r) => r.id === rid && r.deletedAt === null)).filter((r) => Boolean(r));
-        if (roles.some((r) => r.code === "super_admin")) return null;
-        const tenant = serverDb.tenants.find((t) => t.id === mem.tenantId);
-        return {
-          userId: u.id,
-          fullName: u.fullName,
-          email: u.email,
-          roleLabel: roles.map((r) => r.name).join(" / ") || u.designation,
-          tenantName: tenant?.name ?? mem.tenantId
-        };
-      }).filter((x) => Boolean(x));
       res.json({
-        accounts,
+        accounts: [],
         founderLocked: true,
-        founderEmail: getFounderEmail()
+        demoProtected: true,
+        message: "Public demo access is disabled. Use Login for Demo View with authorized credentials."
       });
     });
-    app.post("/api/v1/auth/demo-login", (req, res) => {
-      const email = String(req.body?.email || "").trim().toLowerCase();
-      if (!email) {
-        res.status(400).json({ code: "VALIDATION_ERROR", message: "Demo account email is required." });
-        return;
-      }
-      if (email === getFounderEmail() || email === "superadmin@taqvion.ai") {
-        res.status(403).json({
-          code: "FOUNDER_LOCKED",
-          message: "Platform Super Admin is locked. Sign in with your founder email and password."
-        });
-        return;
-      }
-      const user = serverDb.users.find(
-        (u) => u.deletedAt === null && u.email.trim().toLowerCase() === email
-      );
-      if (!user || !isAllowedHospitalDemoUser(user)) {
-        res.status(403).json({
-          code: "DEMO_ACCESS_DENIED",
-          message: "This account is not available for demo sign-in. Please use email and password."
-        });
-        return;
-      }
-      const usableMems = getUsableHospitalMemberships(user.id);
-      if (usableMems.length === 0) {
-        res.status(403).json({
-          code: "NO_ACTIVE_MEMBERSHIP",
-          message: "No active hospital membership found for this demo account."
-        });
-        return;
-      }
-      const mem = usableMems[0];
-      const activeRole = serverDb.roles.find(
-        (r) => r.id === mem.roleIds[0] && r.deletedAt === null
-      );
-      if (!activeRole || activeRole.code === "super_admin") {
-        res.status(403).json({
-          code: "FORBIDDEN",
-          message: "Demo sign-in is restricted to hospital roles only."
-        });
-        return;
-      }
-      const { token, exp } = signToken({
-        sub: user.id,
-        email: user.email,
-        tenantId: mem.tenantId,
-        hospitalId: mem.hospitalId,
-        isSuperAdmin: false
-      });
-      appendServerAudit(
-        {
-          userId: user.id,
-          userName: user.fullName,
-          actorRole: activeRole.name,
-          tenantId: mem.tenantId,
-          hospitalId: mem.hospitalId,
-          branchId: mem.branchId
-        },
-        "login",
-        "session",
-        user.id,
-        `Demo panel sign-in for ${user.email}`
-      );
-      writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
-      const availableHospitals = usableMems.map((m) => {
-        const tenant = serverDb.tenants.find((t) => t.id === m.tenantId);
-        const hospital = serverDb.hospitals.find((h) => h.id === m.hospitalId);
-        return {
-          membershipId: m.id,
-          tenantId: m.tenantId,
-          tenantName: tenant?.name ?? m.tenantId,
-          hospitalId: m.hospitalId,
-          hospitalName: hospital?.name ?? m.hospitalId,
-          branchId: m.branchId,
-          roleIds: [...m.roleIds]
-        };
-      });
-      const session = {
-        userId: user.id,
-        userName: user.fullName,
-        userEmail: user.email,
-        tenantId: mem.tenantId,
-        hospitalId: mem.hospitalId,
-        branchId: mem.branchId,
-        allowedBranchIds: [...mem.allowedBranchIds],
-        activeRoleId: activeRole.id,
-        activeRoleCode: activeRole.code,
-        activeRoleName: activeRole.name,
-        availableRoleIds: [...mem.roleIds],
-        permissions: [...activeRole.permissions],
-        isSuperAdmin: false,
-        loginAt: (/* @__PURE__ */ new Date()).toISOString(),
-        sessionToken: token,
-        availableHospitals,
-        passwordResetRequired: false
-      };
-      res.json({
-        accessToken: token,
-        expiresAt: new Date(exp * 1e3).toISOString(),
-        userId: user.id,
-        tenantId: mem.tenantId,
-        session
+    app.post("/api/v1/auth/demo-login", (_req, res) => {
+      res.status(403).json({
+        code: "DEMO_AUTH_REQUIRED",
+        message: "Public demo auto-login has been disabled. Please sign in at /demo-login with your authorized demo credentials."
       });
     });
     app.post("/api/v1/auth/change-password", (req, res) => {
@@ -10662,7 +12063,11 @@ async function createApiApp() {
         );
       }
       if (!target) {
-        res.status(404).json({ code: "NOT_FOUND", message: "User not found." });
+        const who = targetEmail || targetUserId;
+        res.status(404).json({
+          code: "NOT_FOUND",
+          message: claims.isSuperAdmin ? `User account (${who}) was not found on the central server. Please ensure the account is synced or provisioned before setting its password.` : "User not found."
+        });
         return;
       }
       if (target.id === FOUNDER_USER_ID && !claims.isSuperAdmin) {
@@ -10713,7 +12118,9 @@ async function createApiApp() {
       const auth = String(req.headers.authorization || "");
       if (auth.startsWith("Bearer ")) {
         const claims = verifyToken(auth.slice(7).trim());
-        if (claims && typeof claims.jti === "string") {
+        if (claims && claims.kind === "demo_access") {
+          activeDemoAccessController?.revokeSessionByParsed(claims);
+        } else if (claims && typeof claims.jti === "string") {
           revokedTokenJtis.add(claims.jti);
         }
       }
@@ -11098,7 +12505,7 @@ async function createApiApp() {
         const ba = Buffer.from(a, "utf8");
         const bb = Buffer.from(b, "utf8");
         if (ba.length !== bb.length) return false;
-        return crypto4.timingSafeEqual(ba, bb);
+        return crypto6.timingSafeEqual(ba, bb);
       };
       const uhidNorm = rawUhid ? normalizeUhid(rawUhid) : "";
       const dobNorm = rawDob ? normalizeDob(rawDob) : "";
@@ -11280,7 +12687,7 @@ async function createApiApp() {
           ch.status = "invalidated";
         }
       }
-      const challengeId = `potp-${crypto4.randomUUID()}`;
+      const challengeId = `potp-${crypto6.randomUUID()}`;
       const ts = new Date(nowMs).toISOString();
       const expiresAt = new Date(nowMs + cfg.expirySeconds * 1e3).toISOString();
       if (matchedPatients.length === 0) {
@@ -11762,6 +13169,40 @@ async function createApiApp() {
       const claims = requireAuth(req, res);
       if (!claims) return;
       const backup = getBackupStatusSummary();
+      if (claims.isDemoAccess) {
+        if (claims.demoActivePanel === "patient_portal") {
+          const demoPat = serverDb.patients.find(
+            (p) => p.id === "pat-arogya-1" && p.tenantId === DEMO_TENANT_ID && p.deletedAt === null
+          );
+          res.json({
+            revision: serverMeta.revision,
+            updatedAt: serverMeta.updatedAt,
+            backend: "express-demo-sandbox",
+            lastBackupAt: null,
+            backupCount: 0,
+            lastBackupChecksum: null,
+            db: filterDbForPatientSession(serverDb, {
+              ...claims,
+              isPatientPortal: true,
+              tenantId: DEMO_TENANT_ID,
+              hospitalId: demoPat?.hospitalId ?? claims.hospitalId,
+              patientId: demoPat?.id ?? "pat-arogya-1",
+              patientMobile: demoPat?.mobile ?? ""
+            })
+          });
+          return;
+        }
+        res.json({
+          revision: serverMeta.revision,
+          updatedAt: serverMeta.updatedAt,
+          backend: "express-demo-sandbox",
+          lastBackupAt: null,
+          backupCount: 0,
+          lastBackupChecksum: null,
+          db: filterDbForAllowedTenants(serverDb, /* @__PURE__ */ new Set([DEMO_TENANT_ID]), false)
+        });
+        return;
+      }
       if (claims.isPatientPortal) {
         res.json({
           revision: serverMeta.revision,
@@ -11917,6 +13358,503 @@ async function createApiApp() {
         db: filterDbForAllowedTenants(serverDb, allowed)
       });
     });
+    app.post("/api/v1/platform/tenants/provision", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const liveActor = (serverDb.users || []).find(
+        (u) => u.id === claims.sub && u.deletedAt === null && u.isActive
+      );
+      if (!claims.isSuperAdmin || claims.isDemoAccess || !isFounderAccount(liveActor)) {
+        res.status(403).json({
+          code: "FORBIDDEN",
+          message: "Only TAQVION Founder / Platform Super Admin can onboard a new hospital tenant."
+        });
+        return;
+      }
+      const body = req.body || {};
+      const idempotencyKey = String(body.idempotencyKey || "").trim().slice(0, 128);
+      const sourceClientId = String(req.headers["x-client-id"] || body.clientId || "").trim();
+      if (idempotencyKey && serverMeta.provisionedKeys?.[idempotencyKey]) {
+        const prev = serverMeta.provisionedKeys[idempotencyKey];
+        const prevTenant = (serverDb.tenants || []).find((t) => t.id === prev.tenantId && t.deletedAt === null);
+        const prevHospital = (serverDb.hospitals || []).find((h) => h.id === prev.hospitalId && h.deletedAt === null);
+        const prevBranch = (serverDb.branches || []).find((b) => b.id === prev.branchId && b.deletedAt === null);
+        const prevOwner = (serverDb.users || []).find((u) => u.id === prev.ownerUserId && u.deletedAt === null);
+        if (prevTenant && prevHospital && prevBranch && prevOwner) {
+          res.status(200).json({
+            ok: true,
+            deduplicated: true,
+            revision: serverMeta.revision,
+            updatedAt: serverMeta.updatedAt,
+            tenant: prevTenant,
+            hospital: prevHospital,
+            branch: prevBranch,
+            owner: {
+              id: prevOwner.id,
+              fullName: prevOwner.fullName,
+              email: prevOwner.email,
+              username: prevOwner.username,
+              requirePasswordChange: Boolean(prevOwner.passwordResetRequired),
+              founderPasswordPreserved: isFounderAccount(prevOwner)
+            },
+            db: filterDbForAllowedTenants(serverDb, null)
+          });
+          return;
+        }
+      }
+      const organizationName = String(body.organizationName || "").trim();
+      const legalName = String(body.legalName || "").trim();
+      const edition = String(body.edition || "growth").trim();
+      const subscriptionStatus = String(body.subscriptionStatus || "active").trim();
+      const hospitalName = String(body.hospitalName || "").trim();
+      const hospitalCode = String(body.hospitalCode || "").trim().toUpperCase();
+      const registrationNumber = String(body.registrationNumber || "").trim();
+      const gstin = String(body.gstin || "").trim().toUpperCase();
+      const branchName = String(body.branchName || "").trim();
+      const branchCode = String(body.branchCode || "").trim().toUpperCase();
+      const city = String(body.city || "").trim();
+      const state = String(body.state || "").trim();
+      const pinCode = String(body.pinCode || "").trim();
+      const hospitalPhone = String(body.hospitalPhone || "").trim();
+      const hospitalEmail = String(body.hospitalEmail || "").trim().toLowerCase();
+      const ownerName = String(body.ownerName || "").trim();
+      const ownerEmail = String(body.ownerEmail || "").trim().toLowerCase();
+      const rawOwnerUsername = String(body.ownerUsername || "").trim().toLowerCase();
+      const ownerUsername = rawOwnerUsername || void 0;
+      const ownerMobile = String(body.ownerMobile || "").trim();
+      const ownerPassword = String(body.ownerPassword || "");
+      const requirePasswordChange = body.requirePasswordChange !== false;
+      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+      if (organizationName.length < 3 || legalName.length < 3) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Organisation display name and registered legal name (min 3 chars) are required." });
+        return;
+      }
+      if (!["starter", "growth", "enterprise"].includes(edition)) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Invalid subscription edition." });
+        return;
+      }
+      if (!["trial", "active"].includes(subscriptionStatus)) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Initial subscription status must be trial or active." });
+        return;
+      }
+      if (hospitalName.length < 3 || hospitalCode.length < 2 || hospitalCode.length > 6) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Hospital name (min 3 chars) and hospital short code (2-6 chars) are required." });
+        return;
+      }
+      if (registrationNumber.length < 4) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Clinical establishment registration number (min 4 chars) is required." });
+        return;
+      }
+      if (gstin.length !== 15) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "GSTIN must be exactly 15 characters." });
+        return;
+      }
+      if (branchName.length < 3 || branchCode.length < 2 || branchCode.length > 6) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Main branch name (min 3 chars) and branch code (2-6 chars) are required." });
+        return;
+      }
+      if (city.length < 2 || state.length < 2 || !/^\d{6}$/.test(pinCode)) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Valid city, state, and 6-digit PIN code are required." });
+        return;
+      }
+      if (hospitalPhone.length < 8 || !emailRegex.test(hospitalEmail || ownerEmail)) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Valid hospital phone (min 8 chars) and official email are required." });
+        return;
+      }
+      if (ownerName.length < 3 || !emailRegex.test(ownerEmail)) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Owner full name (min 3 chars) and valid work email are required." });
+        return;
+      }
+      if (ownerUsername && !/^[a-z0-9._-]{3,40}$/.test(ownerUsername)) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Owner username must be 3-40 characters using letters, numbers, dots, underscores, or hyphens." });
+        return;
+      }
+      if (!/^\d{10}$/.test(ownerMobile)) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Owner mobile number must be exactly 10 digits." });
+        return;
+      }
+      const existingOwner = (serverDb.users || []).find(
+        (u) => u.email.trim().toLowerCase() === ownerEmail
+      );
+      const isLinkingFounder = Boolean(existingOwner && isFounderAccount(existingOwner)) || ownerEmail === getFounderEmail();
+      if (!isLinkingFounder && ownerPassword.length < 8) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Initial owner password must be at least 8 characters." });
+        return;
+      }
+      if (existingOwner && existingOwner.deletedAt !== null) {
+        res.status(409).json({ code: "OWNER_ARCHIVED", message: `An archived user account already exists for ${ownerEmail}. Please use a different owner email.` });
+        return;
+      }
+      if (existingOwner && !existingOwner.isActive) {
+        res.status(409).json({ code: "OWNER_INACTIVE", message: `Owner account ${ownerEmail} is deactivated and cannot be assigned to a new hospital.` });
+        return;
+      }
+      if (existingOwner && existingOwner.isDemoAccount && !isLinkingFounder) {
+        res.status(409).json({ code: "OWNER_IS_DEMO", message: `${ownerEmail} belongs to a demo account and cannot own a real hospital tenant.` });
+        return;
+      }
+      if (ownerUsername) {
+        const takenUsername = (serverDb.users || []).find(
+          (u) => u.deletedAt === null && u.username?.trim().toLowerCase() === ownerUsername
+        );
+        if (takenUsername && takenUsername.email.trim().toLowerCase() !== ownerEmail) {
+          res.status(409).json({ code: "USERNAME_TAKEN", message: `Username "${ownerUsername}" is already in use by another account.` });
+          return;
+        }
+      }
+      const activeTenants = (serverDb.tenants || []).filter((t) => t.deletedAt === null);
+      const dupTenant = activeTenants.find((t) => t.name.trim().toLowerCase() === organizationName.toLowerCase());
+      if (dupTenant) {
+        res.status(409).json({
+          code: "DUPLICATE_TENANT",
+          message: `An organisation named "${dupTenant.name}" already exists. Please open Tenants & Modules or choose a unique name.`
+        });
+        return;
+      }
+      const activeHospitals = (serverDb.hospitals || []).filter((h) => h.deletedAt === null);
+      const dupHosp = activeHospitals.find(
+        (h) => h.code.trim().toUpperCase() === hospitalCode || h.registrationNumber.trim().toLowerCase() === registrationNumber.toLowerCase()
+      );
+      if (dupHosp) {
+        res.status(409).json({
+          code: "DUPLICATE_HOSPITAL",
+          message: `A hospital with code "${dupHosp.code}" or registration number "${dupHosp.registrationNumber}" already exists (${dupHosp.name}).`
+        });
+        return;
+      }
+      const MODULE_KEYS = [
+        "opd",
+        "emr",
+        "lab",
+        "pharmacy",
+        "store",
+        "billing",
+        "insurance",
+        "ipd",
+        "er_icu_ot",
+        "support",
+        "portal",
+        "ai_assistant"
+      ];
+      const rawModules = body.modules && typeof body.modules === "object" ? body.modules : {};
+      const modules = {};
+      for (const key of MODULE_KEYS) {
+        modules[key] = Boolean(rawModules[key]);
+      }
+      const prevDbSnapshot = {
+        tenants: serverDb.tenants,
+        hospitals: serverDb.hospitals,
+        branches: serverDb.branches,
+        departments: serverDb.departments,
+        roles: serverDb.roles,
+        users: serverDb.users,
+        memberships: serverDb.memberships,
+        numberingConfigs: serverDb.numberingConfigs,
+        auditEvents: serverDb.auditEvents,
+        auditSequence: serverDb.auditSequence
+      };
+      const prevCredsSnapshot = { ...serverCreds };
+      const prevMetaSnapshot = {
+        ...serverMeta,
+        provisionedKeys: serverMeta.provisionedKeys ? { ...serverMeta.provisionedKeys } : void 0
+      };
+      const genId = (prefix) => `${prefix}-${Date.now().toString(36)}-${crypto6.randomBytes(4).toString("hex")}`;
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const tenantId = genId("ten");
+      const hospitalId = genId("hosp");
+      const branchId = genId("br");
+      const resolvedOwnerEmail = isLinkingFounder ? getFounderEmail() : ownerEmail;
+      const founderRecord = isLinkingFounder ? (serverDb.users || []).find((u) => u.id === FOUNDER_USER_ID && u.deletedAt === null) : void 0;
+      if (isLinkingFounder && !founderRecord) {
+        res.status(409).json({
+          code: "FOUNDER_MISSING",
+          message: "Founder account record could not be verified on the server."
+        });
+        return;
+      }
+      const ownerUserId = founderRecord ? founderRecord.id : existingOwner ? existingOwner.id : genId("usr");
+      const effectiveHospitalEmail = hospitalEmail || resolvedOwnerEmail;
+      try {
+        const tenant = {
+          id: tenantId,
+          tenantId,
+          name: organizationName,
+          legalName,
+          edition,
+          subscriptionStatus,
+          primaryContactName: ownerName,
+          primaryContactEmail: resolvedOwnerEmail,
+          primaryContactMobile: ownerMobile,
+          modules,
+          createdAt: ts,
+          createdBy: liveActor.id,
+          updatedAt: ts,
+          updatedBy: liveActor.id,
+          version: 1,
+          deletedAt: null
+        };
+        const hospital = {
+          id: hospitalId,
+          tenantId,
+          name: hospitalName,
+          code: hospitalCode,
+          registrationNumber,
+          gstin,
+          phone: hospitalPhone,
+          email: effectiveHospitalEmail,
+          address: {
+            line1: `${branchName} Campus`,
+            city,
+            state,
+            pinCode
+          },
+          letterhead: {
+            headerTitle: hospitalName,
+            headerSubtitle: `${organizationName} \xB7 ${city}`,
+            registrationLine: `Reg. No: ${registrationNumber} | GSTIN: ${gstin}`,
+            footerLine: `${city}, ${state} - ${pinCode} | Ph: ${hospitalPhone}`
+          },
+          createdAt: ts,
+          createdBy: liveActor.id,
+          updatedAt: ts,
+          updatedBy: liveActor.id,
+          version: 1,
+          deletedAt: null
+        };
+        const branch = {
+          id: branchId,
+          tenantId,
+          hospitalId,
+          name: branchName,
+          code: branchCode,
+          phone: hospitalPhone,
+          email: effectiveHospitalEmail,
+          address: {
+            line1: `${branchName} Campus`,
+            city,
+            state,
+            pinCode
+          },
+          isMain: true,
+          isActive: true,
+          createdAt: ts,
+          createdBy: liveActor.id,
+          updatedAt: ts,
+          updatedBy: liveActor.id,
+          version: 1,
+          deletedAt: null
+        };
+        const department = {
+          id: genId("dept"),
+          tenantId,
+          hospitalId,
+          branchId,
+          name: "General Medicine",
+          code: "GM",
+          type: "clinical",
+          isActive: true,
+          createdAt: ts,
+          createdBy: liveActor.id,
+          updatedAt: ts,
+          updatedBy: liveActor.id,
+          version: 1,
+          deletedAt: null
+        };
+        let ownerRoleId = "";
+        let adminRoleId = "";
+        const newRoles = Object.entries(ROLE_TEMPLATES).filter(([k]) => k !== "super_admin").map(([key, tpl]) => {
+          const roleId = genId(`role-${key}`);
+          if (key === "hospital_owner") ownerRoleId = roleId;
+          if (key === "hospital_admin") adminRoleId = roleId;
+          return {
+            id: roleId,
+            tenantId,
+            code: tpl.code,
+            name: tpl.name,
+            description: tpl.description,
+            isSystem: true,
+            permissions: [...tpl.permissions],
+            createdAt: ts,
+            createdBy: liveActor.id,
+            updatedAt: ts,
+            updatedBy: liveActor.id,
+            version: 1,
+            deletedAt: null
+          };
+        });
+        const nextUsers = [...serverDb.users || []];
+        let ownerRecordOut;
+        if (founderRecord) {
+          ownerRecordOut = founderRecord;
+        } else if (existingOwner) {
+          const updatedOwner = {
+            ...existingOwner,
+            fullName: ownerName || existingOwner.fullName,
+            username: ownerUsername || existingOwner.username,
+            mobile: ownerMobile || existingOwner.mobile,
+            passwordDemo: "__SERVER_MANAGED__",
+            passwordResetRequired: requirePasswordChange,
+            lastPasswordResetAt: ts,
+            updatedAt: ts,
+            updatedBy: liveActor.id,
+            version: (existingOwner.version || 1) + 1
+          };
+          const idx = nextUsers.findIndex((u) => u.id === existingOwner.id);
+          nextUsers[idx] = updatedOwner;
+          ownerRecordOut = updatedOwner;
+        } else {
+          const newOwner = {
+            id: ownerUserId,
+            tenantId,
+            fullName: ownerName,
+            email: resolvedOwnerEmail,
+            username: ownerUsername,
+            mobile: ownerMobile,
+            passwordDemo: "__SERVER_MANAGED__",
+            designation: "Hospital Owner",
+            isSuperAdmin: false,
+            isActive: true,
+            isDemoAccount: false,
+            passwordResetRequired: requirePasswordChange,
+            lastPasswordResetAt: ts,
+            createdAt: ts,
+            createdBy: liveActor.id,
+            updatedAt: ts,
+            updatedBy: liveActor.id,
+            version: 1,
+            deletedAt: null
+          };
+          nextUsers.push(newOwner);
+          ownerRecordOut = newOwner;
+        }
+        const membership = {
+          id: genId("mem"),
+          tenantId,
+          userId: ownerUserId,
+          hospitalId,
+          branchId,
+          allowedBranchIds: [branchId],
+          roleIds: [ownerRoleId, adminRoleId].filter(Boolean),
+          isActive: true,
+          status: "active",
+          createdAt: ts,
+          createdBy: liveActor.id,
+          updatedAt: ts,
+          updatedBy: liveActor.id,
+          version: 1,
+          deletedAt: null
+        };
+        const numTypes = [
+          { type: "uhid", prefix: branchCode },
+          { type: "bill", prefix: `INV-${branchCode}` },
+          { type: "receipt", prefix: `RCPT-${branchCode}` },
+          { type: "lab_accession", prefix: `LAB-${branchCode}` },
+          { type: "ipd", prefix: `IPD-${branchCode}` }
+        ];
+        const newNumberingConfigs = numTypes.map((nt) => ({
+          id: genId("num"),
+          tenantId,
+          hospitalId,
+          branchId,
+          entityType: nt.type,
+          prefix: nt.prefix,
+          financialYear: "2026-27",
+          padding: 5,
+          nextSequence: 1,
+          createdAt: ts,
+          createdBy: liveActor.id,
+          updatedAt: ts,
+          updatedBy: liveActor.id,
+          version: 1,
+          deletedAt: null
+        }));
+        serverDb.tenants = [...serverDb.tenants || [], tenant];
+        serverDb.hospitals = [...serverDb.hospitals || [], hospital];
+        serverDb.branches = [...serverDb.branches || [], branch];
+        serverDb.departments = [...serverDb.departments || [], department];
+        serverDb.roles = [...serverDb.roles || [], ...newRoles];
+        serverDb.users = nextUsers;
+        serverDb.memberships = [...serverDb.memberships || [], membership];
+        serverDb.numberingConfigs = [...serverDb.numberingConfigs || [], ...newNumberingConfigs];
+        if (!isLinkingFounder) {
+          const { salt, hash } = hashPasswordScrypt(ownerPassword);
+          serverCreds[ownerUserId] = {
+            userId: ownerUserId,
+            email: resolvedOwnerEmail,
+            salt,
+            hash,
+            source: "changed",
+            updatedAt: ts
+          };
+          writeFileAtomic(CREDS_FILE, JSON.stringify(serverCreds, null, 2));
+        }
+        if (idempotencyKey) {
+          serverMeta.provisionedKeys = {
+            ...serverMeta.provisionedKeys || {},
+            [idempotencyKey]: { tenantId, hospitalId, branchId, ownerUserId, createdAt: ts }
+          };
+        }
+        appendServerAudit(
+          {
+            userId: liveActor.id,
+            userName: liveActor.fullName,
+            actorRole: "Platform Super Admin",
+            tenantId: "platform",
+            hospitalId: "platform"
+          },
+          "create",
+          "platform_tenants",
+          tenantId,
+          `Onboarded tenant "${tenant.name}" (${tenant.edition}, hospital ${hospitalCode}, branch ${branchCode}, owner ${resolvedOwnerEmail})`
+        );
+        persistServerState(sourceClientId, null, true);
+        res.status(201).json({
+          ok: true,
+          deduplicated: false,
+          revision: serverMeta.revision,
+          updatedAt: serverMeta.updatedAt,
+          tenant,
+          hospital,
+          branch,
+          owner: {
+            id: ownerRecordOut.id,
+            fullName: ownerRecordOut.fullName,
+            email: ownerRecordOut.email,
+            username: ownerRecordOut.username,
+            requirePasswordChange: isLinkingFounder ? false : requirePasswordChange,
+            founderPasswordPreserved: isLinkingFounder
+          },
+          db: filterDbForAllowedTenants(serverDb, null)
+        });
+      } catch (err) {
+        serverDb.tenants = prevDbSnapshot.tenants;
+        serverDb.hospitals = prevDbSnapshot.hospitals;
+        serverDb.branches = prevDbSnapshot.branches;
+        serverDb.departments = prevDbSnapshot.departments;
+        serverDb.roles = prevDbSnapshot.roles;
+        serverDb.users = prevDbSnapshot.users;
+        serverDb.memberships = prevDbSnapshot.memberships;
+        serverDb.numberingConfigs = prevDbSnapshot.numberingConfigs;
+        serverDb.auditEvents = prevDbSnapshot.auditEvents;
+        serverDb.auditSequence = prevDbSnapshot.auditSequence;
+        serverCreds = prevCredsSnapshot;
+        serverMeta = prevMetaSnapshot;
+        pendingPgDirty.delete("db");
+        pendingPgDirty.delete("creds");
+        pendingPgDirty.delete("meta");
+        if (!isLinkingFounder) {
+          try {
+            writeFileAtomic(CREDS_FILE, JSON.stringify(prevCredsSnapshot, null, 2));
+          } catch {
+          }
+        }
+        console.error("[taqvion] tenant provision rollback:", err);
+        res.status(500).json({
+          code: "PROVISION_FAILED",
+          message: err instanceof Error ? err.message : "Tenant provisioning failed and all changes were rolled back."
+        });
+      }
+    });
     app.get("/api/v1/backups/status", (req, res) => {
       const claims = requireAuth(req, res);
       if (!claims) return;
@@ -11957,12 +13895,12 @@ async function createApiApp() {
         res.status(404).json({ ok: false, message: "No backup file found yet." });
         return;
       }
-      const target = path.resolve(BACKUP_DIR, path.basename(summary.lastBackupFile));
-      if (!target.startsWith(BACKUP_DIR + path.sep) || !fs.existsSync(target)) {
+      const target = path2.resolve(BACKUP_DIR, path2.basename(summary.lastBackupFile));
+      if (!target.startsWith(BACKUP_DIR + path2.sep) || !fs2.existsSync(target)) {
         res.status(404).json({ ok: false, message: "Latest backup file is missing from disk." });
         return;
       }
-      const raw = fs.readFileSync(target, "utf8");
+      const raw = fs2.readFileSync(target, "utf8");
       const actualChecksum = sha256Hex2(raw);
       const parsed = JSON.parse(raw);
       const valid = Boolean(parsed?.db?.schemaVersion === 11 && Array.isArray(parsed.db.tenants));
@@ -12319,12 +14257,12 @@ async function createApiApp() {
     const isValidWhatsAppE164 = (digits) => {
       return /^[1-9]\d{6,14}$/.test(digits);
     };
-    const sha256Hex2 = (value) => crypto4.createHash("sha256").update(value).digest("hex");
+    const sha256Hex2 = (value) => crypto6.createHash("sha256").update(value).digest("hex");
     const safeEqualsHex = (a, b) => {
       const bufA = Buffer.from(a, "utf8");
       const bufB = Buffer.from(b, "utf8");
       if (bufA.length !== bufB.length) return false;
-      return crypto4.timingSafeEqual(bufA, bufB);
+      return crypto6.timingSafeEqual(bufA, bufB);
     };
     const getOriginForLinks = (req) => {
       const appUrl = (process.env.APP_URL || "").trim().replace(/\/+$/, "");
@@ -12906,9 +14844,9 @@ async function createApiApp() {
         let patientJoinUrl2 = "";
         if (!activeTok || !consultJoinUrl2) {
           const opaqueJoinToken2 = generateOpaqueConsultToken();
-          const tokenHash2 = crypto4.createHash("sha256").update(opaqueJoinToken2, "utf8").digest("hex");
+          const tokenHash2 = crypto6.createHash("sha256").update(opaqueJoinToken2, "utf8").digest("hex");
           existingTokens.push({
-            id: `cjt-${crypto4.randomUUID().slice(0, 12)}`,
+            id: `cjt-${crypto6.randomUUID().slice(0, 12)}`,
             tokenHash: tokenHash2,
             tenantId,
             hospitalId,
@@ -13006,9 +14944,9 @@ async function createApiApp() {
         }
       }
       const opaqueJoinToken = generateOpaqueConsultToken();
-      const tokenHash = crypto4.createHash("sha256").update(opaqueJoinToken, "utf8").digest("hex");
+      const tokenHash = crypto6.createHash("sha256").update(opaqueJoinToken, "utf8").digest("hex");
       existingTokens.push({
-        id: `cjt-${crypto4.randomUUID().slice(0, 12)}`,
+        id: `cjt-${crypto6.randomUUID().slice(0, 12)}`,
         tokenHash,
         tenantId,
         hospitalId,
@@ -13614,7 +15552,7 @@ async function createApiApp() {
         );
       } else {
         saved = {
-          id: `dmc-${crypto4.randomUUID().slice(0, 12)}`,
+          id: `dmc-${crypto6.randomUUID().slice(0, 12)}`,
           tenantId: ctx.tenantId,
           hospitalId,
           branchId: docInfo.branchId,
@@ -14239,8 +16177,8 @@ async function createApiApp() {
           room.peers.delete(existingId);
         }
       }
-      const peerId = `${role === "doctor" ? "doc" : "pat"}-${crypto4.randomBytes(6).toString("hex")}`;
-      const peerSecret = crypto4.randomBytes(18).toString("base64url");
+      const peerId = `${role === "doctor" ? "doc" : "pat"}-${crypto6.randomBytes(6).toString("hex")}`;
+      const peerSecret = crypto6.randomBytes(18).toString("base64url");
       room.peers.set(peerId, { peerId, peerSecret, role, displayName, lastSeenMs: nowMs });
       room.updatedMs = nowMs;
       if (tc) {
@@ -14534,8 +16472,8 @@ async function createApiApp() {
         return;
       }
       const ts = (/* @__PURE__ */ new Date()).toISOString();
-      const teleconsultId = `tele-${crypto4.randomBytes(6).toString("hex")}`;
-      const appointmentId = `apt-${crypto4.randomBytes(6).toString("hex")}`;
+      const teleconsultId = `tele-${crypto6.randomBytes(6).toString("hex")}`;
+      const appointmentId = `apt-${crypto6.randomBytes(6).toString("hex")}`;
       const roomCode = `TELE-${(sch.branchId || "HOSP").replace("br-", "").toUpperCase()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
       const appt = {
         id: appointmentId,
@@ -14615,10 +16553,10 @@ async function createApiApp() {
             const expiryHours = Math.max(1, Math.min(168, Number(hospRec.whatsapp?.consultLinkExpiryHours) || 24));
             const expiresAt = new Date(Date.now() + expiryHours * 60 * 60 * 1e3).toISOString();
             const opaqueJoinToken = generateOpaqueConsultToken();
-            const tokenHash = crypto4.createHash("sha256").update(opaqueJoinToken, "utf8").digest("hex");
+            const tokenHash = crypto6.createHash("sha256").update(opaqueJoinToken, "utf8").digest("hex");
             const encryptedUrl = encryptMeetingUrl(canonicalMeetUrl, getOtpHashSecret());
             existingTokens.push({
-              id: `cjt-${crypto4.randomUUID().slice(0, 12)}`,
+              id: `cjt-${crypto6.randomUUID().slice(0, 12)}`,
               tokenHash,
               tenantId: claims.tenantId,
               hospitalId: sch.hospitalId,
@@ -14686,6 +16624,419 @@ async function createApiApp() {
       );
       res.status(201).json({ ok: true, teleconsult: tc, appointment: appt });
     });
+    const ALLOWED_FEEDBACK_CATEGORIES = /* @__PURE__ */ new Set([
+      "Billing",
+      "Clinical Care",
+      "Waiting Time",
+      "Housekeeping",
+      "Staff Behaviour",
+      "Food/Dietary",
+      "Other"
+    ]);
+    const TICKET_NUMBER_RE = /^[A-Z]{2,8}-[A-Z0-9]{2,12}\/\d{4}-\d{2}\/\d{3,8}$/;
+    const SAFE_TICKET_ID_RE = /^[a-zA-Z0-9_-]{4,80}$/;
+    const getAuthorizedPortalPatients = (claims) => {
+      if (!claims.isPatientPortal || !claims.patientId || !claims.tenantId) {
+        return { ok: false, status: 403, message: "Patient portal session required." };
+      }
+      const selfPat = (serverDb.patients || []).find(
+        (p) => p.id === claims.patientId && p.tenantId === claims.tenantId && p.deletedAt === null && !p.mergedIntoPatientId
+      );
+      if (!selfPat) {
+        return { ok: false, status: 403, message: "Authenticated patient profile not found." };
+      }
+      const selfMob10 = normalizeIndianMobile(selfPat.mobile || claims.patientMobile || "").mobile10;
+      const allowedPatients = (serverDb.patients || []).filter(
+        (p) => p.tenantId === claims.tenantId && p.deletedAt === null && !p.mergedIntoPatientId && (p.id === selfPat.id || Boolean(selfMob10) && normalizeIndianMobile(p.mobile || "").mobile10 === selfMob10)
+      );
+      const allowedPatientIds = new Set(allowedPatients.map((p) => p.id));
+      return { ok: true, selfPat, allowedPatients, allowedPatientIds };
+    };
+    const pickHospitalGrievanceOwner = (tenantId, hospitalId, branchId) => {
+      const rolesById = new Map(
+        (serverDb.roles || []).filter((r) => r.tenantId === tenantId && r.deletedAt === null).map((r) => [r.id, r.code])
+      );
+      const candidates = (serverDb.memberships || []).filter(
+        (m) => m.tenantId === tenantId && m.hospitalId === hospitalId && m.deletedAt === null && m.isActive && m.status !== "revoked" && m.status !== "inactive"
+      ).map((m) => {
+        const user = (serverDb.users || []).find(
+          (u) => u.id === m.userId && u.tenantId === tenantId && !u.isSuperAdmin && u.isActive && u.deletedAt === null
+        );
+        if (!user) return null;
+        const codes = (m.roleIds || []).map((rid) => rolesById.get(rid) || "");
+        let rank = 99;
+        if (codes.includes("hospital_admin")) rank = 1;
+        else if (codes.includes("hospital_owner")) rank = 2;
+        else if (codes.includes("quality_manager")) rank = 3;
+        else if (codes.includes("branch_manager")) rank = 4;
+        else if (codes.every((c) => c === "patient_portal")) return null;
+        const branchBonus = m.branchId === branchId ? 0 : 10;
+        return { id: user.id, fullName: user.fullName, score: rank + branchBonus };
+      }).filter((x) => Boolean(x)).sort((a, b) => a.score - b.score);
+      if (candidates.length > 0) {
+        return { id: candidates[0].id, fullName: candidates[0].fullName };
+      }
+      const fallbackUser = (serverDb.users || []).find(
+        (u) => u.tenantId === tenantId && !u.isSuperAdmin && u.isActive && u.deletedAt === null
+      );
+      return { id: fallbackUser?.id || `hospital-admin-${hospitalId}`, fullName: fallbackUser?.fullName || "Hospital Admin" };
+    };
+    const allocateServerGrievanceNumber = (tenantId, hospitalId, branchId, actorId, preferredTicketNumber) => {
+      serverDb.numberingConfigs = serverDb.numberingConfigs || [];
+      let cfg = serverDb.numberingConfigs.find(
+        (c) => c.tenantId === tenantId && c.branchId === branchId && c.entityType === "grievance" && c.deletedAt === null
+      );
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      if (!cfg) {
+        const branch = (serverDb.branches || []).find(
+          (b) => b.id === branchId && b.tenantId === tenantId && b.deletedAt === null
+        );
+        const branchCode = (branch?.code || "HOSP").toUpperCase();
+        cfg = {
+          id: `num-${crypto6.randomBytes(6).toString("hex")}`,
+          tenantId,
+          hospitalId,
+          branchId,
+          entityType: "grievance",
+          prefix: `GRV-${branchCode}`,
+          financialYear: "2026-27",
+          padding: 5,
+          nextSequence: 1,
+          createdAt: ts,
+          createdBy: actorId,
+          updatedAt: ts,
+          updatedBy: actorId,
+          version: 1,
+          deletedAt: null
+        };
+        serverDb.numberingConfigs.push(cfg);
+      }
+      if (preferredTicketNumber && TICKET_NUMBER_RE.test(preferredTicketNumber)) {
+        const seqMatch = preferredTicketNumber.match(/\/(\d+)$/);
+        if (seqMatch) {
+          const parsedSeq = Number(seqMatch[1]);
+          if (Number.isFinite(parsedSeq) && parsedSeq >= cfg.nextSequence) {
+            cfg.nextSequence = parsedSeq + 1;
+            cfg.version = (cfg.version || 1) + 1;
+            cfg.updatedAt = ts;
+            cfg.updatedBy = actorId;
+          }
+        }
+        return preferredTicketNumber;
+      }
+      const usedNumbers = new Set(
+        (serverDb.grievanceTickets || []).filter((t) => t.tenantId === tenantId).map((t) => String(t.ticketNumber || "").trim().toUpperCase())
+      );
+      let candidate = "";
+      for (let attempt = 0; attempt < 500; attempt++) {
+        const seq = cfg.nextSequence;
+        cfg.nextSequence += 1;
+        const padded = String(seq).padStart(cfg.padding || 5, "0");
+        const nextNum = `${cfg.prefix}/${cfg.financialYear}/${padded}`;
+        if (!usedNumbers.has(nextNum.toUpperCase())) {
+          candidate = nextNum;
+          break;
+        }
+      }
+      if (!candidate) {
+        candidate = `${cfg.prefix}/${cfg.financialYear}/${String(Date.now()).slice(-5)}`;
+      }
+      cfg.version = (cfg.version || 1) + 1;
+      cfg.updatedAt = ts;
+      cfg.updatedBy = actorId;
+      return candidate;
+    };
+    const listPortalTicketsForSet = (tenantId, allowedPatientIds, filterPatientId) => (serverDb.grievanceTickets || []).filter(
+      (g) => g.tenantId === tenantId && g.deletedAt === null && Boolean(g.patientId) && allowedPatientIds.has(g.patientId) && (!filterPatientId || g.patientId === filterPatientId)
+    ).sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+    app.get("/api/v1/patient-portal/feedback", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const ctx = getAuthorizedPortalPatients(claims);
+      if (!ctx.ok) {
+        res.status(ctx.status).json({ code: "FORBIDDEN", message: ctx.message });
+        return;
+      }
+      const requestedPatientId = String(req.query?.patientId || "").trim();
+      if (requestedPatientId && !ctx.allowedPatientIds.has(requestedPatientId)) {
+        res.status(403).json({ code: "FORBIDDEN", message: "You can only view feedback for your own linked profiles." });
+        return;
+      }
+      const tickets = listPortalTicketsForSet(claims.tenantId, ctx.allowedPatientIds, requestedPatientId || void 0);
+      res.json({ ok: true, tickets });
+    });
+    app.post("/api/v1/patient-portal/feedback", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const ctx = getAuthorizedPortalPatients(claims);
+      if (!ctx.ok) {
+        res.status(ctx.status).json({ code: "FORBIDDEN", message: ctx.message });
+        return;
+      }
+      const patientId = String(req.body?.patientId || ctx.selfPat.id).trim();
+      const targetPat = ctx.allowedPatients.find((p) => p.id === patientId);
+      if (!targetPat) {
+        res.status(403).json({ code: "FORBIDDEN", message: "You can only submit feedback for your own linked profiles." });
+        return;
+      }
+      const rawSubject = String(req.body?.subject || "").trim().slice(0, 200);
+      const rawComments = String(req.body?.comments ?? req.body?.description ?? "").trim().slice(0, 2e3);
+      if (!rawSubject || !rawComments) {
+        res.status(400).json({ code: "INVALID_FEEDBACK", message: "Feedback subject and comments are required." });
+        return;
+      }
+      const rawCategory = String(req.body?.category || "Other").trim();
+      const category = ALLOWED_FEEDBACK_CATEGORIES.has(rawCategory) ? rawCategory : "Other";
+      const numericRating = Number(req.body?.rating);
+      const patientRating = Number.isFinite(numericRating) ? Math.min(5, Math.max(1, Math.round(numericRating))) : 5;
+      const requestedId = String(req.body?.id || "").trim();
+      const safeId = requestedId && SAFE_TICKET_ID_RE.test(requestedId) ? requestedId : void 0;
+      const requestedTicketNumber = String(req.body?.ticketNumber || "").trim().toUpperCase();
+      const validRequestedNumber = requestedTicketNumber && TICKET_NUMBER_RE.test(requestedTicketNumber) ? requestedTicketNumber : void 0;
+      serverDb.grievanceTickets = serverDb.grievanceTickets || [];
+      const existing = serverDb.grievanceTickets.find(
+        (t) => t.deletedAt === null && (safeId && t.id === safeId || validRequestedNumber && String(t.ticketNumber || "").trim().toUpperCase() === validRequestedNumber)
+      );
+      if (existing) {
+        if (existing.tenantId === claims.tenantId && existing.patientId && ctx.allowedPatientIds.has(existing.patientId)) {
+          res.status(200).json({ ok: true, ticket: existing, deduplicated: true });
+          return;
+        }
+        res.status(409).json({ code: "TICKET_CONFLICT", message: "Ticket identifier is already in use." });
+        return;
+      }
+      const rawCreatedAt = String(req.body?.createdAt || "").trim();
+      const parsedCreated = rawCreatedAt ? Date.parse(rawCreatedAt) : NaN;
+      const ts = !Number.isNaN(parsedCreated) && parsedCreated <= Date.now() + 3e5 ? new Date(parsedCreated).toISOString() : (/* @__PURE__ */ new Date()).toISOString();
+      const ticketNumber = allocateServerGrievanceNumber(
+        targetPat.tenantId,
+        targetPat.hospitalId,
+        targetPat.branchId,
+        claims.sub,
+        validRequestedNumber
+      );
+      const owner = pickHospitalGrievanceOwner(targetPat.tenantId, targetPat.hospitalId, targetPat.branchId);
+      const slaHours = 48;
+      const tkt = {
+        id: safeId || `grv-${Date.now().toString(36)}-${crypto6.randomBytes(4).toString("hex")}`,
+        tenantId: targetPat.tenantId,
+        hospitalId: targetPat.hospitalId,
+        branchId: targetPat.branchId,
+        ticketNumber,
+        patientId: targetPat.id,
+        complainantName: targetPat.fullName,
+        mobile: targetPat.mobile || "",
+        category,
+        severity: "low",
+        subject: rawSubject,
+        description: rawComments,
+        ownerId: owner.id,
+        ownerName: owner.fullName,
+        status: "open",
+        slaHours,
+        slaDeadlineAt: new Date(Date.parse(ts) + slaHours * 36e5).toISOString(),
+        escalationLevel: 0,
+        patientAcknowledged: false,
+        patientRating,
+        patientFeedbackComment: rawComments,
+        createdAt: ts,
+        createdBy: claims.sub,
+        updatedAt: ts,
+        updatedBy: claims.sub,
+        version: 1,
+        deletedAt: null
+      };
+      serverDb.grievanceTickets.unshift(tkt);
+      appendServerAudit(
+        {
+          userId: claims.sub,
+          userName: targetPat.fullName,
+          actorRole: "patient",
+          tenantId: targetPat.tenantId,
+          hospitalId: targetPat.hospitalId,
+          branchId: targetPat.branchId
+        },
+        "create",
+        "grievance",
+        tkt.id,
+        `Patient submitted feedback ${tkt.ticketNumber} (${tkt.category}, ${patientRating}/5)`
+      );
+      persistServerState("patient-feedback-create", /* @__PURE__ */ new Set([targetPat.tenantId]), false);
+      res.status(201).json({ ok: true, ticket: tkt, deduplicated: false });
+    });
+    app.post("/api/v1/patient-portal/feedback/reconcile", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const ctx = getAuthorizedPortalPatients(claims);
+      if (!ctx.ok) {
+        res.status(ctx.status).json({ code: "FORBIDDEN", message: ctx.message });
+        return;
+      }
+      const incomingRaw = Array.isArray(req.body?.tickets) ? req.body.tickets.slice(0, 50) : [];
+      serverDb.grievanceTickets = serverDb.grievanceTickets || [];
+      let migratedCount = 0;
+      let skippedCount = 0;
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      for (const item of incomingRaw) {
+        if (!item || typeof item !== "object") {
+          skippedCount += 1;
+          continue;
+        }
+        const rec = item;
+        const recPatientId = String(rec.patientId || "").trim();
+        const targetPat = ctx.allowedPatients.find((p) => p.id === recPatientId);
+        if (!targetPat) {
+          skippedCount += 1;
+          continue;
+        }
+        const rawSubject = String(rec.subject || "").trim().slice(0, 200);
+        const rawComments = String(rec.description ?? rec.patientFeedbackComment ?? rec.comments ?? "").trim().slice(0, 2e3);
+        if (!rawSubject || !rawComments) {
+          skippedCount += 1;
+          continue;
+        }
+        const rawId = String(rec.id || "").trim();
+        const safeId = rawId && SAFE_TICKET_ID_RE.test(rawId) ? rawId : void 0;
+        const rawTicketNo = String(rec.ticketNumber || "").trim().toUpperCase();
+        const validTicketNo = rawTicketNo && TICKET_NUMBER_RE.test(rawTicketNo) ? rawTicketNo : void 0;
+        if (!validTicketNo && !safeId) {
+          skippedCount += 1;
+          continue;
+        }
+        const alreadyExists = serverDb.grievanceTickets.some(
+          (t) => safeId && t.id === safeId || validTicketNo && String(t.ticketNumber || "").trim().toUpperCase() === validTicketNo
+        );
+        if (alreadyExists) {
+          skippedCount += 1;
+          continue;
+        }
+        const rawCat = String(rec.category || "Other").trim();
+        const category = ALLOWED_FEEDBACK_CATEGORIES.has(rawCat) ? rawCat : "Other";
+        const numericRating = Number(rec.patientRating ?? rec.rating);
+        const patientRating = Number.isFinite(numericRating) ? Math.min(5, Math.max(1, Math.round(numericRating))) : 5;
+        const rawCreated = String(rec.createdAt || "").trim();
+        const parsedCreated = rawCreated ? Date.parse(rawCreated) : NaN;
+        const createdAt = !Number.isNaN(parsedCreated) && parsedCreated <= Date.now() + 3e5 ? new Date(parsedCreated).toISOString() : nowIso;
+        const ticketNumber = allocateServerGrievanceNumber(
+          targetPat.tenantId,
+          targetPat.hospitalId,
+          targetPat.branchId,
+          claims.sub,
+          validTicketNo
+        );
+        const owner = pickHospitalGrievanceOwner(targetPat.tenantId, targetPat.hospitalId, targetPat.branchId);
+        const slaHours = 48;
+        const tkt = {
+          id: safeId || `grv-${Date.now().toString(36)}-${crypto6.randomBytes(4).toString("hex")}`,
+          tenantId: targetPat.tenantId,
+          hospitalId: targetPat.hospitalId,
+          branchId: targetPat.branchId,
+          ticketNumber,
+          patientId: targetPat.id,
+          complainantName: targetPat.fullName,
+          mobile: targetPat.mobile || "",
+          category,
+          severity: "low",
+          subject: rawSubject,
+          description: rawComments,
+          ownerId: owner.id,
+          ownerName: owner.fullName,
+          status: "open",
+          slaHours,
+          slaDeadlineAt: new Date(Date.parse(createdAt) + slaHours * 36e5).toISOString(),
+          escalationLevel: 0,
+          patientAcknowledged: false,
+          patientRating,
+          patientFeedbackComment: rawComments,
+          createdAt,
+          createdBy: claims.sub,
+          updatedAt: nowIso,
+          updatedBy: claims.sub,
+          version: 1,
+          deletedAt: null
+        };
+        serverDb.grievanceTickets.unshift(tkt);
+        appendServerAudit(
+          {
+            userId: claims.sub,
+            userName: targetPat.fullName,
+            actorRole: "patient",
+            tenantId: targetPat.tenantId,
+            hospitalId: targetPat.hospitalId,
+            branchId: targetPat.branchId
+          },
+          "create",
+          "grievance",
+          tkt.id,
+          `Reconciled local-only patient feedback ${tkt.ticketNumber} into central grievance desk`
+        );
+        migratedCount += 1;
+      }
+      if (migratedCount > 0) {
+        persistServerState("patient-feedback-reconcile", /* @__PURE__ */ new Set([claims.tenantId]), false);
+      }
+      const tickets = listPortalTicketsForSet(claims.tenantId, ctx.allowedPatientIds);
+      res.json({ ok: true, migratedCount, skippedCount, tickets });
+    });
+    app.post("/api/v1/patient-portal/feedback/:ticketId/acknowledge", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const ctx = getAuthorizedPortalPatients(claims);
+      if (!ctx.ok) {
+        res.status(ctx.status).json({ code: "FORBIDDEN", message: ctx.message });
+        return;
+      }
+      const ticketId = String(req.params.ticketId || "").trim();
+      const ticket = (serverDb.grievanceTickets || []).find(
+        (t) => t.id === ticketId && t.tenantId === claims.tenantId && t.deletedAt === null
+      );
+      if (!ticket) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Feedback ticket not found." });
+        return;
+      }
+      if (!ticket.patientId || !ctx.allowedPatientIds.has(ticket.patientId)) {
+        res.status(403).json({ code: "FORBIDDEN", message: "You can only acknowledge your own feedback tickets." });
+        return;
+      }
+      if (ticket.status !== "resolved") {
+        res.status(409).json({
+          code: "INVALID_STATUS",
+          message: "Only resolved feedback tickets can be acknowledged."
+        });
+        return;
+      }
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const rawRating = Number(req.body?.rating);
+      if (Number.isFinite(rawRating)) {
+        ticket.patientRating = Math.min(5, Math.max(1, Math.round(rawRating)));
+      }
+      const rawComment = typeof req.body?.comment === "string" ? req.body.comment.trim().slice(0, 1e3) : "";
+      if (rawComment) {
+        ticket.patientFeedbackComment = rawComment;
+      }
+      ticket.status = "acknowledged";
+      ticket.patientAcknowledged = true;
+      ticket.patientAcknowledgedAt = ts;
+      ticket.updatedAt = ts;
+      ticket.updatedBy = claims.sub;
+      ticket.version = (ticket.version || 1) + 1;
+      appendServerAudit(
+        {
+          userId: claims.sub,
+          userName: ticket.complainantName,
+          actorRole: "patient",
+          tenantId: ticket.tenantId,
+          hospitalId: ticket.hospitalId,
+          branchId: ticket.branchId
+        },
+        "update",
+        "grievance",
+        ticket.id,
+        `Patient acknowledged resolution of ${ticket.ticketNumber}`
+      );
+      persistServerState("patient-feedback-ack", /* @__PURE__ */ new Set([ticket.tenantId]), false);
+      res.json({ ok: true, ticket });
+    });
     app.post("/api/v1/integrations/google/create-meet", async (req, res) => {
       const claims = requireAuth(req, res);
       if (!claims) return;
@@ -14746,7 +17097,7 @@ async function createApiApp() {
       const startMs = new Date(startIso).getTime();
       const validStart = Number.isNaN(startMs) ? /* @__PURE__ */ new Date() : new Date(startMs);
       const validEnd = new Date(validStart.getTime() + durationMinutes * 6e4);
-      const requestId = `hms-${teleconsultId || crypto4.randomUUID()}-${Date.now()}`;
+      const requestId = `hms-${teleconsultId || crypto6.randomUUID()}-${Date.now()}`;
       try {
         const gResp = await fetch(
           `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?conferenceDataVersion=1`,
@@ -14992,7 +17343,7 @@ async function createApiApp() {
         result = {
           ok: true,
           provider: "manual",
-          meetingId: `manual-${crypto4.randomBytes(6).toString("hex")}`,
+          meetingId: `manual-${crypto6.randomBytes(6).toString("hex")}`,
           meetingUrl: check.normalizedUrl,
           status: "created"
         };
@@ -15067,13 +17418,13 @@ async function createApiApp() {
       const hospRec = serverIntegrations[hospitalId] || { hospitalId, tenantId: access.tenantId };
       const existingTokens = hospRec.consultJoinTokens || [];
       const existingUrlToken = tc?.consultJoinUrl?.match(/\/(?:consult\/join|teleconsult\/patient)\/([A-Za-z0-9_-]+)/)?.[1] || "";
-      const existingUrlHash = existingUrlToken ? crypto4.createHash("sha256").update(existingUrlToken, "utf8").digest("hex") : "";
+      const existingUrlHash = existingUrlToken ? crypto6.createHash("sha256").update(existingUrlToken, "utf8").digest("hex") : "";
       const nowMsForPreserve = Date.now();
       const canPreserveToken = Boolean(
         isManualDoctorMeet && existingUrlToken && existingUrlHash && teleconsultId && tc && (tc.status === "booked" || tc.status === "patient_waiting" || tc.status === "in_consultation")
       );
       const preservedTok = canPreserveToken ? existingTokens.find(
-        (tok) => tok.teleconsultId === teleconsultId && tok.hospitalId === hospitalId && tok.tenantId === access.tenantId && tok.doctorId === assignedDoctorId && !tok.revokedAt && Date.parse(tok.expiresAt) > nowMsForPreserve && tok.tokenHash.length === existingUrlHash.length && crypto4.timingSafeEqual(Buffer.from(tok.tokenHash, "hex"), Buffer.from(existingUrlHash, "hex"))
+        (tok) => tok.teleconsultId === teleconsultId && tok.hospitalId === hospitalId && tok.tenantId === access.tenantId && tok.doctorId === assignedDoctorId && !tok.revokedAt && Date.parse(tok.expiresAt) > nowMsForPreserve && tok.tokenHash.length === existingUrlHash.length && crypto6.timingSafeEqual(Buffer.from(tok.tokenHash, "hex"), Buffer.from(existingUrlHash, "hex"))
       ) : void 0;
       let opaqueJoinToken;
       let tokenPreserved = false;
@@ -15091,7 +17442,7 @@ async function createApiApp() {
         ];
       } else {
         opaqueJoinToken = generateOpaqueConsultToken();
-        const tokenHash = crypto4.createHash("sha256").update(opaqueJoinToken, "utf8").digest("hex");
+        const tokenHash = crypto6.createHash("sha256").update(opaqueJoinToken, "utf8").digest("hex");
         for (const tok of existingTokens) {
           if (teleconsultId && tok.teleconsultId === teleconsultId && !tok.revokedAt) {
             tok.revokedAt = ts;
@@ -15101,12 +17452,12 @@ async function createApiApp() {
         const slotTime = tc?.slotTime || linkedAppt?.slotTime || "09:00";
         const safePatientName = String(tc?.patientName || linkedAppt?.patientName || req.body?.patientName || "Patient").trim().slice(0, 80);
         existingTokens.push({
-          id: `cjt-${crypto4.randomUUID().slice(0, 12)}`,
+          id: `cjt-${crypto6.randomUUID().slice(0, 12)}`,
           tokenHash,
           tenantId: access.tenantId,
           hospitalId,
           branchId: tc?.branchId || linkedAppt?.branchId || "",
-          teleconsultId: teleconsultId || appointmentId || `tc-${crypto4.randomUUID().slice(0, 8)}`,
+          teleconsultId: teleconsultId || appointmentId || `tc-${crypto6.randomUUID().slice(0, 8)}`,
           appointmentId: appointmentId || tc?.appointmentId || "",
           patientId: tc?.patientId || linkedAppt?.patientId,
           patientName: safePatientName,
@@ -15232,10 +17583,10 @@ async function createApiApp() {
     const resolveConsultJoinToken = (rawToken) => {
       const cleaned = String(rawToken || "").trim();
       if (cleaned.length < 16) return null;
-      const hashHex = crypto4.createHash("sha256").update(cleaned, "utf8").digest("hex");
+      const hashHex = crypto6.createHash("sha256").update(cleaned, "utf8").digest("hex");
       for (const [hospitalId, rec] of Object.entries(serverIntegrations)) {
         const tok = (rec.consultJoinTokens || []).find(
-          (t) => t.tokenHash.length === hashHex.length && crypto4.timingSafeEqual(Buffer.from(t.tokenHash, "hex"), Buffer.from(hashHex, "hex"))
+          (t) => t.tokenHash.length === hashHex.length && crypto6.timingSafeEqual(Buffer.from(t.tokenHash, "hex"), Buffer.from(hashHex, "hex"))
         );
         if (tok) {
           return { hospitalId, rec, tok };
@@ -15814,7 +18165,7 @@ async function createApiApp() {
         variables
       });
       const logEntry = {
-        id: `wa-${crypto4.randomUUID().slice(0, 10)}`,
+        id: `wa-${crypto6.randomUUID().slice(0, 10)}`,
         tenantId: access.tenantId,
         hospitalId,
         branchId: req.body?.branchId ? String(req.body.branchId) : void 0,
@@ -16000,7 +18351,7 @@ async function createApiApp() {
         variables: input.variables
       });
       const logEntry = {
-        id: `wa-${crypto4.randomUUID().slice(0, 10)}`,
+        id: `wa-${crypto6.randomUUID().slice(0, 10)}`,
         tenantId: input.tenantId,
         hospitalId: input.hospitalId,
         branchId: input.branchId,
@@ -16216,7 +18567,7 @@ async function createApiApp() {
         (s) => s.tenantId === hosp.tenantId && s.doctorId === doctor.id && s.deletedAt === null
       );
       const departmentName = departmentNameInput || opdSch?.departmentName || doctor.departmentName || "General Medicine";
-      const guestPatId = `pat-gst-${crypto4.randomUUID().slice(0, 8)}`;
+      const guestPatId = `pat-gst-${crypto6.randomUUID().slice(0, 8)}`;
       const uhidSeq = (serverDb.patients || []).filter((p) => p.tenantId === hosp.tenantId).length + 1;
       const uhid = `${branch.code}/GST/${String(uhidSeq).padStart(5, "0")}`;
       const newPatient = {
@@ -16246,7 +18597,7 @@ async function createApiApp() {
         deletedAt: null
       };
       serverDb.patients.unshift(newPatient);
-      const aptId = `apt-gst-${crypto4.randomUUID().slice(0, 8)}`;
+      const aptId = `apt-gst-${crypto6.randomUUID().slice(0, 8)}`;
       const newApt = {
         id: aptId,
         tenantId: hosp.tenantId,
@@ -16279,8 +18630,8 @@ async function createApiApp() {
         const teleSch = (serverDb.teleconsultSchedules || []).find(
           (s) => s.tenantId === hosp.tenantId && s.doctorId === doctor.id && s.deletedAt === null
         );
-        teleconsultId = `tc-gst-${crypto4.randomUUID().slice(0, 8)}`;
-        const roomCode = `GST-${crypto4.randomBytes(3).toString("hex").toUpperCase()}`;
+        teleconsultId = `tc-gst-${crypto6.randomUUID().slice(0, 8)}`;
+        const roomCode = `GST-${crypto6.randomBytes(3).toString("hex").toUpperCase()}`;
         serverDb.teleconsultSessions.unshift({
           id: teleconsultId,
           tenantId: hosp.tenantId,
@@ -16315,12 +18666,12 @@ async function createApiApp() {
           deletedAt: null
         });
       }
-      const rawTrackingToken = crypto4.randomBytes(24).toString("base64url");
-      const rawInviteToken = crypto4.randomBytes(24).toString("base64url");
+      const rawTrackingToken = crypto6.randomBytes(24).toString("base64url");
+      const rawInviteToken = crypto6.randomBytes(24).toString("base64url");
       const expiresAt = new Date(Date.now() + 1e3 * 60 * 60 * 24 * 7).toISOString();
-      const handoffCode = String(crypto4.randomInt(1e5, 999999));
+      const handoffCode = String(crypto6.randomInt(1e5, 999999));
       const inviteRecord = {
-        id: `ginv-${crypto4.randomUUID().slice(0, 8)}`,
+        id: `ginv-${crypto6.randomUUID().slice(0, 8)}`,
         tenantId: hosp.tenantId,
         hospitalId: hosp.id,
         branchId: branch.id,
@@ -16524,8 +18875,8 @@ async function createApiApp() {
         res.status(429).json({ code: "RATE_LIMITED", message: "Please wait 30 seconds before requesting another OTP." });
         return;
       }
-      const otpCode = String(crypto4.randomInt(1e5, 999999));
-      const salt = crypto4.randomBytes(16).toString("hex");
+      const otpCode = String(crypto6.randomInt(1e5, 999999));
+      const salt = crypto6.randomBytes(16).toString("hex");
       const otpHash = sha256Hex2(`${salt}:${otpCode}`);
       const ts = (/* @__PURE__ */ new Date()).toISOString();
       invite.otpHash = otpHash;
@@ -16765,9 +19116,9 @@ async function createApiApp() {
       const pat = (serverDb.patients || []).find((p) => p.id === apt.patientId);
       const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId);
       const tc = (serverDb.teleconsultSessions || []).find((t) => t.appointmentId === apt.id && t.deletedAt === null);
-      const rawInviteToken = crypto4.randomBytes(24).toString("base64url");
-      const rawTrackingToken = crypto4.randomBytes(24).toString("base64url");
-      const handoffCode = String(crypto4.randomInt(1e5, 999999));
+      const rawInviteToken = crypto6.randomBytes(24).toString("base64url");
+      const rawTrackingToken = crypto6.randomBytes(24).toString("base64url");
+      const handoffCode = String(crypto6.randomInt(1e5, 999999));
       const ts = (/* @__PURE__ */ new Date()).toISOString();
       const expiresAt = new Date(Date.now() + 1e3 * 60 * 60 * 24 * 7).toISOString();
       const waPhone = normalizePhoneE164(recipientPhoneOverride || pat?.mobile || "");
@@ -16783,7 +19134,7 @@ async function createApiApp() {
         invite.updatedAt = ts;
       } else {
         invite = {
-          id: `ginv-${crypto4.randomUUID().slice(0, 8)}`,
+          id: `ginv-${crypto6.randomUUID().slice(0, 8)}`,
           tenantId: access.tenantId,
           hospitalId,
           branchId: apt.branchId,
@@ -17212,7 +19563,7 @@ async function createApiApp() {
       }
       const ts = (/* @__PURE__ */ new Date()).toISOString();
       const submission = {
-        id: `pmsub-${crypto4.randomUUID().slice(0, 12)}`,
+        id: `pmsub-${crypto6.randomUUID().slice(0, 12)}`,
         tenantId: access.tenantId,
         hospitalId,
         branchId: String(body.branchId || "").trim() || void 0,

@@ -1060,15 +1060,21 @@ export const grievanceApi = {
     const db = getDb();
     requirePermission(db, session, 'grievance.view', 'grievance');
     const nowMs = Date.now();
+    const patientUhidById = new Map(
+      db.patients
+        .filter((p) => p.tenantId === session.tenantId && p.deletedAt === null)
+        .map((p) => [p.id, p.uhid])
+    );
     const tickets = filterTenantRecords(session, db.grievanceTickets)
-      .filter((t) => t.branchId === session.branchId)
+      .filter((t) => (!session.hospitalId ? t.branchId === session.branchId : t.hospitalId === session.hospitalId))
       .map((t) => {
         const isSlaBreached =
           t.status !== 'resolved' &&
           t.status !== 'acknowledged' &&
           new Date(t.slaDeadlineAt).getTime() < nowMs;
         const remainingMinutes = Math.round((new Date(t.slaDeadlineAt).getTime() - nowMs) / 60000);
-        return { ...t, isSlaBreached, remainingMinutes };
+        const patientUhid = t.patientId ? patientUhidById.get(t.patientId) : undefined;
+        return { ...t, patientUhid, isSlaBreached, remainingMinutes };
       })
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     return { tickets };
@@ -1155,9 +1161,10 @@ export const grievanceApi = {
     const ts = nowISO();
     const escalated: GrievanceTicket[] = [];
     for (const t of db.grievanceTickets) {
+      const sameHospital = !session.hospitalId ? t.branchId === session.branchId : t.hospitalId === session.hospitalId;
       if (
         t.tenantId === session.tenantId &&
-        t.branchId === session.branchId &&
+        sameHospital &&
         t.deletedAt === null &&
         (t.status === 'open' || t.status === 'investigating') &&
         new Date(t.slaDeadlineAt).getTime() < nowMs
@@ -1168,6 +1175,8 @@ export const grievanceApi = {
         t.escalationLevel += 1;
         t.escalationReason = `Auto-escalated: SLA deadline (${t.slaHours}h) breached`;
         t.updatedAt = ts;
+        t.updatedBy = session.userId;
+        t.version = (t.version || 1) + 1;
         escalated.push(t);
       }
     }
@@ -1183,6 +1192,9 @@ export const grievanceApi = {
     const t = db.grievanceTickets.find((x) => x.id === ticketId && x.deletedAt === null);
     if (!t) throw new NotFoundError('Grievance ticket not found.');
     assertTenantScope(db, session, t.tenantId, 'grievance', t.id);
+    if (session.hospitalId && t.hospitalId !== session.hospitalId) {
+      throw new NotFoundError('Grievance ticket not found in this hospital.');
+    }
     assertTransition('Grievance Ticket', GRIEVANCE_TRANSITIONS, t.status, 'escalated');
     const ts = nowISO();
     t.status = 'escalated';
@@ -1190,6 +1202,8 @@ export const grievanceApi = {
     t.escalationLevel += 1;
     t.escalationReason = reason.trim() || 'Manual SLA / supervisor escalation';
     t.updatedAt = ts;
+    t.updatedBy = session.userId;
+    t.version = (t.version || 1) + 1;
     persistDb(db);
     return t;
   },
@@ -1200,6 +1214,9 @@ export const grievanceApi = {
     const t = db.grievanceTickets.find((x) => x.id === ticketId && x.deletedAt === null);
     if (!t) throw new NotFoundError('Grievance ticket not found.');
     assertTenantScope(db, session, t.tenantId, 'grievance', t.id);
+    if (session.hospitalId && t.hospitalId !== session.hospitalId) {
+      throw new NotFoundError('Grievance ticket not found in this hospital.');
+    }
     if (!resolutionNote.trim() || resolutionNote.trim().length < 5) {
       throw new ValidationError('Resolution note (min 5 characters) is required.');
     }
@@ -1210,6 +1227,8 @@ export const grievanceApi = {
     t.resolvedByName = session.userName;
     t.resolvedAt = ts;
     t.updatedAt = ts;
+    t.updatedBy = session.userId;
+    t.version = (t.version || 1) + 1;
     persistDb(db);
     return t;
   },
@@ -1225,14 +1244,21 @@ export const grievanceApi = {
     const t = db.grievanceTickets.find((x) => x.id === ticketId && x.deletedAt === null);
     if (!t) throw new NotFoundError('Grievance ticket not found.');
     assertTenantScope(db, session, t.tenantId, 'grievance', t.id);
+    if (session.hospitalId && t.hospitalId !== session.hospitalId) {
+      throw new NotFoundError('Grievance ticket not found in this hospital.');
+    }
     assertTransition('Grievance Ticket', GRIEVANCE_TRANSITIONS, t.status, 'acknowledged');
     const ts = nowISO();
     t.status = 'acknowledged';
     t.patientAcknowledged = true;
     t.patientAcknowledgedAt = ts;
     t.patientRating = Math.min(5, Math.max(1, rating));
-    t.patientFeedbackComment = comment?.trim();
+    if (comment !== undefined) {
+      t.patientFeedbackComment = comment.trim() || t.patientFeedbackComment;
+    }
     t.updatedAt = ts;
+    t.updatedBy = session.userId;
+    t.version = (t.version || 1) + 1;
     persistDb(db);
     return t;
   },

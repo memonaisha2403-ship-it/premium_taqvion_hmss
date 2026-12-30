@@ -1,21 +1,50 @@
-import { useMemo, useState, type FormEvent } from 'react';
-import { ArrowRightLeft, Building, CheckCircle2, Download, Plus, Search, XCircle } from 'lucide-react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { ArrowRightLeft, Building, CheckCircle2, Download, Edit3, Package, Plus, Search, XCircle } from 'lucide-react';
 import { api } from '../../api';
+import { flushSyncNow, pullServerSnapshot, subscribeCloudSync } from '../../api/cloudSync';
 import { useAuthStore } from '../../store/useAuthStore';
 import { toast } from '../../store/useToastStore';
+import { STORE_ITEM_CATEGORIES, type StoreItem, type StoreItemCategory } from '../../types/store';
 import { Button, Input, Modal, Select, StatusChip } from '../../components/ui';
 import { formatINR } from '../../utils/format';
 import { downloadCsvFile } from '../../utils/csv';
 import { StoreProcurementPanel } from './StoreProcurementPanel';
 import { StoreAuditPanel } from './StoreAuditPanel';
 
-type StoreTab = 'indents' | 'procurement' | 'vendors' | 'audit';
+type StoreTab = 'indents' | 'items' | 'procurement' | 'vendors' | 'audit';
+
+const LEGACY_CATEGORY_LABELS: Record<string, string> = {
+  drug: 'Medicine (Legacy)',
+  lab_reagent: 'Laboratory (Legacy)',
+  surgical_consumable: 'Surgical (Legacy)',
+  general: 'Other (Legacy)',
+};
+
+function formatCategoryLabel(category: StoreItemCategory): string {
+  const match = STORE_ITEM_CATEGORIES.find((c) => c.value === category);
+  if (match) return match.label;
+  return LEGACY_CATEGORY_LABELS[category] ?? category;
+}
 
 export function StorePage() {
   const { session, can } = useAuthStore();
   const [tab, setTab] = useState<StoreTab>('indents');
   const [tick, setTick] = useState(0);
+  const [remoteSyncTick, setRemoteSyncTick] = useState(0);
   const [stockSearch, setStockSearch] = useState('');
+  const [itemSearch, setItemSearch] = useState('');
+
+  // Item Master Modal (Add / Edit)
+  const [itemModalOpen, setItemModalOpen] = useState(false);
+  const [editingItem, setEditingItem] = useState<StoreItem | null>(null);
+  const [itemCode, setItemCode] = useState('');
+  const [itemName, setItemName] = useState('');
+  const [itemCategory, setItemCategory] = useState<StoreItemCategory>('Consumable');
+  const [itemUnit, setItemUnit] = useState('');
+  const [itemManufacturer, setItemManufacturer] = useState('');
+  const [itemReorderLevel, setItemReorderLevel] = useState('0');
+  const [itemGstPercent, setItemGstPercent] = useState('12');
+  const [itemStatus, setItemStatus] = useState<'active' | 'inactive'>('active');
 
   // New Indent Modal
   const [indentModal, setIndentModal] = useState(false);
@@ -35,6 +64,27 @@ export function StorePage() {
 
   const refresh = () => setTick((t) => t + 1);
 
+  const syncAfterMutation = () => {
+    if (session?.sessionToken && !session.isDemoAccess) {
+      void flushSyncNow();
+    }
+  };
+
+  useEffect(() => {
+    if (!session) return;
+    let lastRemoteTick = -1;
+    const unsub = subscribeCloudSync((status) => {
+      if (status.remoteSyncTick !== lastRemoteTick) {
+        lastRemoteTick = status.remoteSyncTick;
+        setRemoteSyncTick(status.remoteSyncTick);
+      }
+    });
+    if (session.sessionToken && !session.isDemoAccess) {
+      void pullServerSnapshot(false);
+    }
+    return unsub;
+  }, [session?.userId, session?.tenantId, session?.hospitalId, session?.sessionToken, session?.isDemoAccess]);
+
   const data = useMemo(() => {
     if (!session) return null;
     return {
@@ -49,20 +99,113 @@ export function StorePage() {
       stockTakes: api.store.listStockTakes(session),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session, tick, can]);
+  }, [session, tick, remoteSyncTick, can]);
+
+  const activeStoreItems = useMemo(
+    () => (data ? data.storeItems.filter((s) => s.isActive !== false) : []),
+    [data]
+  );
+
+  useEffect(() => {
+    if (activeStoreItems.length === 0) {
+      if (indItemId !== '') setIndItemId('');
+      return;
+    }
+    if (!indItemId || !activeStoreItems.some((s) => s.id === indItemId)) {
+      setIndItemId(activeStoreItems[0].id);
+    }
+  }, [activeStoreItems, indItemId]);
 
   if (!session || !data) return null;
 
+  const openAddItemModal = () => {
+    setEditingItem(null);
+    setItemCode('');
+    setItemName('');
+    setItemCategory('Consumable');
+    setItemUnit('');
+    setItemManufacturer('');
+    setItemReorderLevel('0');
+    setItemGstPercent('12');
+    setItemStatus('active');
+    setItemModalOpen(true);
+  };
+
+  const openEditItemModal = (item: StoreItem) => {
+    setEditingItem(item);
+    setItemCode(item.code);
+    setItemName(item.name);
+    setItemCategory(item.category);
+    setItemUnit(item.unit);
+    setItemManufacturer(item.manufacturer ?? '');
+    setItemReorderLevel(String(item.reorderLevel ?? 0));
+    setItemGstPercent(String(item.gstPercent ?? 12));
+    setItemStatus(item.isActive === false ? 'inactive' : 'active');
+    setItemModalOpen(true);
+  };
+
+  const handleSaveStoreItem = (e: FormEvent) => {
+    e.preventDefault();
+    try {
+      const payload = {
+        code: itemCode,
+        name: itemName,
+        category: itemCategory,
+        unit: itemUnit,
+        manufacturer: itemManufacturer.trim() || undefined,
+        reorderLevel: Number(itemReorderLevel) || 0,
+        gstPercent: itemGstPercent.trim() === '' ? 12 : Number(itemGstPercent),
+        isActive: itemStatus === 'active',
+      };
+      if (editingItem) {
+        const updated = api.store.updateItem(session, editingItem.id, payload);
+        toast.success(`Updated Store Item ${updated.code} — ${updated.name}.`);
+      } else {
+        const created = api.store.createItem(session, payload);
+        toast.success(`Added Store Item ${created.code} — ${created.name}.`);
+      }
+      setItemModalOpen(false);
+      setEditingItem(null);
+      refresh();
+      syncAfterMutation();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to save store item');
+    }
+  };
+
+  const handleToggleItemActive = (item: StoreItem) => {
+    try {
+      const nextActive = item.isActive === false;
+      const updated = api.store.updateItem(session, item.id, { isActive: nextActive });
+      toast.success(
+        `${updated.code} marked ${nextActive ? 'Active' : 'Inactive'}.`
+      );
+      refresh();
+      syncAfterMutation();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to update item status');
+    }
+  };
+
   const handleCreateIndent = (e: FormEvent) => {
     e.preventDefault();
+    const selectedId =
+      indItemId && activeStoreItems.some((s) => s.id === indItemId)
+        ? indItemId
+        : activeStoreItems[0]?.id;
+    if (!selectedId) {
+      toast.error('Add an active Store Item in Item Master before submitting an indent.');
+      return;
+    }
     try {
       const ind = api.store.createIndent(session, {
         departmentName: deptName,
-        items: [{ itemId: indItemId || data.storeItems[0]?.id, requestedQty: Number(indQty) || 1 }],
+        items: [{ itemId: selectedId, requestedQty: Number(indQty) || 1 }],
       });
       toast.success(`Submitted indent ${ind.indentNumber}.`);
       setIndentModal(false);
       refresh();
+      syncAfterMutation();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Unable to create indent');
     }
@@ -88,10 +231,38 @@ export function StorePage() {
       setVName('');
       setVGstin('');
       refresh();
+      syncAfterMutation();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Unable to add vendor');
     }
   };
+
+  const filteredItems = data.storeItems.filter((item) => {
+    const q = itemSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      item.code.toLowerCase().includes(q) ||
+      item.name.toLowerCase().includes(q) ||
+      formatCategoryLabel(item.category).toLowerCase().includes(q) ||
+      (item.manufacturer ?? '').toLowerCase().includes(q)
+    );
+  });
+
+  const getItemStockQty = (item: StoreItem) =>
+    data.centralBatches
+      .filter(
+        (b) =>
+          b.storeItemId === item.id ||
+          b.itemCode.trim().toUpperCase() === item.code.trim().toUpperCase()
+      )
+      .reduce((sum, b) => sum + b.qtyAvailable, 0);
+
+  const categoryOptions = STORE_ITEM_CATEGORIES.some((c) => c.value === itemCategory)
+    ? STORE_ITEM_CATEGORIES.map((c) => ({ value: c.value, label: c.label }))
+    : [
+        { value: itemCategory, label: formatCategoryLabel(itemCategory) },
+        ...STORE_ITEM_CATEGORIES.map((c) => ({ value: c.value, label: c.label })),
+      ];
 
   return (
     <div className="space-y-5">
@@ -99,14 +270,19 @@ export function StorePage() {
         <div>
           <h1 className="text-xl font-bold text-[#020B2D]">Central Medical Store &amp; Procurement</h1>
           <p className="text-xs text-slate-600">
-            Department indents (FEFO issue), Purchase Orders, GRN with 3-way invoice match, vendors &amp; stock-take variance approval
+            Item master, department indents (FEFO issue), Purchase Orders, GRN with 3-way invoice match, vendors &amp; stock-take variance approval
           </p>
         </div>
         {can('store.create') && (
           <Button
             variant="primary"
             leftIcon={<Plus className="h-4 w-4" />}
-            onClick={() => setIndentModal(true)}
+            onClick={() => {
+              if (!indItemId || !activeStoreItems.some((s) => s.id === indItemId)) {
+                setIndItemId(activeStoreItems[0]?.id ?? '');
+              }
+              setIndentModal(true);
+            }}
           >
             New Dept Indent
           </Button>
@@ -155,6 +331,7 @@ export function StorePage() {
         {(
           [
             ['indents', `Indents & Central Stock (${data.indents.length})`],
+            ['items', `Item Master (${data.storeItems.length})`],
             ['procurement', `PO & GRN 3-Way Match (${data.purchaseOrders.length})`],
             ['vendors', `Vendors (${data.vendors.length})`],
             ['audit', 'Adjustments & Stock-Take'],
@@ -220,6 +397,7 @@ export function StorePage() {
                             api.store.approveIndent(session, ind.id, true);
                             toast.success(`Approved ${ind.indentNumber}.`);
                             refresh();
+                            syncAfterMutation();
                           }}
                         >
                           Approve
@@ -232,6 +410,7 @@ export function StorePage() {
                             api.store.approveIndent(session, ind.id, false, 'Stock held');
                             toast.info(`Rejected ${ind.indentNumber}.`);
                             refresh();
+                            syncAfterMutation();
                           }}
                         >
                           Reject
@@ -248,6 +427,7 @@ export function StorePage() {
                             api.store.issueIndent(session, ind.id);
                             toast.success(`Issued ${ind.indentNumber} via FEFO.`);
                             refresh();
+                            syncAfterMutation();
                           } catch (err) {
                             toast.error(err instanceof Error ? err.message : 'Issue blocked');
                           }
@@ -359,13 +539,158 @@ export function StorePage() {
         </div>
       )}
 
+      {tab === 'items' && (
+        <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3">
+            <div>
+              <h3 className="text-sm font-bold text-[#020B2D]">Central Store Item Master</h3>
+              <p className="text-[11px] text-slate-500">
+                Manage medicines, surgical items, consumables, lab supplies &amp; equipment for indents and PO/GRN. Actual stock enters only via Purchase Order &amp; GRN.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={itemSearch}
+                  onChange={(e) => setItemSearch(e.target.value)}
+                  placeholder="Search code, name, category..."
+                  className="hms-focus rounded-lg border border-slate-300 pl-8 pr-3 py-1.5 text-xs min-h-[34px] w-56"
+                />
+              </div>
+              {can('store.create') && (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  leftIcon={<Plus className="h-3.5 w-3.5" />}
+                  onClick={openAddItemModal}
+                >
+                  + Add Store Item
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {filteredItems.length === 0 ? (
+            <div className="py-12 px-4 text-center space-y-2">
+              <Package className="h-8 w-8 text-slate-300 mx-auto" />
+              <div className="text-sm font-semibold text-[#020B2D]">
+                {data.storeItems.length === 0
+                  ? 'No store items configured for this hospital yet'
+                  : 'No store items match your search'}
+              </div>
+              <p className="text-xs text-slate-500 max-w-md mx-auto">
+                {data.storeItems.length === 0
+                  ? 'Add medicines, saline bottles, gloves, syringes, or lab consumables to populate the New Dept Indent and Create PO dropdowns.'
+                  : 'Try clearing or adjusting your search query.'}
+              </p>
+              {data.storeItems.length === 0 && can('store.create') && (
+                <div className="pt-2">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    leftIcon={<Plus className="h-3.5 w-3.5" />}
+                    onClick={openAddItemModal}
+                  >
+                    + Add Store Item
+                  </Button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                  <tr>
+                    <th className="py-2.5 px-3">Item Code</th>
+                    <th className="py-2.5 px-3">Item Name</th>
+                    <th className="py-2.5 px-3">Category</th>
+                    <th className="py-2.5 px-3">Unit</th>
+                    <th className="py-2.5 px-3">Manufacturer / Brand</th>
+                    <th className="py-2.5 px-3 text-right">Reorder Level</th>
+                    <th className="py-2.5 px-3 text-right">Stock Qty</th>
+                    <th className="py-2.5 px-3">Status</th>
+                    <th className="py-2.5 px-3 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredItems.map((item) => {
+                    const active = item.isActive !== false;
+                    const stockQty = getItemStockQty(item);
+                    return (
+                      <tr key={item.id} className={active ? '' : 'bg-slate-50/70'}>
+                        <td className="py-2.5 px-3 font-mono font-semibold text-[#020B2D]">
+                          {item.code}
+                        </td>
+                        <td className="py-2.5 px-3 font-medium text-[#020B2D]">
+                          {item.name}
+                          <div className="text-[11px] font-normal text-slate-500">
+                            GST {item.gstPercent}%
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-700">
+                          {formatCategoryLabel(item.category)}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-700">{item.unit}</td>
+                        <td className="py-2.5 px-3 text-slate-600">
+                          {item.manufacturer || '—'}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
+                          {item.reorderLevel}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums text-[#020B2D]">
+                          {stockQty}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <StatusChip
+                            tone={active ? 'green' : 'neutral'}
+                            label={active ? 'Active' : 'Inactive'}
+                          />
+                        </td>
+                        <td className="py-2.5 px-3 text-right">
+                          {can('store.update') ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                leftIcon={<Edit3 className="h-3.5 w-3.5" />}
+                                onClick={() => openEditItemModal(item)}
+                              >
+                                Edit
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => handleToggleItemActive(item)}
+                              >
+                                {active ? 'Deactivate' : 'Activate'}
+                              </Button>
+                            </div>
+                          ) : (
+                            <span className="text-slate-400">View only</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
       {tab === 'procurement' && (
         <StoreProcurementPanel
           vendors={data.vendors}
-          storeItems={data.storeItems}
+          storeItems={activeStoreItems}
           purchaseOrders={data.purchaseOrders}
           grns={data.grns}
-          onRefresh={refresh}
+          onRefresh={() => {
+            refresh();
+            syncAfterMutation();
+          }}
         />
       )}
 
@@ -402,9 +727,109 @@ export function StorePage() {
           pharmacyBatches={data.pharmacyBatches}
           adjustments={data.adjustments}
           stockTakes={data.stockTakes}
-          onRefresh={refresh}
+          onRefresh={() => {
+            refresh();
+            syncAfterMutation();
+          }}
         />
       )}
+
+      {/* Add / Edit Store Item Modal */}
+      <Modal
+        open={itemModalOpen}
+        onClose={() => {
+          setItemModalOpen(false);
+          setEditingItem(null);
+        }}
+        title={editingItem ? `Edit Store Item — ${editingItem.code}` : 'Add Store Item'}
+        subtitle="Central Store inventory master (separate from billable Service Catalogue)"
+      >
+        <form onSubmit={handleSaveStoreItem} className="space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Input
+              label="Item Code"
+              required
+              value={itemCode}
+              onChange={(e) => setItemCode(e.target.value.toUpperCase())}
+              placeholder="STR-SALINE-01"
+            />
+            <Select
+              label="Category"
+              value={itemCategory}
+              onChange={(e) => setItemCategory(e.target.value as StoreItemCategory)}
+              options={categoryOptions}
+            />
+          </div>
+          <Input
+            label="Item Name"
+            required
+            value={itemName}
+            onChange={(e) => setItemName(e.target.value)}
+            placeholder="Normal Saline 500 mL"
+          />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Input
+              label="Unit"
+              required
+              value={itemUnit}
+              onChange={(e) => setItemUnit(e.target.value)}
+              placeholder="Bottle"
+            />
+            <Input
+              label="Manufacturer / Brand"
+              value={itemManufacturer}
+              onChange={(e) => setItemManufacturer(e.target.value)}
+              placeholder="Optional (e.g. Baxter / Cipla)"
+            />
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <Input
+              label="Reorder Level"
+              type="number"
+              min={0}
+              value={itemReorderLevel}
+              onChange={(e) => setItemReorderLevel(e.target.value)}
+            />
+            <Input
+              label="GST %"
+              type="number"
+              min={0}
+              max={28}
+              step="0.01"
+              value={itemGstPercent}
+              onChange={(e) => setItemGstPercent(e.target.value)}
+            />
+            <Select
+              label="Status"
+              value={itemStatus}
+              onChange={(e) => setItemStatus(e.target.value as 'active' | 'inactive')}
+              options={[
+                { value: 'active', label: 'Active' },
+                { value: 'inactive', label: 'Inactive' },
+              ]}
+            />
+          </div>
+          <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+            No opening stock quantity is created here. Receive actual stock batches through{' '}
+            <strong>PO &amp; GRN 3-Way Match</strong>.
+          </p>
+          <div className="flex justify-end gap-2 pt-1">
+            <Button
+              variant="outline"
+              type="button"
+              onClick={() => {
+                setItemModalOpen(false);
+                setEditingItem(null);
+              }}
+            >
+              Cancel
+            </Button>
+            <Button variant="primary" type="submit">
+              {editingItem ? 'Save Changes' : 'Save Store Item'}
+            </Button>
+          </div>
+        </form>
+      </Modal>
 
       {/* New Indent Modal */}
       <Modal open={indentModal} onClose={() => setIndentModal(false)} title="Submit Department Indent">
@@ -423,8 +848,30 @@ export function StorePage() {
             label="Store Item"
             value={indItemId}
             onChange={(e) => setIndItemId(e.target.value)}
-            options={data.storeItems.map((s) => ({ value: s.id, label: `${s.code} — ${s.name}` }))}
+            options={
+              activeStoreItems.length > 0
+                ? activeStoreItems.map((s) => ({ value: s.id, label: `${s.code} — ${s.name}` }))
+                : [{ value: '', label: 'No active store items available' }]
+            }
           />
+          {activeStoreItems.length === 0 && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 flex flex-wrap items-center justify-between gap-2">
+              <span>No active store items yet. Add items in Item Master first.</span>
+              {can('store.create') && (
+                <button
+                  type="button"
+                  className="font-semibold underline cursor-pointer"
+                  onClick={() => {
+                    setIndentModal(false);
+                    setTab('items');
+                    openAddItemModal();
+                  }}
+                >
+                  + Add Store Item
+                </button>
+              )}
+            </div>
+          )}
           <Input
             label="Requested Quantity"
             type="number"
@@ -435,7 +882,9 @@ export function StorePage() {
           />
           <div className="flex justify-end gap-2">
             <Button variant="outline" type="button" onClick={() => setIndentModal(false)}>Cancel</Button>
-            <Button variant="primary" type="submit">Submit Indent</Button>
+            <Button variant="primary" type="submit" disabled={activeStoreItems.length === 0}>
+              Submit Indent
+            </Button>
           </div>
         </form>
       </Modal>

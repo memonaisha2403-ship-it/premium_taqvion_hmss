@@ -42,6 +42,26 @@ export function StoreProcurementPanel({
   const [varianceNote, setVarianceNote] = useState('');
 
   useEffect(() => {
+    if (vendors.length === 0) {
+      if (vendorId !== '') setVendorId('');
+      return;
+    }
+    if (!vendorId || !vendors.some((v) => v.id === vendorId)) {
+      setVendorId(vendors[0].id);
+    }
+  }, [vendors, vendorId]);
+
+  useEffect(() => {
+    if (storeItems.length === 0) {
+      if (itemId !== '') setItemId('');
+      return;
+    }
+    if (!itemId || !storeItems.some((s) => s.id === itemId)) {
+      setItemId(storeItems[0].id);
+    }
+  }, [storeItems, itemId]);
+
+  useEffect(() => {
     if (!grnPo) return;
     const first = grnPo.items[0];
     if (first) {
@@ -60,12 +80,24 @@ export function StoreProcurementPanel({
 
   const handleCreatePo = (e: FormEvent) => {
     e.preventDefault();
+    const resolvedVendorId =
+      vendorId && vendors.some((v) => v.id === vendorId) ? vendorId : vendors[0]?.id;
+    const resolvedItemId =
+      itemId && storeItems.some((s) => s.id === itemId) ? itemId : storeItems[0]?.id;
+    if (!resolvedVendorId) {
+      toast.error('Add an approved Vendor before creating a Purchase Order.');
+      return;
+    }
+    if (!resolvedItemId) {
+      toast.error('Add an active Store Item in Item Master before creating a Purchase Order.');
+      return;
+    }
     try {
       const po = api.store.createPurchaseOrder(session, {
-        vendorId: vendorId || vendors[0]?.id,
+        vendorId: resolvedVendorId,
         items: [
           {
-            itemId: itemId || storeItems[0]?.id,
+            itemId: resolvedItemId,
             qtyOrdered: Number(qtyOrdered) || 1,
             unitCostPaise: Math.round((Number(unitCostRupees) || 0) * 100),
           },
@@ -267,14 +299,27 @@ export function StoreProcurementPanel({
             label="Vendor"
             value={vendorId}
             onChange={(e) => setVendorId(e.target.value)}
-            options={vendors.map((v) => ({ value: v.id, label: `${v.name} (${v.city})` }))}
+            options={
+              vendors.length > 0
+                ? vendors.map((v) => ({ value: v.id, label: `${v.name} (${v.city})` }))
+                : [{ value: '', label: 'No approved vendors available' }]
+            }
           />
           <Select
             label="Store Item"
             value={itemId}
             onChange={(e) => setItemId(e.target.value)}
-            options={storeItems.map((s) => ({ value: s.id, label: `${s.code} — ${s.name}` }))}
+            options={
+              storeItems.length > 0
+                ? storeItems.map((s) => ({ value: s.id, label: `${s.code} — ${s.name}` }))
+                : [{ value: '', label: 'No active store items available' }]
+            }
           />
+          {storeItems.length === 0 && (
+            <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+              No active store items yet. Add one in <strong>Item Master</strong>.
+            </p>
+          )}
           <div className="grid grid-cols-2 gap-3">
             <Input
               label="Quantity Ordered"
@@ -295,7 +340,13 @@ export function StoreProcurementPanel({
           </div>
           <div className="flex justify-end gap-2 pt-2">
             <Button variant="outline" type="button" onClick={() => setPoModal(false)}>Cancel</Button>
-            <Button variant="primary" type="submit">Create Draft PO</Button>
+            <Button
+              variant="primary"
+              type="submit"
+              disabled={storeItems.length === 0 || vendors.length === 0}
+            >
+              Create Draft PO
+            </Button>
           </div>
         </form>
       </Modal>

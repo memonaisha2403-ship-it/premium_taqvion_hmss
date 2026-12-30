@@ -4,7 +4,15 @@ import type { BillingDocument, PaymentRecord } from '../types/billing';
 import type { Appointment, QueueToken } from '../types/opd';
 import type { Consent, ConsentType, Patient } from '../types/patient';
 import type { PatientPortalPreferences } from '../types/step9';
-import { allocateNumber, generateId, getDb, persistDb, saveStoredSession, type HmsDatabase } from './store';
+import {
+  allocateNumber,
+  generateId,
+  getDb,
+  persistDb,
+  replaceDbFromServer,
+  saveStoredSession,
+  type HmsDatabase,
+} from './store';
 import { recordAudit, requirePermission } from './guard';
 import { nowISO } from '../utils/format';
 import { isScheduleBookable } from './doctorDirectory';
@@ -680,7 +688,42 @@ export const patientPortalApi = {
     }
     const ts = nowISO();
     const ticketNumber = allocateNumber(db, session.tenantId, activePatient.branchId, 'grievance', session.userId);
-    const adminUser = db.users.find((u) => u.tenantId === session.tenantId && !u.isSuperAdmin && u.isActive);
+    const rolesById = new Map(
+      db.roles.filter((r) => r.tenantId === session.tenantId && r.deletedAt === null).map((r) => [r.id, r.code])
+    );
+    const hospitalOwnerCandidate = db.memberships
+      .filter(
+        (m) =>
+          m.tenantId === session.tenantId &&
+          m.hospitalId === activePatient.hospitalId &&
+          m.deletedAt === null &&
+          m.isActive &&
+          m.status !== 'revoked' &&
+          m.status !== 'inactive'
+      )
+      .map((m) => {
+        const user = db.users.find(
+          (u) => u.id === m.userId && u.tenantId === session.tenantId && !u.isSuperAdmin && u.isActive && u.deletedAt === null
+        );
+        if (!user) return null;
+        const codes = m.roleIds.map((rid) => rolesById.get(rid) || '');
+        const rank = codes.includes('hospital_admin')
+          ? 1
+          : codes.includes('hospital_owner')
+            ? 2
+            : codes.includes('quality_manager')
+              ? 3
+              : codes.every((c) => c === 'patient_portal')
+                ? 999
+                : 10;
+        if (rank === 999) return null;
+        return { id: user.id, fullName: user.fullName, score: rank + (m.branchId === activePatient.branchId ? 0 : 10) };
+      })
+      .filter((x): x is { id: string; fullName: string; score: number } => Boolean(x))
+      .sort((a, b) => a.score - b.score)[0];
+    const fallbackAdmin = db.users.find(
+      (u) => u.tenantId === session.tenantId && !u.isSuperAdmin && u.isActive && u.deletedAt === null
+    );
     const tkt = {
       id: generateId('grv'),
       tenantId: session.tenantId,
@@ -694,14 +737,13 @@ export const patientPortalApi = {
       severity: 'low' as const,
       subject: input.subject.trim(),
       description: input.comments.trim(),
-      ownerId: adminUser?.id ?? 'usr-arogya-admin',
-      ownerName: adminUser?.fullName ?? 'Hospital Admin',
+      ownerId: hospitalOwnerCandidate?.id ?? fallbackAdmin?.id ?? `hospital-admin-${activePatient.hospitalId}`,
+      ownerName: hospitalOwnerCandidate?.fullName ?? fallbackAdmin?.fullName ?? 'Hospital Admin',
       status: 'open' as const,
       slaHours: 48,
       slaDeadlineAt: new Date(Date.now() + 48 * 3600000).toISOString(),
       escalationLevel: 0,
-      patientAcknowledged: true,
-      patientAcknowledgedAt: ts,
+      patientAcknowledged: false,
       patientRating: Math.min(5, Math.max(1, Math.round(input.rating))),
       patientFeedbackComment: input.comments.trim(),
       createdAt: ts,
@@ -714,6 +756,40 @@ export const patientPortalApi = {
     db.grievanceTickets.unshift(tkt);
     persistDb(db);
     return tkt;
+  },
+
+  /** Replace/upsert authoritative server feedback tickets into local cache without triggering full-state sync echo. */
+  syncFeedbackTicketsFromServer(session: SessionContext, serverTickets: HmsDatabase['grievanceTickets']): void {
+    const db = getDb();
+    const { family } = resolveFamilyPatients(db, session);
+    const allowedIds = new Set(family.map((p) => p.id));
+    const map = new Map<string, HmsDatabase['grievanceTickets'][number]>();
+    for (const existing of db.grievanceTickets) {
+      if (existing.tenantId === session.tenantId && existing.patientId && allowedIds.has(existing.patientId)) {
+        continue;
+      }
+      map.set(existing.id, existing);
+    }
+    for (const tkt of serverTickets) {
+      if (tkt && tkt.id && tkt.tenantId === session.tenantId && tkt.patientId && allowedIds.has(tkt.patientId)) {
+        map.set(tkt.id, tkt);
+      }
+    }
+    db.grievanceTickets = [...map.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    replaceDbFromServer(db);
+  },
+
+  upsertFeedbackTicketFromServer(ticket: HmsDatabase['grievanceTickets'][number]): void {
+    const db = getDb();
+    const idx = db.grievanceTickets.findIndex(
+      (t) => t.id === ticket.id || t.ticketNumber.toUpperCase() === ticket.ticketNumber.toUpperCase()
+    );
+    if (idx >= 0) {
+      db.grievanceTickets[idx] = ticket;
+    } else {
+      db.grievanceTickets.unshift(ticket);
+    }
+    replaceDbFromServer(db);
   },
 
   updatePreferences(

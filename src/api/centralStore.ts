@@ -8,12 +8,27 @@ import type {
   StockAdjustment,
   StockTake,
   StoreItem,
+  StoreItemCategory,
   Vendor,
 } from '../types/store';
 import { generateId, getDb, persistDb } from './store';
 import { assertTenantScope, filterTenantRecords, recordAudit, requirePermission } from './guard';
 import { assertTransition, INDENT_TRANSITIONS, PO_TRANSITIONS } from '../utils/stateMachine';
 import { nowISO } from '../utils/format';
+
+const VALID_STORE_CATEGORIES = new Set<StoreItemCategory>([
+  'Medicine',
+  'Surgical',
+  'Laboratory',
+  'Consumable',
+  'Implant',
+  'Equipment',
+  'Other',
+  'drug',
+  'lab_reagent',
+  'surgical_consumable',
+  'general',
+]);
 
 export const storeApi = {
   listVendors(session: SessionContext): Vendor[] {
@@ -51,10 +66,174 @@ export const storeApi = {
     return vendor;
   },
 
-  listItems(session: SessionContext): StoreItem[] {
+  listItems(session: SessionContext, opts?: { activeOnly?: boolean }): StoreItem[] {
     const db = getDb();
     requirePermission(db, session, 'store.view', 'store');
-    return filterTenantRecords(session, db.storeItems).sort((a, b) => a.name.localeCompare(b.name));
+    return filterTenantRecords(session, db.storeItems)
+      .filter((item) => !item.hospitalId || !session.hospitalId || item.hospitalId === session.hospitalId)
+      .filter((item) => (opts?.activeOnly ? item.isActive !== false : true))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  },
+
+  createItem(
+    session: SessionContext,
+    input: {
+      code: string;
+      name: string;
+      category: StoreItemCategory;
+      unit: string;
+      manufacturer?: string;
+      reorderLevel?: number;
+      gstPercent?: number;
+      isActive?: boolean;
+      linkedDrugId?: string;
+    }
+  ): StoreItem {
+    const db = getDb();
+    requirePermission(db, session, 'store.create', 'store');
+    const code = String(input.code || '').trim().toUpperCase();
+    const name = String(input.name || '').trim();
+    const unit = String(input.unit || '').trim();
+    if (!code) throw new ValidationError('Item Code is required.');
+    if (!name) throw new ValidationError('Item Name is required.');
+    if (!unit) throw new ValidationError('Unit is required.');
+    if (!VALID_STORE_CATEGORIES.has(input.category)) {
+      throw new ValidationError('Select a valid Store Item category.');
+    }
+    const reorderLevel = Number(input.reorderLevel ?? 0);
+    if (!Number.isFinite(reorderLevel) || reorderLevel < 0) {
+      throw new ValidationError('Reorder level must be 0 or greater.');
+    }
+    const gstPercent = input.gstPercent === undefined ? 12 : Number(input.gstPercent);
+    if (!Number.isFinite(gstPercent) || gstPercent < 0 || gstPercent > 28) {
+      throw new ValidationError('GST % must be between 0 and 28.');
+    }
+
+    const dup = db.storeItems.find(
+      (s) =>
+        s.deletedAt === null &&
+        s.tenantId === session.tenantId &&
+        (!s.hospitalId || !session.hospitalId || s.hospitalId === session.hospitalId) &&
+        s.code.trim().toUpperCase() === code
+    );
+    if (dup) {
+      throw new ValidationError(`Store Item code "${code}" already exists in this hospital.`);
+    }
+
+    const ts = nowISO();
+    const item: StoreItem = {
+      id: generateId('si'),
+      tenantId: session.tenantId,
+      hospitalId: session.hospitalId || undefined,
+      code,
+      name,
+      category: input.category,
+      unit,
+      manufacturer: input.manufacturer?.trim() || undefined,
+      reorderLevel: Math.round(reorderLevel),
+      gstPercent,
+      isActive: input.isActive !== false,
+      linkedDrugId: input.linkedDrugId || undefined,
+      createdAt: ts,
+      createdBy: session.userId,
+      updatedAt: ts,
+      updatedBy: session.userId,
+      version: 1,
+      deletedAt: null,
+    };
+    db.storeItems.unshift(item);
+    recordAudit(db, session, {
+      action: 'create',
+      resource: 'store',
+      recordId: item.id,
+      summary: `Created store item ${item.code} (${item.name}, ${item.category}, ${item.unit}, ${item.isActive ? 'active' : 'inactive'})`,
+    });
+    persistDb(db);
+    return item;
+  },
+
+  updateItem(
+    session: SessionContext,
+    itemId: string,
+    patch: {
+      code?: string;
+      name?: string;
+      category?: StoreItemCategory;
+      unit?: string;
+      manufacturer?: string;
+      reorderLevel?: number;
+      gstPercent?: number;
+      isActive?: boolean;
+    }
+  ): StoreItem {
+    const db = getDb();
+    requirePermission(db, session, 'store.update', 'store');
+    const item = db.storeItems.find((s) => s.id === itemId && s.deletedAt === null);
+    if (!item) throw new NotFoundError('Store item not found.');
+    assertTenantScope(db, session, item.tenantId, 'store', itemId);
+    if (item.hospitalId && session.hospitalId && item.hospitalId !== session.hospitalId) {
+      throw new NotFoundError('Store item not found in this hospital.');
+    }
+
+    if (patch.code !== undefined) {
+      const nextCode = patch.code.trim().toUpperCase();
+      if (!nextCode) throw new ValidationError('Item Code is required.');
+      const dup = db.storeItems.find(
+        (s) =>
+          s.id !== item.id &&
+          s.deletedAt === null &&
+          s.tenantId === session.tenantId &&
+          (!s.hospitalId || !session.hospitalId || s.hospitalId === session.hospitalId) &&
+          s.code.trim().toUpperCase() === nextCode
+      );
+      if (dup) throw new ValidationError(`Store Item code "${nextCode}" already exists in this hospital.`);
+      item.code = nextCode;
+    }
+    if (patch.name !== undefined) {
+      const nextName = patch.name.trim();
+      if (!nextName) throw new ValidationError('Item Name is required.');
+      item.name = nextName;
+    }
+    if (patch.category !== undefined) {
+      if (!VALID_STORE_CATEGORIES.has(patch.category)) {
+        throw new ValidationError('Select a valid Store Item category.');
+      }
+      item.category = patch.category;
+    }
+    if (patch.unit !== undefined) {
+      const nextUnit = patch.unit.trim();
+      if (!nextUnit) throw new ValidationError('Unit is required.');
+      item.unit = nextUnit;
+    }
+    if (patch.manufacturer !== undefined) {
+      item.manufacturer = patch.manufacturer.trim() || undefined;
+    }
+    if (patch.reorderLevel !== undefined) {
+      const rl = Number(patch.reorderLevel);
+      if (!Number.isFinite(rl) || rl < 0) throw new ValidationError('Reorder level must be 0 or greater.');
+      item.reorderLevel = Math.round(rl);
+    }
+    if (patch.gstPercent !== undefined) {
+      const gst = Number(patch.gstPercent);
+      if (!Number.isFinite(gst) || gst < 0 || gst > 28) throw new ValidationError('GST % must be between 0 and 28.');
+      item.gstPercent = gst;
+    }
+    if (patch.isActive !== undefined) {
+      item.isActive = Boolean(patch.isActive);
+    }
+
+    const ts = nowISO();
+    item.updatedAt = ts;
+    item.updatedBy = session.userId;
+    item.version = (item.version || 1) + 1;
+    recordAudit(db, session, {
+      action: 'update',
+      resource: 'store',
+      recordId: item.id,
+      summary: `Updated store item ${item.code} (${item.name}, ${item.isActive === false ? 'inactive' : 'active'})`,
+    });
+    persistDb(db);
+    return item;
   },
 
   listCentralBatches(session: SessionContext): StockBatch[] {
@@ -83,8 +262,15 @@ export const storeApi = {
     const seq = db.indents.filter((i) => i.tenantId === session.tenantId).length + 1;
     const branch = db.branches.find((b) => b.id === session.branchId);
     const items = input.items.map((ln) => {
-      const si = db.storeItems.find((s) => s.id === ln.itemId && s.tenantId === session.tenantId);
+      const si = db.storeItems.find(
+        (s) =>
+          s.id === ln.itemId &&
+          s.deletedAt === null &&
+          s.tenantId === session.tenantId &&
+          (!s.hospitalId || !session.hospitalId || s.hospitalId === session.hospitalId)
+      );
       if (!si) throw new NotFoundError('Store item not found.');
+      if (si.isActive === false) throw new ValidationError(`Store item ${si.name} is inactive and cannot be indented.`);
       if (ln.requestedQty <= 0) throw new ValidationError('Requested quantity must be positive.');
       return {
         itemId: si.id,
@@ -284,8 +470,15 @@ export const storeApi = {
     if (input.items.length === 0) throw new ValidationError('Add at least one PO line.');
 
     const poItems = input.items.map((ln) => {
-      const si = db.storeItems.find((s) => s.id === ln.itemId && s.tenantId === session.tenantId);
+      const si = db.storeItems.find(
+        (s) =>
+          s.id === ln.itemId &&
+          s.deletedAt === null &&
+          s.tenantId === session.tenantId &&
+          (!s.hospitalId || !session.hospitalId || s.hospitalId === session.hospitalId)
+      );
       if (!si) throw new NotFoundError('Store item not found.');
+      if (si.isActive === false) throw new ValidationError(`Store item ${si.name} is inactive and cannot be ordered.`);
       if (ln.qtyOrdered <= 0) throw new ValidationError(`PO quantity must be positive for ${si.name}.`);
       if (ln.unitCostPaise < 0) throw new ValidationError(`PO unit cost cannot be negative for ${si.name}.`);
       return {
@@ -408,7 +601,7 @@ export const storeApi = {
         hospitalId: session.hospitalId,
         branchId: session.branchId,
         location: 'central_store',
-        itemType: si.category === 'drug' ? 'drug' : 'consumable',
+        itemType: si.category === 'drug' || si.category === 'Medicine' ? 'drug' : 'consumable',
         drugId: si.linkedDrugId,
         storeItemId: si.id,
         itemCode: si.code,

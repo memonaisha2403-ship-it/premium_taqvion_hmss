@@ -45,7 +45,15 @@ export const otApi = {
       .filter((b) => b.branchId === session.branchId)
       .sort((a, b) => `${a.scheduledDate} ${a.startTime}`.localeCompare(`${b.scheduledDate} ${b.startTime}`));
     const surgicalItems = filterTenantRecords(session, db.storeItems).filter(
-      (i) => i.category === 'surgical_consumable' || i.category === 'general'
+      (i) =>
+        (!i.hospitalId || !session.hospitalId || i.hospitalId === session.hospitalId) &&
+        i.isActive !== false &&
+        (i.category === 'surgical_consumable' ||
+          i.category === 'general' ||
+          i.category === 'Surgical' ||
+          i.category === 'Consumable' ||
+          i.category === 'Implant' ||
+          i.category === 'Equipment')
     );
     const storeBatches = filterTenantRecords(session, db.stockBatches).filter((b) => b.qtyAvailable > 0);
     return { rooms, bookings, surgicalItems, storeBatches, equipmentCatalog: OT_EQUIPMENT_CATALOG };

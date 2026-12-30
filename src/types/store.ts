@@ -14,16 +14,41 @@ export interface Vendor extends BaseEntity {
   isActive: boolean;
 }
 
-export type StoreItemCategory = 'drug' | 'lab_reagent' | 'surgical_consumable' | 'general';
+export type StoreItemCategory =
+  | 'Medicine'
+  | 'Surgical'
+  | 'Laboratory'
+  | 'Consumable'
+  | 'Implant'
+  | 'Equipment'
+  | 'Other'
+  // Legacy seeded category values retained for full backward compatibility
+  | 'drug'
+  | 'lab_reagent'
+  | 'surgical_consumable'
+  | 'general';
+
+export const STORE_ITEM_CATEGORIES: Array<{ value: StoreItemCategory; label: string }> = [
+  { value: 'Medicine', label: 'Medicine' },
+  { value: 'Surgical', label: 'Surgical' },
+  { value: 'Laboratory', label: 'Laboratory' },
+  { value: 'Consumable', label: 'Consumable' },
+  { value: 'Implant', label: 'Implant' },
+  { value: 'Equipment', label: 'Equipment' },
+  { value: 'Other', label: 'Other' },
+];
 
 export interface StoreItem extends BaseEntity {
+  hospitalId?: string;
   code: string;
   name: string;
   category: StoreItemCategory;
   linkedDrugId?: string;
   unit: string;
+  manufacturer?: string;
   reorderLevel: number;
   gstPercent: number;
+  isActive?: boolean;
 }
 
 export type IndentStatus = 'submitted' | 'approved' | 'issued' | 'rejected';
