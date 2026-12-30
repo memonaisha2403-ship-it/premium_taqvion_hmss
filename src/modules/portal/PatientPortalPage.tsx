@@ -29,31 +29,31 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
-import { api, getDb } from '../../api';
+import { api } from '../../api';
 import { pullServerSnapshot } from '../../api/cloudSync';
 import { doctorMeetingLinksClient } from '../../api/doctorMeetingLinksClient';
 import { integrationsClient } from '../../api/integrationsClient';
-import { patientFeedbackClient } from '../../api/patientFeedbackClient';
+import { labReportsClient } from '../../api/labReportsClient';
 import { paymentQrClient } from '../../api/paymentQrClient';
 import { DPDP_STANDALONE_NOTICES } from '../../api/seedStep10';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import type { LanguageCode } from '../../types/auth';
 import type { DpdpRequestType } from '../../types/compliance';
+import type { LabReportVersion } from '../../types/lis';
 import type { ConsentType } from '../../types/patient';
 import type { ManualPaymentSubmission, PatientPaymentQrPublic } from '../../types/paymentQr';
-import type { LabReportVersion } from '../../types/lis';
 import { formatINR, formatISTDateTime } from '../../utils/format';
-import { downloadLabReportPdf } from '../../utils/labReportPdf';
+import { downloadLabReportPdf, type LabReportHospitalMeta } from '../../utils/labReportPdf';
 import { normalizeGoogleMeetHref } from '../../utils/whatsappLink';
 import { Button, ErrorState, Input, Modal, Select, StatusChip, Textarea } from '../../components/ui';
 import { HospitalBrandMark } from '../../components/common/HospitalBrandMark';
 import { PWAInstallButton } from '../../components/layout/PWAInstallButton';
 import { OfflineIndicator } from '../../components/layout/OfflineIndicator';
 import { TelemedicineRoomModal } from '../telemedicine/TelemedicineRoomModal';
+import { LabReportPrintModal } from '../lis/LabReportPrintModal';
 import { SmartPatientCardModal } from '../../components/patients/SmartPatientCardModal';
 import { PatientAfterCareCard } from '../../components/portal/PatientAfterCareCard';
-import { LabReportPrintModal } from '../lis/LabReportPrintModal';
 
 type PortalTab = 'home' | 'appointments' | 'records' | 'bills' | 'consent';
 
@@ -132,8 +132,6 @@ export function PatientPortalPage() {
   const [complaint, setComplaint] = useState('');
   const [activeTeleRoomId, setActiveTeleRoomId] = useState<string | null>(null);
   const [smartIdOpen, setSmartIdOpen] = useState(false);
-  const [selectedLabReportForPdf, setSelectedLabReportForPdf] = useState<LabReportVersion | null>(null);
-  const [labReportAutoPrint, setLabReportAutoPrint] = useState(false);
 
   // Hospital-wise patient-safe teleconsult doctors & slots
   const [teleDoctors, setTeleDoctors] = useState<
@@ -172,6 +170,13 @@ export function PatientPortalPage() {
   const [mySubmissions, setMySubmissions] = useState<ManualPaymentSubmission[]>([]);
   const [recordFilter, setRecordFilter] = useState<'all' | 'lab' | 'imaging' | 'rx' | 'discharge'>('all');
 
+  // Released Lab Reports server sync (strictly scoped per selected family profile)
+  const [serverLabReports, setServerLabReports] = useState<LabReportVersion[] | null>(null);
+  const [serverLabMeta, setServerLabMeta] = useState<LabReportHospitalMeta | undefined>(undefined);
+  const [labReportsLoading, setLabReportsLoading] = useState(false);
+  const [labReportsError, setLabReportsError] = useState<string | null>(null);
+  const [activeLabReport, setActiveLabReport] = useState<LabReportVersion | null>(null);
+
   // Consent revoke modal
   const [revokeConsentId, setRevokeConsentId] = useState<string | null>(null);
   const [revokeReason, setRevokeReason] = useState('');
@@ -180,8 +185,6 @@ export function PatientPortalPage() {
   const [rating, setRating] = useState(5);
   const [fbSubject, setFbSubject] = useState('');
   const [fbComments, setFbComments] = useState('');
-  const [fbSubmitting, setFbSubmitting] = useState(false);
-  const [fbAckId, setFbAckId] = useState<string | null>(null);
 
   // DPDP principal request state
   const [dpdpReqType, setDpdpReqType] = useState<DpdpRequestType>('access');
@@ -202,45 +205,6 @@ export function PatientPortalPage() {
 
   const refresh = () => setTick((t) => t + 1);
 
-  const handleSwitchFamilyProfile = (patientId: string) => {
-    setSelectedPatientId(patientId);
-    setSelectedLabReportForPdf(null);
-    setLabReportAutoPrint(false);
-    setActiveTeleRoomId(null);
-    setPayBillId(null);
-    setRevokeConsentId(null);
-    setSmartIdOpen(false);
-    if (session?.sessionToken) {
-      void pullServerSnapshot(false).then((updated) => {
-        if (updated) setTick((t) => t + 1);
-      });
-    }
-  };
-
-  const handlePortalLabAction = (reportId: string, mode: 'view' | 'download' | 'print') => {
-    if (!session || !data.dash?.activePatient) return;
-    try {
-      const authorized = api.patientPortal.getPatientLabReportForPrint(
-        session,
-        data.dash.activePatient.id,
-        reportId
-      );
-      if (mode === 'download') {
-        const filename = downloadLabReportPdf(authorized, data.dash.hospitalMeta);
-        pushToast({ variant: 'success', title: 'Lab report downloaded', message: filename });
-      } else {
-        setLabReportAutoPrint(mode === 'print');
-        setSelectedLabReportForPdf(authorized);
-      }
-    } catch (err) {
-      pushToast({
-        variant: 'error',
-        title: 'Unable to open lab report',
-        message: err instanceof Error ? err.message : 'Report access denied.',
-      });
-    }
-  };
-
   useEffect(() => {
     if (!session?.sessionToken) return;
     let active = true;
@@ -258,43 +222,6 @@ export function PatientPortalPage() {
       window.removeEventListener('focus', onFocus);
     };
   }, [session?.sessionToken]);
-
-  // Reconcile any legacy local-only feedback tickets (e.g. previously saved in browser storage) and pull latest admin resolution updates
-  useEffect(() => {
-    if (!session?.sessionToken || !session.tenantId) return;
-    let active = true;
-    const syncFeedback = async () => {
-      try {
-        const db = getDb();
-        const familyIds = new Set((data.dash?.familyProfiles ?? []).map((p) => p.id));
-        const localTickets = db.grievanceTickets.filter(
-          (t) =>
-            t.tenantId === session.tenantId &&
-            t.deletedAt === null &&
-            Boolean(t.patientId) &&
-            (familyIds.size === 0 || familyIds.has(t.patientId!))
-        );
-        const res =
-          localTickets.length > 0
-            ? await patientFeedbackClient.reconcile(session.sessionToken, localTickets)
-            : await patientFeedbackClient.list(session.sessionToken);
-        if (!active || !res.ok || !Array.isArray(res.tickets)) return;
-        const currentSerialized = JSON.stringify(localTickets.map((t) => [t.id, t.ticketNumber, t.status, t.version, t.updatedAt, t.resolutionNote, t.patientAcknowledged]));
-        const nextSerialized = JSON.stringify(res.tickets.map((t) => [t.id, t.ticketNumber, t.status, t.version, t.updatedAt, t.resolutionNote, t.patientAcknowledged]));
-        const migratedCount = 'migratedCount' in res && typeof res.migratedCount === 'number' ? res.migratedCount : 0;
-        if (currentSerialized !== nextSerialized || migratedCount > 0) {
-          api.patientPortal.syncFeedbackTicketsFromServer(session, res.tickets);
-          setTick((t) => t + 1);
-        }
-      } catch {
-        // Non-blocking background reconciliation; user gets explicit errors on manual submit
-      }
-    };
-    void syncFeedback();
-    return () => {
-      active = false;
-    };
-  }, [session?.sessionToken, session?.tenantId, tab]);
 
   useEffect(() => {
     if (!session?.hospitalId || !session?.sessionToken) return;
@@ -324,7 +251,7 @@ export function PatientPortalPage() {
     };
   }, [session?.hospitalId, session?.sessionToken, tick]);
 
-  // Clear stale doctor/slot state on role, user, tenant, or hospital switch
+  // Clear stale doctor/slot & lab report state on role, user, tenant, hospital, or family profile switch
   useEffect(() => {
     setTeleDept('');
     setDoctorId('');
@@ -335,6 +262,48 @@ export function PatientPortalPage() {
     setTeleSlotsState([]);
     setTeleSlotsError(null);
   }, [session?.userId, session?.activeRoleCode, session?.tenantId, session?.hospitalId]);
+
+  const activePatientIdForLab = data.dash?.activePatient?.id || selectedPatientId;
+  const activePatientHospitalIdForLab = data.dash?.activePatient?.hospitalId || session?.hospitalId;
+
+  useEffect(() => {
+    // Always clear previous family profile's report preview & cached state immediately
+    setActiveLabReport(null);
+    setServerLabReports(null);
+    setServerLabMeta(undefined);
+    setLabReportsError(null);
+
+    if (!session?.sessionToken || !activePatientIdForLab) {
+      setLabReportsLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setLabReportsLoading(true);
+    labReportsClient
+      .listPatientLabReports({
+        patientId: activePatientIdForLab,
+        hospitalId: activePatientHospitalIdForLab,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        setServerLabReports(res.reports || []);
+        setServerLabMeta(res.hospitalMeta);
+        setLabReportsError(null);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        // Fall back to local snapshot safely if endpoint is unreachable, surfacing error only if empty
+        setServerLabReports(null);
+        setLabReportsError('Unable to refresh lab reports from server.');
+      })
+      .finally(() => {
+        if (!cancelled) setLabReportsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session?.userId, session?.tenantId, session?.hospitalId, session?.sessionToken, activePatientIdForLab, activePatientHospitalIdForLab, tick]);
 
   // Fetch hospital-wise eligible teleconsult doctors (server API when online, shared local helper otherwise)
   useEffect(() => {
@@ -470,6 +439,15 @@ export function PatientPortalPage() {
   const activeTeleSlot = slotTime && teleSlots.some((s) => s.time === slotTime && s.available)
     ? slotTime
     : teleSlots.find((s) => s.available)?.time || '';
+
+  const releasedLabReports: LabReportVersion[] = dash.guardianConsentBlocked
+    ? []
+    : (serverLabReports ?? dash.releasedLabReports).filter(
+        (r) =>
+          r.patientId === dash.activePatient.id &&
+          String(r.status || '').toLowerCase() === 'released'
+      );
+  const labHospitalMeta: LabReportHospitalMeta = serverLabMeta ?? dash.hospitalMeta;
 
   const myTeleSessions = (data.tele?.sessions ?? []).filter((s) => s.patientId === dash.activePatient.id);
   const myTeleNotifs = (data.tele?.notifications ?? []).filter((n) => n.recipientPatientId === dash.activePatient.id);
@@ -707,74 +685,21 @@ export function PatientPortalPage() {
     }
   };
 
-  const handleSubmitFeedback = async () => {
-    const cleanSubject = fbSubject.trim();
-    const cleanComments = fbComments.trim();
-    if (!cleanSubject || !cleanComments) {
-      pushToast({ variant: 'error', title: 'Feedback error', message: 'Feedback subject and comments are required.' });
-      return;
-    }
-    setFbSubmitting(true);
+  const handleSubmitFeedback = () => {
     try {
-      if (session.sessionToken) {
-        const res = await patientFeedbackClient.submit(session.sessionToken, {
-          patientId: dash.activePatient.id,
-          rating,
-          subject: cleanSubject,
-          comments: cleanComments,
-          category: fbCategory,
-        });
-        api.patientPortal.upsertFeedbackTicketFromServer(res.ticket);
-        setFbSubject('');
-        setFbComments('');
-        pushToast({
-          variant: 'success',
-          title: 'Feedback submitted',
-          message: `Ticket ${res.ticket.ticketNumber} sent to Hospital Grievance Desk.`,
-        });
-        refresh();
-      } else {
-        const tkt = api.patientPortal.submitFeedback(session, {
-          patientId: dash.activePatient.id,
-          rating,
-          subject: cleanSubject,
-          comments: cleanComments,
-          category: fbCategory,
-        });
-        setFbSubject('');
-        setFbComments('');
-        pushToast({ variant: 'success', title: 'Feedback submitted', message: `Ticket ${tkt.ticketNumber}` });
-        refresh();
-      }
-    } catch (err) {
-      pushToast({ variant: 'error', title: 'Feedback error', message: err instanceof Error ? err.message : 'Unable to submit feedback.' });
-    } finally {
-      setFbSubmitting(false);
-    }
-  };
-
-  const handleAcknowledgeFeedback = async (ticketId: string, currentRating?: number) => {
-    if (!session.sessionToken) return;
-    setFbAckId(ticketId);
-    try {
-      const res = await patientFeedbackClient.acknowledge(session.sessionToken, ticketId, {
-        rating: currentRating ?? 5,
+      const tkt = api.patientPortal.submitFeedback(session, {
+        patientId: dash.activePatient.id,
+        rating,
+        subject: fbSubject,
+        comments: fbComments,
+        category: fbCategory,
       });
-      api.patientPortal.upsertFeedbackTicketFromServer(res.ticket);
-      pushToast({
-        variant: 'success',
-        title: 'Resolution acknowledged',
-        message: `Thank you for confirming ticket ${res.ticket.ticketNumber}.`,
-      });
+      setFbSubject('');
+      setFbComments('');
+      pushToast({ variant: 'success', title: 'Feedback submitted', message: `Ticket ${tkt.ticketNumber}` });
       refresh();
     } catch (err) {
-      pushToast({
-        variant: 'error',
-        title: 'Acknowledgement failed',
-        message: err instanceof Error ? err.message : 'Unable to acknowledge resolution.',
-      });
-    } finally {
-      setFbAckId(null);
+      pushToast({ variant: 'error', title: 'Feedback error', message: err instanceof Error ? err.message : '' });
     }
   };
 
@@ -861,7 +786,7 @@ export function PatientPortalPage() {
                 <button
                   key={member.id}
                   type="button"
-                  onClick={() => handleSwitchFamilyProfile(member.id)}
+                  onClick={() => setSelectedPatientId(member.id)}
                   className={`rounded-lg px-3 py-1.5 text-left text-xs font-semibold cursor-pointer transition-colors ${
                     active ? 'bg-white text-[#020B2D]' : 'bg-white/10 text-slate-200 hover:bg-white/20'
                   }`}
@@ -960,7 +885,7 @@ export function PatientPortalPage() {
             <div className={cardCls}>
               <div className="text-slate-500">Released Reports</div>
               <div className="mt-1 text-2xl font-bold tabular-nums text-[#020B2D]">
-                {dash.releasedLabReports.length + dash.releasedRadReports.length}
+                {releasedLabReports.length + dash.releasedRadReports.length}
               </div>
               <Button variant="outline" size="sm" className="mt-2 w-full" onClick={() => setTab('records')}>
                 View Reports &amp; Rx
@@ -1004,7 +929,7 @@ export function PatientPortalPage() {
             appointments={dash.appointments}
             signedPrescriptions={dash.signedPrescriptions}
             signedDischargeSummaries={dash.signedDischargeSummaries}
-            releasedLabCount={dash.releasedLabReports.length}
+            releasedLabCount={releasedLabReports.length}
             releasedRadCount={dash.releasedRadReports.length}
             onBookNextVisit={() => setTab('appointments')}
             onOpenVideo={() => setTab('appointments')}
@@ -1355,7 +1280,7 @@ export function PatientPortalPage() {
             {(
               [
                 ['all', 'All Records'],
-                ['lab', `Lab (${dash.releasedLabReports.length})`],
+                ['lab', `Lab (${releasedLabReports.length})`],
                 ['imaging', `Imaging (${dash.releasedRadReports.length})`],
                 ['rx', `Prescriptions (${dash.signedPrescriptions.length})`],
                 ['discharge', `Discharge (${dash.signedDischargeSummaries.length})`],
@@ -1376,19 +1301,29 @@ export function PatientPortalPage() {
 
           {(recordFilter === 'all' || recordFilter === 'lab') && (
           <div className={`${cardCls} space-y-2.5`}>
-            <h2 className={headingCls}>Released Lab Reports ({dash.releasedLabReports.length})</h2>
-            {dash.releasedLabReports.length === 0 ? (
+            <h2 className={headingCls}>Released Lab Reports ({releasedLabReports.length})</h2>
+            {labReportsError && releasedLabReports.length === 0 && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                {labReportsError}
+              </div>
+            )}
+            {labReportsLoading && releasedLabReports.length === 0 ? (
+              <p className="text-slate-500">Loading released lab reports...</p>
+            ) : releasedLabReports.length === 0 ? (
               <p className="text-slate-500">No released lab reports available.</p>
             ) : (
-              <div className="space-y-2.5">
-                {dash.releasedLabReports.map((rep) => (
+              <div className="space-y-3">
+                {releasedLabReports.map((rep) => (
                   <div key={rep.id} className="rounded-lg border border-slate-200 p-3 space-y-2">
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div>
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="font-bold text-[#020B2D]">{rep.testName}</span>
                           {rep.isOutsourced && (
-                            <StatusChip tone="amber" label={rep.outsourcedLabName ? `Outsourced · ${rep.outsourcedLabName}` : 'Outsourced'} />
+                            <StatusChip
+                              tone="amber"
+                              label={rep.outsourcedLabName ? `Outsourced · ${rep.outsourcedLabName}` : 'Outsourced'}
+                            />
                           )}
                         </div>
                         <div className="text-[11px] font-mono text-slate-600 mt-0.5">
@@ -1401,21 +1336,29 @@ export function PatientPortalPage() {
                       <StatusChip tone="green" label="Released" />
                     </div>
                     <ul className="text-xs space-y-0.5 pt-1.5 border-t border-slate-100">
-                      {rep.resultValues.map((p) => (
-                        <li key={p.code} className="flex justify-between gap-2">
-                          <span>{p.name}</span>
-                          <span className="font-mono font-semibold">
-                            {p.valueText} {p.unit} ({p.flag.replace('_', ' ')})
-                          </span>
-                        </li>
-                      ))}
+                      {rep.resultValues.map((p) => {
+                        const isCrit = p.flag === 'critical_high' || p.flag === 'critical_low';
+                        const isAbn = p.flag !== 'normal';
+                        return (
+                          <li key={p.parameterId || p.code} className="flex justify-between gap-2">
+                            <span>{p.name}</span>
+                            <span
+                              className={`font-mono font-semibold ${
+                                isCrit ? 'text-red-700' : isAbn ? 'text-amber-800' : 'text-[#020B2D]'
+                              }`}
+                            >
+                              {p.valueText} {p.unit} ({p.flag.replace('_', ' ')})
+                            </span>
+                          </li>
+                        );
+                      })}
                     </ul>
-                    <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-slate-100 no-print">
+                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
                       <Button
                         variant="outline"
                         size="sm"
                         leftIcon={<Eye className="h-3.5 w-3.5" />}
-                        onClick={() => handlePortalLabAction(rep.id, 'view')}
+                        onClick={() => setActiveLabReport(rep)}
                       >
                         View PDF
                       </Button>
@@ -1423,15 +1366,21 @@ export function PatientPortalPage() {
                         variant="outline"
                         size="sm"
                         leftIcon={<Download className="h-3.5 w-3.5" />}
-                        onClick={() => handlePortalLabAction(rep.id, 'download')}
+                        onClick={() => {
+                          downloadLabReportPdf({
+                            report: rep,
+                            hospitalMeta: labHospitalMeta,
+                            barcodeValue: rep.accessionNumber,
+                          });
+                        }}
                       >
                         Download PDF
                       </Button>
                       <Button
-                        variant="primary"
+                        variant="outline"
                         size="sm"
                         leftIcon={<Printer className="h-3.5 w-3.5" />}
-                        onClick={() => handlePortalLabAction(rep.id, 'print')}
+                        onClick={() => setActiveLabReport(rep)}
                       >
                         Print PDF
                       </Button>
@@ -1770,72 +1719,19 @@ export function PatientPortalPage() {
               onChange={(e) => setFbComments(e.target.value)}
               placeholder="Share feedback for hospital quality team..."
             />
-            <Button
-              variant="primary"
-              isLoading={fbSubmitting}
-              leftIcon={<MessageSquarePlus className="h-4 w-4" />}
-              onClick={() => void handleSubmitFeedback()}
-            >
+            <Button variant="primary" leftIcon={<MessageSquarePlus className="h-4 w-4" />} onClick={handleSubmitFeedback}>
               Submit Feedback
             </Button>
 
             {dash.feedbackTickets.length > 0 && (
-              <div className="pt-2 border-t border-slate-100 space-y-2">
+              <div className="pt-2 border-t border-slate-100 space-y-1.5">
                 <div className="font-bold text-[#020B2D]">Submitted Feedback ({dash.feedbackTickets.length})</div>
                 {dash.feedbackTickets.map((tkt) => (
-                  <div key={tkt.id} className="text-xs border border-slate-200 rounded-lg p-2.5 space-y-1.5 bg-slate-50/50">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span>
-                        <strong className="font-mono text-[#020B2D]">{tkt.ticketNumber}</strong> · {tkt.subject}{' '}
-                        <span className="text-amber-600 font-semibold">({tkt.patientRating ?? 0}/5 ★)</span>
-                      </span>
-                      <StatusChip
-                        tone={
-                          tkt.status === 'resolved' || tkt.status === 'acknowledged'
-                            ? 'green'
-                            : tkt.status === 'escalated'
-                              ? 'red'
-                              : 'amber'
-                        }
-                        label={tkt.status}
-                      />
-                    </div>
-                    <div className="text-[11px] text-slate-600">
-                      {tkt.category} · Submitted {formatISTDateTime(tkt.createdAt)}
-                    </div>
-                    <div className="text-[11px] text-slate-700 whitespace-pre-wrap">
-                      {tkt.description || tkt.patientFeedbackComment}
-                    </div>
-                    {tkt.escalationReason && tkt.status === 'escalated' && (
-                      <div className="rounded bg-red-50 border border-red-200 px-2 py-1 text-[11px] text-red-700">
-                        {tkt.escalationReason}
-                      </div>
-                    )}
-                    {tkt.resolutionNote && (
-                      <div className="rounded bg-emerald-50 border border-emerald-200 px-2 py-1.5 text-[11px] text-emerald-900 space-y-0.5">
-                        <div className="font-semibold">
-                          Resolution Note{tkt.resolvedByName ? ` — ${tkt.resolvedByName}` : ''}
-                        </div>
-                        <div className="whitespace-pre-wrap">{tkt.resolutionNote}</div>
-                        {tkt.resolvedAt && (
-                          <div className="text-[10px] text-emerald-700">
-                            Updated {formatISTDateTime(tkt.resolvedAt)}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                    {session.sessionToken && tkt.status === 'resolved' && !tkt.patientAcknowledged && (
-                      <div className="pt-1 flex justify-end">
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          isLoading={fbAckId === tkt.id}
-                          onClick={() => void handleAcknowledgeFeedback(tkt.id, tkt.patientRating)}
-                        >
-                          Acknowledge Resolution
-                        </Button>
-                      </div>
-                    )}
+                  <div key={tkt.id} className="text-xs flex justify-between border border-slate-100 rounded p-2">
+                    <span>
+                      <strong className="font-mono">{tkt.ticketNumber}</strong> · {tkt.subject} ({tkt.patientRating}/5 ★)
+                    </span>
+                    <StatusChip tone={tkt.status === 'resolved' || tkt.status === 'acknowledged' ? 'green' : 'amber'} label={tkt.status} />
                   </div>
                 ))}
               </div>
@@ -2044,15 +1940,12 @@ export function PatientPortalPage() {
       )}
 
       <LabReportPrintModal
-        open={Boolean(selectedLabReportForPdf)}
-        onClose={() => {
-          setSelectedLabReportForPdf(null);
-          setLabReportAutoPrint(false);
-        }}
-        report={selectedLabReportForPdf}
-        hospitalMeta={dash.hospitalMeta}
-        isPortalView
-        autoPrint={labReportAutoPrint}
+        open={Boolean(activeLabReport)}
+        onClose={() => setActiveLabReport(null)}
+        report={activeLabReport}
+        hospitalMeta={labHospitalMeta}
+        barcodeValue={activeLabReport?.accessionNumber}
+        patientViewOnly
       />
 
       <OfflineIndicator />

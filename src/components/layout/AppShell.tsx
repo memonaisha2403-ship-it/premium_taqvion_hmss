@@ -10,6 +10,7 @@ import { TopBar } from './TopBar';
 import { ToastContainer } from '../ui/ToastContainer';
 import { OfflineIndicator } from './OfflineIndicator';
 import { ErrorBoundary } from './ErrorBoundary';
+import { FloatingAiAssistant } from '../ai/FloatingAiAssistant';
 
 export function AppShell({ children }: { children: ReactNode }) {
   const location = useLocation();
@@ -135,6 +136,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       </div>
       <ToastContainer />
       <OfflineIndicator />
+      <FloatingAiAssistant />
     </div>
   );
 }

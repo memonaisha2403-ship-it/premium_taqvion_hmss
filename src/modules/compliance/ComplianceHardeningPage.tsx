@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -13,6 +13,7 @@ import {
   Wifi,
 } from 'lucide-react';
 import { api } from '../../api';
+import { abdmClient, type AbdmStatusDto } from '../../api/abdmClient';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
 import type { LanguageCode } from '../../types/auth';
@@ -75,7 +76,42 @@ export function ComplianceHardeningPage() {
   const [fhirPreview, setFhirPreview] = useState<{
     bundle: FhirR4Bundle;
     validation: FhirValidationResult;
+    serverValidated?: boolean;
   } | null>(null);
+  const [abdmStatus, setAbdmStatus] = useState<AbdmStatusDto | null>(null);
+  const [abdmStatusError, setAbdmStatusError] = useState('');
+  const [abdmLoading, setAbdmLoading] = useState(false);
+  const [abdmVerifying, setAbdmVerifying] = useState(false);
+  const [abdmSaving, setAbdmSaving] = useState(false);
+  const [abdmVerifyMsg, setAbdmVerifyMsg] = useState('');
+  const [hipId, setHipId] = useState('');
+  const [hipName, setHipName] = useState('');
+  const [facilityId, setFacilityId] = useState('');
+  const [abdmEnv, setAbdmEnv] = useState<'sandbox' | 'production'>('sandbox');
+  const [callbackBaseUrl, setCallbackBaseUrl] = useState('');
+
+  const loadAbdmStatus = useCallback(async () => {
+    if (!session) return;
+    setAbdmLoading(true);
+    setAbdmStatusError('');
+    try {
+      const st = await abdmClient.getStatus(session.hospitalId);
+      setAbdmStatus(st);
+      setHipId(st.hospitalConfig.hipId || '');
+      setHipName(st.hospitalConfig.hipName || '');
+      setFacilityId(st.hospitalConfig.facilityId || '');
+      setAbdmEnv(st.hospitalConfig.environment || 'sandbox');
+      setCallbackBaseUrl(st.hospitalConfig.callbackBaseUrl || '');
+    } catch (err) {
+      setAbdmStatusError(err instanceof Error ? err.message : 'Unable to load backend ABDM status.');
+    } finally {
+      setAbdmLoading(false);
+    }
+  }, [session]);
+
+  useEffect(() => {
+    void loadAbdmStatus();
+  }, [loadAbdmStatus]);
 
   // DPDP state
   const [noticeLang, setNoticeLang] = useState<LanguageCode>('en');
@@ -243,6 +279,208 @@ export function ComplianceHardeningPage() {
       {/* TAB 1: ABDM READINESS */}
       {tab === 'abdm' && (
         <div className="space-y-6">
+          {/* 3-Tier Honest Status Separation + Data Environment */}
+          <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold text-[#020B2D]">
+                  ABDM Integration Readiness — 3-Tier Status Separation
+                </h2>
+                <p className="text-[11px] text-slate-600">
+                  Hospital-scoped ({session.hospitalId}). External integrations remain explicitly NOT CONNECTED until verified with real credentials and an official ABDM gateway response.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <StatusChip
+                  tone={abdmStatus?.dataEnvironment === 'PRODUCTION' ? 'green' : 'amber'}
+                  label={abdmStatus?.dataEnvironment ?? 'DEMO / TEST DATA'}
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  isLoading={abdmLoading}
+                  leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
+                  onClick={() => void loadAbdmStatus()}
+                >
+                  Refresh Status
+                </Button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-3 text-xs">
+                <div className="flex items-center justify-between font-bold text-[#020B2D]">
+                  <span>1. UI Ready</span>
+                  <StatusChip tone="green" label={abdmStatus?.tiers.uiReady !== false ? 'READY' : 'PENDING'} />
+                </div>
+                <p className="mt-1 text-[11px] text-slate-700">
+                  Screens, fields, local structural FHIR R4 validator, care-context drafts, and consent UI exist locally.
+                </p>
+              </div>
+              <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-xs">
+                <div className="flex items-center justify-between font-bold text-[#020B2D]">
+                  <span>2. Sandbox Connected</span>
+                  <StatusChip
+                    tone={abdmStatus?.tiers.sandboxConnected ? 'green' : 'red'}
+                    label={abdmStatus?.tiers.sandboxConnected ? 'CONNECTED' : 'NOT CONNECTED'}
+                  />
+                </div>
+                <p className="mt-1 text-[11px] text-slate-700">
+                  {abdmStatus?.envStatus.missingEnvVars.length
+                    ? `Missing server env: ${abdmStatus.envStatus.missingEnvVars.join(', ')}`
+                    : abdmStatus?.hospitalConfig.lastSandboxVerifyMessage || 'Not yet verified against official ABDM sandbox.'}
+                </p>
+              </div>
+              <div className="rounded-lg border border-red-200 bg-red-50/60 p-3 text-xs">
+                <div className="flex items-center justify-between font-bold text-[#020B2D]">
+                  <span>3. Verified Integration</span>
+                  <StatusChip tone="red" label="NOT CONNECTED" />
+                </div>
+                <p className="mt-1 text-[11px] text-slate-700">
+                  Not ABDM/NHA certified. Production HIE-CM/M1/M2/M3 certification and legal DPDP sign-off are pending.
+                </p>
+              </div>
+            </div>
+
+            {abdmStatusError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-900">
+                Backend ABDM status check failed: {abdmStatusError}
+              </div>
+            )}
+
+            {/* Per-Capability Matrix */}
+            {abdmStatus && (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500">
+                      <th className="py-2 pr-3">Capability</th>
+                      <th className="py-2 pr-3">Status</th>
+                      <th className="py-2">Detail</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {abdmStatus.capabilities.map((cap) => (
+                      <tr key={cap.key}>
+                        <td className="py-2 pr-3 font-semibold text-[#020B2D] whitespace-nowrap">{cap.label}</td>
+                        <td className="py-2 pr-3 whitespace-nowrap">
+                          <StatusChip
+                            tone={cap.verifiedIntegration || cap.sandboxConnected ? 'green' : 'amber'}
+                            label={cap.statusLabel}
+                          />
+                        </td>
+                        <td className="py-2 text-slate-600">{cap.detail}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {/* Hospital-Wise HIP Configuration (Non-Secret Metadata Only) */}
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-bold text-[#020B2D]">
+                    Hospital-Wise ABDM HIP Configuration (Non-Secret Metadata)
+                  </h3>
+                  <p className="text-[11px] text-slate-600">
+                    Client credentials (<code className="font-mono">ABDM_CLIENT_ID</code>, <code className="font-mono">ABDM_CLIENT_SECRET</code>, <code className="font-mono">ABDM_SANDBOX_BASE_URL</code>, <code className="font-mono">ABDM_CM_ID</code>) are read exclusively from server environment variables.
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  isLoading={abdmVerifying}
+                  onClick={async () => {
+                    setAbdmVerifying(true);
+                    setAbdmVerifyMsg('');
+                    try {
+                      const res = await abdmClient.verifySandbox(session.hospitalId);
+                      setAbdmVerifyMsg(res.message);
+                      pushToast({
+                        variant: res.ok ? 'success' : 'warning',
+                        title: res.status,
+                        message: res.message,
+                      });
+                      await loadAbdmStatus();
+                    } catch (err) {
+                      const msg = err instanceof Error ? err.message : 'Verification request failed.';
+                      setAbdmVerifyMsg(msg);
+                      pushToast({ variant: 'error', title: 'Verification Failed', message: msg });
+                    } finally {
+                      setAbdmVerifying(false);
+                    }
+                  }}
+                >
+                  Verify Sandbox Connectivity
+                </Button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+                <Input label="HIP ID" value={hipId} onChange={(e) => setHipId(e.target.value)} placeholder="IN24XXXXXXXX" />
+                <Input label="HIP Name" value={hipName} onChange={(e) => setHipName(e.target.value)} placeholder="Hospital Name" />
+                <Input label="HFR Facility ID" value={facilityId} onChange={(e) => setFacilityId(e.target.value)} placeholder="HFR-ID" />
+                <Select
+                  label="Environment"
+                  value={abdmEnv}
+                  onChange={(e) => setAbdmEnv(e.target.value === 'production' ? 'production' : 'sandbox')}
+                  options={[
+                    { value: 'sandbox', label: 'Sandbox' },
+                    { value: 'production', label: 'Production (Unverified)' },
+                  ]}
+                />
+                <Input
+                  label="HTTPS Callback Base URL"
+                  value={callbackBaseUrl}
+                  onChange={(e) => setCallbackBaseUrl(e.target.value)}
+                  placeholder="https://hospital.example/abdm"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-600">
+                  {abdmVerifyMsg || abdmStatus?.hospitalConfig.lastSandboxVerifyMessage || 'Not yet verified against ABDM gateway.'}
+                </span>
+                {can('compliance_hardening.approve') && (
+                  <Button
+                    size="sm"
+                    isLoading={abdmSaving}
+                    onClick={async () => {
+                      setAbdmSaving(true);
+                      try {
+                        await abdmClient.saveConfig({
+                          hospitalId: session.hospitalId,
+                          hipId,
+                          hipName,
+                          facilityId,
+                          environment: abdmEnv,
+                          callbackBaseUrl,
+                        });
+                        pushToast({
+                          variant: 'success',
+                          title: 'HIP Metadata Saved',
+                          message: 'Re-verify sandbox connectivity after configuration updates.',
+                        });
+                        await loadAbdmStatus();
+                      } catch (err) {
+                        pushToast({
+                          variant: 'error',
+                          title: 'Save Failed',
+                          message: err instanceof Error ? err.message : '',
+                        });
+                      } finally {
+                        setAbdmSaving(false);
+                      }
+                    }}
+                  >
+                    Save HIP Metadata
+                  </Button>
+                )}
+              </div>
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="rounded-xl border border-slate-200 bg-white p-4">
               <div className="text-xs text-slate-600">Patients with ABHA Fields</div>
@@ -256,14 +494,14 @@ export function ComplianceHardeningPage() {
               <div className="mt-1 text-2xl font-bold tabular-nums text-[#020B2D]">
                 {data.abdm.careContexts.length}
               </div>
-              <div className="mt-1 text-[11px] text-amber-700 font-semibold">UNVERIFIED HIP Endpoint</div>
+              <div className="mt-1 text-[11px] text-amber-700 font-semibold">NOT CONNECTED · UNVERIFIED HIP</div>
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-4">
               <div className="text-xs text-slate-600">Consent Artefacts</div>
               <div className="mt-1 text-2xl font-bold tabular-nums text-[#020B2D]">
                 {data.abdm.consentArtefacts.length}
               </div>
-              <div className="mt-1 text-[11px] text-amber-700 font-semibold">UNVERIFIED HIE-CM Placeholder</div>
+              <div className="mt-1 text-[11px] text-amber-700 font-semibold">NOT CONNECTED · UNVERIFIED HIE-CM</div>
             </div>
           </div>
 
@@ -491,16 +729,25 @@ export function ComplianceHardeningPage() {
                 </select>
                 <Button
                   leftIcon={<FileJson className="h-4 w-4" />}
-                  onClick={() => {
+                  onClick={async () => {
                     try {
                       const pid = fhirPatientId || data.patients[0]?.id;
                       if (!pid) return;
                       const out = api.compliance.exportPatientFhirR4Bundle(session, pid);
-                      setFhirPreview(out);
+                      let serverValidated = false;
+                      let finalValidation = out.validation;
+                      try {
+                        const srv = await abdmClient.validateFhirBundle(session.hospitalId, out.bundle);
+                        finalValidation = srv.validation;
+                        serverValidated = true;
+                      } catch {
+                        // Fall back to local structural check cleanly
+                      }
+                      setFhirPreview({ bundle: out.bundle, validation: finalValidation, serverValidated });
                       pushToast({
-                        variant: out.validation.valid ? 'success' : 'error',
-                        title: out.validation.valid
-                          ? `FHIR R4 Bundle Validated (${out.bundle.total} resources)`
+                        variant: finalValidation.valid ? 'success' : 'error',
+                        title: finalValidation.valid
+                          ? `FHIR R4 Bundle Validated (${out.bundle.total} resources · ${serverValidated ? 'Server + Local' : 'Local Only'})`
                           : 'FHIR Validation Errors Found',
                       });
                     } catch (err) {
@@ -531,8 +778,10 @@ export function ComplianceHardeningPage() {
             {fhirPreview && (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
                 <div className="lg:col-span-5 rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-2 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-[#020B2D]">Validation Result</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-[#020B2D]">
+                      Validation Result {fhirPreview.serverValidated ? '(Server + Local R4)' : '(Local R4 Only)'}
+                    </span>
                     <StatusChip
                       tone={fhirPreview.validation.valid ? 'green' : 'red'}
                       label={fhirPreview.validation.valid ? 'Structurally Valid R4' : 'Invalid'}

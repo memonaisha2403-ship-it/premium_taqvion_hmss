@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -9,11 +9,13 @@ import {
   FileText,
   Mic,
   Receipt,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   TrendingUp,
 } from 'lucide-react';
 import { api, getDb } from '../../api';
+import { aiClient, type AiChatResponse, type AiHealthResponse } from '../../api/aiClient';
 import { filterTenantRecords } from '../../api/guard';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
@@ -40,6 +42,11 @@ export function AiAssistantPage() {
   const [tab, setTab] = useState<AiTab>('visit_note_draft');
   const [tick, setTick] = useState(0);
   const [latestOutput, setLatestOutput] = useState<AiInteractionLog | null>(null);
+  const [aiHealth, setAiHealth] = useState<AiHealthResponse | null>(null);
+  const [checkingHealth, setCheckingHealth] = useState(false);
+  const [liveDraftResult, setLiveDraftResult] = useState<AiChatResponse | null>(null);
+  const [liveDraftError, setLiveDraftError] = useState('');
+  const [runningLiveDraft, setRunningLiveDraft] = useState(false);
 
   // Inputs
   const [encounterId, setEncounterId] = useState('');
@@ -47,6 +54,43 @@ export function AiAssistantPage() {
   const [patientId, setPatientId] = useState('');
   const [appointmentId, setAppointmentId] = useState('');
   const [ownerQuestion, setOwnerQuestion] = useState('How are total revenue, collections, bed occupancy, and lab TAT trending?');
+
+  const verifyBackendAiHealth = useCallback(
+    async (verify: boolean) => {
+      if (!session) return;
+      setCheckingHealth(true);
+      try {
+        const res = await aiClient.checkHealth({ hospitalId: session.hospitalId, verify });
+        setAiHealth(res);
+        if (verify) {
+          pushToast({
+            variant: res.status === 'AI CONNECTED' ? 'success' : res.status === 'DEMO MODE' ? 'warning' : 'error',
+            title: res.status,
+            message: res.reason,
+          });
+        }
+      } catch (err) {
+        setAiHealth({
+          ok: false,
+          status: 'AI UNAVAILABLE',
+          provider: 'Server AI Endpoint',
+          model: 'unavailable',
+          configured: false,
+          connected: false,
+          isDemoFallback: false,
+          verifiedAt: null,
+          reason: err instanceof Error ? err.message : 'Unable to reach /api/v1/ai/health.',
+        });
+      } finally {
+        setCheckingHealth(false);
+      }
+    },
+    [session, pushToast]
+  );
+
+  useEffect(() => {
+    void verifyBackendAiHealth(false);
+  }, [verifyBackendAiHealth]);
 
   const data = useMemo(() => {
     void tick;
@@ -168,6 +212,53 @@ export function AiAssistantPage() {
     }
   };
 
+  const runServerGeminiDraft = async (
+    feature: 'visit_note_draft' | 'owner_kpi_qa',
+    prompt: string,
+    mode: 'live' | 'demo' = 'live'
+  ) => {
+    setRunningLiveDraft(true);
+    setLiveDraftError('');
+    try {
+      const res = await aiClient.generateDraft({
+        hospitalId: session.hospitalId,
+        feature,
+        prompt,
+        mode,
+      });
+      setLiveDraftResult(res);
+      if (!res.isDemoFallback) {
+        setAiHealth((prev) =>
+          prev
+            ? { ...prev, status: 'AI CONNECTED', connected: true, configured: true, isDemoFallback: false, verifiedAt: res.generatedAt }
+            : prev
+        );
+      }
+      pushToast({
+        variant: res.isDemoFallback ? 'warning' : 'success',
+        title: res.isDemoFallback ? 'Explicit Demo Draft Generated' : 'Gemini AI Draft Generated',
+        message: 'AI DRAFT only — review carefully before clinical or operational use.',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Server AI draft failed.';
+      setLiveDraftError(msg);
+      const errStatus = (err as { healthStatus?: AiHealthResponse['status'] }).healthStatus;
+      if (errStatus) {
+        setAiHealth((prev) => (prev ? { ...prev, status: errStatus, connected: false, reason: msg } : prev));
+      }
+      pushToast({ variant: 'error', title: 'Live AI Draft Unavailable', message: msg });
+    } finally {
+      setRunningLiveDraft(false);
+    }
+  };
+
+  const healthTone: 'green' | 'amber' | 'red' =
+    aiHealth?.status === 'AI CONNECTED'
+      ? 'green'
+      : aiHealth?.status === 'DEMO MODE'
+        ? 'amber'
+        : 'red';
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -180,21 +271,107 @@ export function AiAssistantPage() {
             Assistive drafts only — AI never diagnoses, prescribes, orders, or releases lab results. Every output is labelled AI DRAFT and logged.
           </p>
         </div>
-        <StatusChip tone="amber" label={`Mock Provider · ${providerInfo.modelId}`} />
+        <div className="flex flex-wrap items-center gap-2">
+          <StatusChip
+            tone={healthTone}
+            label={`${aiHealth?.status ?? 'CHECKING...'} · ${aiHealth?.model ?? providerInfo.modelId}`}
+          />
+          <Button
+            size="sm"
+            variant="outline"
+            isLoading={checkingHealth}
+            leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
+            onClick={() => void verifyBackendAiHealth(true)}
+          >
+            Verify AI Connection
+          </Button>
+        </div>
       </div>
 
-      {/* Mock Provider & Safety Guard Banner */}
-      <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950 flex items-start gap-3">
-        <AlertTriangle className="h-5 w-5 text-amber-700 shrink-0 mt-0.5" />
+      {/* Live Backend AI Provider Health Banner */}
+      <div
+        className={`rounded-xl border p-4 text-xs flex items-start gap-3 ${
+          aiHealth?.status === 'AI CONNECTED'
+            ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
+            : aiHealth?.status === 'AI UNAVAILABLE'
+              ? 'border-red-300 bg-red-50 text-red-950'
+              : 'border-amber-300 bg-amber-50 text-amber-950'
+        }`}
+      >
+        {aiHealth?.status === 'AI CONNECTED' ? (
+          <CheckCircle2 className="h-5 w-5 text-emerald-700 shrink-0 mt-0.5" />
+        ) : (
+          <AlertTriangle
+            className={`h-5 w-5 shrink-0 mt-0.5 ${
+              aiHealth?.status === 'AI UNAVAILABLE' ? 'text-red-700' : 'text-amber-700'
+            }`}
+          />
+        )}
         <div className="space-y-1">
           <div className="font-bold">
-            Client-Safe Mock Provider Active: {providerInfo.providerLabel}
+            Provider Status: {aiHealth?.status ?? 'CHECKING'} — {aiHealth?.provider ?? providerInfo.providerLabel}
           </div>
           <p>
-            No Gemini/LLM API key is embedded in browser code. When deploying with a backend Node server, swap <code className="font-mono">MockAssistiveAiProvider</code> in <code className="font-mono">src/ai/provider.ts</code> to call your server-side <code className="font-mono">/api/ai/*</code> route using <code className="font-mono">process.env.GEMINI_API_KEY</code>. Unedited AI visit drafts are blocked from clinical signature until edited by a clinician.
+            {aiHealth?.reason ??
+              'Checking authenticated backend AI endpoint (/api/v1/ai/health)...'}{' '}
+            {aiHealth?.verifiedAt && (
+              <span className="font-mono text-[11px]">
+                (Last checked: {formatISTDateTime(aiHealth.verifiedAt)})
+              </span>
+            )}
+          </p>
+          <p className="text-[11px] opacity-90">
+            Zero LLM keys exist in browser bundles. Local deterministic <code className="font-mono">MockAssistiveAiProvider</code> remains available strictly as an explicit DEMO MODE fallback and is never presented as live Gemini AI. Unedited AI visit drafts are blocked from clinical signature until edited by a clinician.
           </p>
         </div>
       </div>
+
+      {liveDraftError && (
+        <div className="rounded-xl border border-red-300 bg-red-50 p-3 text-xs text-red-900 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            <strong>Server AI Unavailable:</strong> {liveDraftError}
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() =>
+              void runServerGeminiDraft(
+                tab === 'owner_kpi_qa' ? 'owner_kpi_qa' : 'visit_note_draft',
+                tab === 'owner_kpi_qa' ? ownerQuestion : dictation,
+                'demo'
+              )
+            }
+          >
+            Run Explicit Demo Fallback
+          </Button>
+        </div>
+      )}
+
+      {liveDraftResult && (
+        <div
+          className={`rounded-xl border-2 p-4 space-y-2 ${
+            liveDraftResult.isDemoFallback
+              ? 'border-amber-400 bg-amber-50/60'
+              : 'border-emerald-500 bg-emerald-50/50'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <StatusChip
+                tone={liveDraftResult.isDemoFallback ? 'amber' : 'green'}
+                label={liveDraftResult.isDemoFallback ? 'DEMO MODE · AI DRAFT' : 'GEMINI LIVE · AI DRAFT'}
+              />
+              <span className="font-mono text-xs text-slate-600">{liveDraftResult.model}</span>
+            </div>
+            <Button size="sm" variant="outline" onClick={() => setLiveDraftResult(null)}>
+              Dismiss
+            </Button>
+          </div>
+          <pre className="whitespace-pre-wrap rounded-lg bg-white border border-slate-200 p-3 text-xs text-[#020B2D] font-sans">
+            {liveDraftResult.reply}
+          </pre>
+        </div>
+      )}
 
       {/* Tenant-Level Feature Switches */}
       <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
@@ -278,9 +455,19 @@ export function AiAssistantPage() {
                 value={dictation}
                 onChange={(e) => setDictation(e.target.value)}
               />
-              <Button variant="primary" leftIcon={<Sparkles className="h-4 w-4" />} onClick={handleGenerateVisitNote}>
-                Generate &amp; Apply AI DRAFT to Encounter
-              </Button>
+              <div className="flex flex-wrap gap-2">
+                <Button variant="primary" leftIcon={<Sparkles className="h-4 w-4" />} onClick={handleGenerateVisitNote}>
+                  Generate &amp; Apply Demo SOAP Draft to Encounter
+                </Button>
+                <Button
+                  variant="outline"
+                  isLoading={runningLiveDraft}
+                  leftIcon={<Bot className="h-4 w-4" />}
+                  onClick={() => void runServerGeminiDraft('visit_note_draft', dictation, 'live')}
+                >
+                  Draft via Server Gemini AI (Review Only)
+                </Button>
+              </div>
             </>
           ) : (
             <p className="text-xs text-slate-600">Clinical note edit permission required to generate encounter drafts.</p>
@@ -349,9 +536,19 @@ export function AiAssistantPage() {
             value={ownerQuestion}
             onChange={(e) => setOwnerQuestion(e.target.value)}
           />
-          <Button variant="primary" leftIcon={<TrendingUp className="h-4 w-4" />} onClick={handleOwnerQa}>
-            Answer Over KPIs
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="primary" leftIcon={<TrendingUp className="h-4 w-4" />} onClick={handleOwnerQa}>
+              Answer Over KPIs (Local Demo)
+            </Button>
+            <Button
+              variant="outline"
+              isLoading={runningLiveDraft}
+              leftIcon={<Bot className="h-4 w-4" />}
+              onClick={() => void runServerGeminiDraft('owner_kpi_qa', ownerQuestion, 'live')}
+            >
+              Ask Server Gemini AI (Zero PHI)
+            </Button>
+          </div>
         </div>
       )}
 

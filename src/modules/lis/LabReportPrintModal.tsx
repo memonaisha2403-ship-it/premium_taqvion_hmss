@@ -1,23 +1,24 @@
-import { useEffect, useRef, useState } from 'react';
-import { MessageCircle } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Download, MessageCircle } from 'lucide-react';
 import { api } from '../../api';
 import { useAuthStore } from '../../store/useAuthStore';
-import { toast } from '../../store/useToastStore';
 import type { LabReportVersion } from '../../types/lis';
 import { Button, PrintPreview, StatusChip } from '../../components/ui';
 import { WhatsAppShareModal } from '../../components/common/WhatsAppShareModal';
 import { formatISTDateTime } from '../../utils/format';
 import { buildLabVerificationUrl, generateQrDataUrl } from '../../utils/qr';
-import { downloadLabReportPdf, type LabPdfHospitalMeta } from '../../utils/labReportPdf';
+import { downloadLabReportPdf, type LabReportHospitalMeta } from '../../utils/labReportPdf';
 
 interface LabReportPrintModalProps {
   open: boolean;
   onClose: () => void;
   report: LabReportVersion | null;
   versionChain?: LabReportVersion[];
-  hospitalMeta?: LabPdfHospitalMeta;
-  isPortalView?: boolean;
-  autoPrint?: boolean;
+  isDraft?: boolean;
+  draftStatusLabel?: string;
+  barcodeValue?: string;
+  hospitalMeta?: LabReportHospitalMeta;
+  patientViewOnly?: boolean;
 }
 
 export function LabReportPrintModal({
@@ -25,32 +26,20 @@ export function LabReportPrintModal({
   onClose,
   report,
   versionChain = [],
+  isDraft = false,
+  draftStatusLabel,
+  barcodeValue,
   hospitalMeta: hospitalMetaProp,
-  isPortalView = false,
-  autoPrint = false,
+  patientViewOnly = false,
 }: LabReportPrintModalProps) {
   const session = useAuthStore((s) => s.session);
   const [qrUrl, setQrUrl] = useState<string>('');
   const [shareOpen, setShareOpen] = useState(false);
-  const autoPrintedRef = useRef<string | null>(null);
 
-  const hospitalMeta: LabPdfHospitalMeta = hospitalMetaProp
-    ? hospitalMetaProp
-    : session && report && !isPortalView
-    ? api.lis.getHospitalInfo(session, report.hospitalId)
-    : { name: 'Hospital Laboratory' };
-
-  const letterhead = hospitalMeta.letterhead;
-  const contactParts = [
-    hospitalMeta.addressLine,
-    hospitalMeta.phone ? `Tel: ${hospitalMeta.phone}` : undefined,
-    hospitalMeta.email ? `Email: ${hospitalMeta.email}` : undefined,
-  ].filter(Boolean);
-  const headerContactLine = contactParts.join(' · ') || undefined;
-
-  const isDraft = Boolean(report?.isDraftPreview);
-  const isSuperseded = report?.status === 'superseded';
-  const isReleased = Boolean(report && !isDraft && report.status === 'released');
+  const hospitalMeta: LabReportHospitalMeta | undefined =
+    hospitalMetaProp ??
+    (session && report ? api.lis.getHospitalReportMeta(session, report.hospitalId) : undefined);
+  const letterhead = hospitalMeta?.letterhead;
 
   useEffect(() => {
     if (!open || !report || isDraft) {
@@ -68,75 +57,57 @@ export function LabReportPrintModal({
     };
   }, [open, report, isDraft]);
 
-  useEffect(() => {
-    if (!open || !autoPrint || !report) {
-      autoPrintedRef.current = null;
-      return;
-    }
-    if (autoPrintedRef.current === report.id) return;
-    autoPrintedRef.current = report.id;
-    const timer = window.setTimeout(() => {
-      window.print();
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [open, autoPrint, report]);
-
   if (!report) return null;
 
-  const draftBannerText = (() => {
-    if (!isDraft) return null;
-    if (report.workOrderStatus === 'verified') {
-      return 'DRAFT / NOT RELEASED — Technician verified. Awaiting Consultant Pathologist validation and final release.';
-    }
-    if (report.workOrderStatus === 'validated') {
-      return 'NOT RELEASED — Pathologist validated. Awaiting final authorized release before visible in Patient Portal.';
-    }
-    return 'DRAFT / NOT RELEASED — Preliminary results only. Not validated or released for clinical/patient distribution.';
-  })();
+  const isSuperseded = !isDraft && report.status === 'superseded';
+  const contactSummary = [
+    hospitalMeta?.phone ? `Tel: ${hospitalMeta.phone}` : '',
+    hospitalMeta?.email ? `Email: ${hospitalMeta.email}` : '',
+    hospitalMeta?.address || '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
-  const statusLabel = isDraft
-    ? report.workOrderStatus === 'verified'
-      ? 'VERIFIED (NOT RELEASED)'
-      : report.workOrderStatus === 'validated'
-      ? 'VALIDATED (PENDING RELEASE)'
-      : 'DRAFT / NOT RELEASED'
-    : report.status.replace(/_/g, ' ').toUpperCase();
-
-  const handleDownloadPdf = () => {
-    try {
-      const filename = downloadLabReportPdf(report, hospitalMeta);
-      toast.success(`Downloaded ${filename}`);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Unable to generate PDF download.');
-    }
+  const handleDownload = () => {
+    downloadLabReportPdf({
+      report,
+      hospitalMeta,
+      isDraft,
+      draftStatusLabel,
+      barcodeValue,
+    });
   };
 
   return (
     <PrintPreview
       open={open}
       onClose={onClose}
-      title={`${report.reportNumber} (${report.testName})`}
+      title={isDraft ? `DRAFT — ${report.accessionNumber} (${report.testName})` : `${report.reportNumber} (${report.testName})`}
       letterhead={letterhead}
-      headerContactLine={headerContactLine}
-      onDownloadPdf={handleDownloadPdf}
-      downloadLabel={isDraft ? 'Download Draft PDF' : 'Download PDF'}
     >
       <div className="relative space-y-4 text-xs text-[#020B2D]">
-        {(isDraft || isSuperseded) && (
+        {/* Watermark for Draft / Unreleased Preview */}
+        {isDraft && (
           <div
             aria-hidden="true"
-            className="pointer-events-none select-none fixed sm:absolute inset-0 flex items-center justify-center overflow-hidden z-0"
+            className="pointer-events-none select-none absolute inset-0 flex items-center justify-center overflow-hidden z-0"
           >
-            <span className="-rotate-24 text-3xl sm:text-5xl font-black tracking-widest uppercase text-red-600/12 whitespace-nowrap">
-              {isSuperseded ? 'SUPERSEDED REPORT' : 'DRAFT / NOT RELEASED'}
-            </span>
+            <div className="-rotate-30 text-4xl sm:text-5xl font-black tracking-widest text-amber-500/15 uppercase whitespace-nowrap">
+              DRAFT / NOT RELEASED
+            </div>
           </div>
         )}
 
         <div className="relative z-10 space-y-4">
-          {draftBannerText && (
-            <div className="rounded-lg border-2 border-red-400 bg-red-50 px-4 py-2.5 text-red-900 font-semibold">
-              {draftBannerText}
+          {contactSummary && (
+            <div className="text-[11px] text-slate-600 -mt-2 border-b border-slate-100 pb-1.5">
+              {contactSummary}
+            </div>
+          )}
+
+          {isDraft && (
+            <div className="rounded-lg border-2 border-amber-400 bg-amber-50 px-4 py-2.5 text-amber-950 font-semibold">
+              DRAFT / NOT RELEASED ({(draftStatusLabel || 'UNRELEASED').toUpperCase()}) — Preview for authorized laboratory review only. This report is hidden from the Patient Portal until validated and formally released.
             </div>
           )}
 
@@ -155,7 +126,7 @@ export function LabReportPrintModal({
           )}
 
           {/* Demographics & Report Header */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 print-keep-together">
             <div className="space-y-1">
               <div>
                 <span className="text-slate-500">Patient Name:</span>{' '}
@@ -169,60 +140,63 @@ export function LabReportPrintModal({
                 <span className="text-slate-500">Referring Clinician:</span>{' '}
                 {report.orderingDoctorName}
               </div>
-              <div className="text-[11px] text-slate-600">
-                <span className="text-slate-500">Collected (IST):</span>{' '}
-                {report.collectedAt ? formatISTDateTime(report.collectedAt) : 'Not recorded'}
+              <div className="font-mono text-[11px] text-slate-600">
+                <span className="font-sans text-slate-500">Collected:</span>{' '}
+                {report.collectedAt ? formatISTDateTime(report.collectedAt) : '—'}
               </div>
-              <div className="text-[11px] text-slate-600">
-                <span className="text-slate-500">Resulted (IST):</span>{' '}
-                {report.enteredAt ? formatISTDateTime(report.enteredAt) : 'Not recorded'}
+              <div className="font-mono text-[11px] text-slate-600">
+                <span className="font-sans text-slate-500">Resulted:</span>{' '}
+                {report.resultedAt ? formatISTDateTime(report.resultedAt) : '—'}
               </div>
             </div>
             <div className="space-y-1 sm:text-right">
               <div className="font-mono font-bold">
-                Report No: {report.reportNumber}
+                Report No: {isDraft ? 'DRAFT PREVIEW' : report.reportNumber}
               </div>
               <div className="font-mono">
-                Lab ID: {report.accessionNumber} · Sample: {report.specimenType}
+                Lab ID: {report.accessionNumber} · {report.specimenType}
               </div>
-              {report.barcodeValue && (
-                <div className="font-mono text-[11px] text-slate-600">
-                  Barcode: {report.barcodeValue}
-                </div>
-              )}
-              <div className="text-[11px] text-slate-600">
-                Source:{' '}
-                <strong>
-                  {report.isOutsourced
-                    ? `Outsourced${report.outsourcedLabName ? ` (${report.outsourcedLabName})` : ''}`
-                    : 'In-House Laboratory'}
-                </strong>
+              <div className="font-mono text-[11px] text-slate-600">
+                Barcode: {barcodeValue || report.accessionNumber}
               </div>
-              <div className={`font-mono text-[11px] ${isDraft ? 'text-amber-800 font-semibold' : 'text-slate-600'}`}>
+              <div className="font-mono text-[11px] text-slate-600">
+                Validated: {report.validatedAt ? formatISTDateTime(report.validatedAt) : isDraft ? 'Pending' : '—'}
+              </div>
+              <div className="font-mono text-[11px] text-slate-600">
                 Released (IST): {isDraft ? 'Pending Release' : formatISTDateTime(report.releasedAt)}
               </div>
             </div>
           </div>
 
-          {/* Test Title */}
+          {/* Test Title & Actions */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
-            <div>
+            <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-sm font-bold uppercase tracking-wide text-[#020B2D]">
                 {report.testName}
               </h3>
-              {report.isOutsourced && report.outsourcedLabName && (
-                <div className="text-[11px] text-amber-800 font-medium">
-                  Reference Laboratory: {report.outsourcedLabName}
-                </div>
+              {report.isOutsourced && (
+                <StatusChip
+                  tone="amber"
+                  label={report.outsourcedLabName ? `Outsourced · ${report.outsourcedLabName}` : 'Outsourced'}
+                />
               )}
             </div>
-            <div className="flex items-center gap-2">
-              <StatusChip
-                tone={isReleased ? 'green' : isSuperseded ? 'red' : 'amber'}
-                label={statusLabel}
-              />
-              {!isDraft && !isSuperseded && !isPortalView && (
-                <span className="no-print">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-mono text-slate-600">
+                {isDraft
+                  ? `DRAFT · ${(draftStatusLabel || 'UNRELEASED').toUpperCase()}`
+                  : `Version ${report.versionNumber} · ${report.status.toUpperCase()}`}
+              </span>
+              <span className="no-print flex items-center gap-1.5">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  leftIcon={<Download className="h-3.5 w-3.5" />}
+                  onClick={handleDownload}
+                >
+                  Download PDF
+                </Button>
+                {!patientViewOnly && !isDraft && report.status !== 'superseded' && (
                   <Button
                     variant="outline"
                     size="sm"
@@ -231,15 +205,15 @@ export function LabReportPrintModal({
                   >
                     WhatsApp
                   </Button>
-                </span>
-              )}
+                )}
+              </span>
             </div>
           </div>
 
           {/* Results Table */}
-          <div className="overflow-x-auto border border-slate-200 rounded-lg break-inside-auto">
+          <div className="overflow-x-auto border border-slate-200 rounded-lg">
             <table className="w-full text-left border-collapse">
-              <thead className="table-header-group">
+              <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-[11px] text-slate-600 uppercase">
                   <th className="py-2 px-3">Investigation / Parameter</th>
                   <th className="py-2 px-3 text-right">Observed Value</th>
@@ -253,10 +227,7 @@ export function LabReportPrintModal({
                   const isCrit = rv.flag === 'critical_high' || rv.flag === 'critical_low';
                   const isAbn = rv.flag !== 'normal';
                   return (
-                    <tr
-                      key={rv.parameterId}
-                      className={`break-inside-avoid ${isCrit ? 'bg-red-50/70' : ''}`}
-                    >
+                    <tr key={rv.parameterId} className={isCrit ? 'bg-red-50/70' : isAbn ? 'bg-amber-50/40' : ''}>
                       <td className="py-2.5 px-3 font-medium">
                         {rv.name}{' '}
                         <span className="font-mono text-[10px] text-slate-500">({rv.code})</span>
@@ -292,7 +263,7 @@ export function LabReportPrintModal({
           </div>
 
           {/* Clinical Interpretation */}
-          <div className="rounded-lg border border-slate-200 p-3 bg-white break-inside-avoid">
+          <div className="rounded-lg border border-slate-200 p-3 bg-white print-keep-together">
             <div className="text-[11px] font-bold uppercase text-slate-500 mb-1">
               Laboratory Interpretation &amp; Comments
             </div>
@@ -300,51 +271,46 @@ export function LabReportPrintModal({
           </div>
 
           {/* Signature Block & QR */}
-          <div className="flex flex-wrap items-end justify-between gap-4 border-t border-slate-200 pt-4 break-inside-avoid">
-            {isDraft ? (
-              <div className="space-y-0.5 text-[11px] text-red-800 font-medium">
-                <div>PREVIEW ONLY — NOT RELEASED</div>
-                <div className="text-slate-600 font-normal">
-                  QR authenticity verification is generated only after Pathologist validation and report release.
-                </div>
-              </div>
-            ) : (
-              <div className="flex items-center gap-3">
-                {qrUrl && (
-                  <img
-                    src={qrUrl}
-                    alt="Lab report verification QR"
-                    className="h-20 w-20 rounded border border-slate-200 bg-white p-1"
-                  />
+          <div className="flex flex-wrap items-end justify-between gap-4 border-t border-slate-200 pt-4 print-keep-together">
+            <div className="flex items-center gap-3">
+              {!isDraft && qrUrl && (
+                <img
+                  src={qrUrl}
+                  alt="Lab report verification QR"
+                  className="h-20 w-20 rounded border border-slate-200 bg-white p-1"
+                />
+              )}
+              <div className="space-y-0.5 text-[11px] text-slate-600">
+                {isDraft ? (
+                  <>
+                    <div className="font-semibold text-amber-900">DRAFT — Verification QR Pending Release</div>
+                    <div>Final authenticity QR is issued only after pathologist validation &amp; release.</div>
+                  </>
+                ) : (
+                  <>
+                    <div className="font-semibold text-[#020B2D]">Scan QR for Report Authenticity</div>
+                    <div className="font-mono text-[10px]">Token: {report.verificationToken}</div>
+                    <div>Pathology reports are electronically validated.</div>
+                  </>
                 )}
-                <div className="space-y-0.5 text-[11px] text-slate-600">
-                  <div className="font-semibold text-[#020B2D]">Scan QR for Report Authenticity</div>
-                  <div className="font-mono text-[10px]">Token: {report.verificationToken}</div>
-                  <div>
-                    Pathology reports are electronically validated
-                    {report.releasedByName ? ` & released by ${report.releasedByName}` : ''}.
-                  </div>
-                </div>
               </div>
-            )}
+            </div>
 
             <div className="grid grid-cols-2 gap-6 text-right">
               <div>
                 <div className="font-semibold text-[#020B2D]">{report.verifiedByName}</div>
                 <div className="text-[11px] text-slate-500">Lab Technologist (Verified)</div>
                 {report.verifiedAt && (
-                  <div className="text-[10px] font-mono text-slate-500">
-                    {formatISTDateTime(report.verifiedAt)}
-                  </div>
+                  <div className="text-[10px] font-mono text-slate-400">{formatISTDateTime(report.verifiedAt)}</div>
                 )}
               </div>
               <div>
-                <div className="font-semibold text-[#020B2D]">{report.validatedByName}</div>
+                <div className="font-semibold text-[#020B2D]">
+                  {isDraft && !report.validatedAt ? 'Pending Validation' : report.validatedByName}
+                </div>
                 <div className="text-[11px] text-slate-500">Consultant Pathologist (Validated)</div>
                 {report.validatedAt && (
-                  <div className="text-[10px] font-mono text-slate-500">
-                    {formatISTDateTime(report.validatedAt)}
-                  </div>
+                  <div className="text-[10px] font-mono text-slate-400">{formatISTDateTime(report.validatedAt)}</div>
                 )}
               </div>
             </div>
@@ -352,7 +318,7 @@ export function LabReportPrintModal({
 
           {/* Version Chain if multiple versions */}
           {!isDraft && versionChain.length > 1 && (
-            <div className="border-t border-slate-200 pt-3 break-inside-avoid">
+            <div className="border-t border-slate-200 pt-3 print-keep-together">
               <div className="text-[11px] font-bold uppercase text-slate-500 mb-1.5">
                 Immutable Version Chain ({versionChain.length} versions)
               </div>
@@ -373,24 +339,19 @@ export function LabReportPrintModal({
         </div>
       </div>
 
-      {session && !isDraft && !isPortalView && (
+      {session && !patientViewOnly && !isDraft && (
         <WhatsAppShareModal
           open={shareOpen}
           onClose={() => setShareOpen(false)}
           hospitalId={report.hospitalId}
-          hospitalName={
-            letterhead?.headerTitle ||
-            hospitalMeta.name ||
-            session.availableHospitals?.find((h) => h.hospitalId === report.hospitalId)?.hospitalName ||
-            'Hospital'
-          }
+          hospitalName={hospitalMeta?.hospitalName || letterhead?.headerTitle || 'Hospital'}
           senderDepartment="Laboratory"
           patientName={report.patientName}
           initialPhone=""
           documentType="Laboratory Report"
           documentName={`${report.reportNumber} (${report.testName})`}
           initialMessage={[
-            `*${letterhead?.headerTitle || hospitalMeta.name || 'Hospital'}*`,
+            `*${hospitalMeta?.hospitalName || letterhead?.headerTitle || 'Hospital'}*`,
             `Dear ${report.patientName},`,
             '',
             `Your laboratory report is now ready:`,
@@ -403,7 +364,7 @@ export function LabReportPrintModal({
           ].join('\n')}
           onDownloadDocument={() => {
             setShareOpen(false);
-            handleDownloadPdf();
+            handleDownload();
           }}
         />
       )}

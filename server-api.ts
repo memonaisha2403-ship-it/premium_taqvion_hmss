@@ -5,6 +5,22 @@ import path from 'node:path';
 import express, { type Request, type Response } from 'express';
 import { getPgMetaRevision, isPgEnabled, loadOrCreatePgSecret, loadPgBundle, savePgEntries } from './server/pgStore';
 import {
+  checkGeminiHealth,
+  isAuthorizedForAiPanel,
+  isStaffAuthorizedForAi,
+  redactPhiForAudit,
+  runAiChat,
+  type AiPanelContext,
+} from './server/aiService';
+import {
+  buildAbdmStatusResponse,
+  validateCallbackBaseUrl,
+  verifyAbdmSandboxSession,
+  type AbdmHospitalConfig,
+} from './server/abdmService';
+import { validateFhirR4Bundle } from './src/utils/fhirR4';
+import type { FhirR4Bundle } from './src/types/compliance';
+import {
   checkAndRecordRateLimit,
   createEmptyOtpState,
   createSmsProvider,
@@ -42,19 +58,9 @@ import {
   validateGoogleMeetUrl,
   type VideoProviderType,
 } from './server/videoProviders';
-import { createDemoAccessController } from './server/demoAccess';
 import { CANONICAL_TELEMEDICINE_LABEL, normalizeDepartmentLabel } from './src/api/doctorDirectory';
-import { ROLE_TEMPLATES } from './src/api/permissions';
 import { buildSeedDatabase } from './src/api/seed';
 import type { HmsDatabase } from './src/api/store';
-import { DEMO_TENANT_ID } from './src/data/demoPanels';
-import type {
-  HmsModuleKey,
-  NumberingEntityType,
-  SubscriptionStatus,
-  Tenant,
-  TenantEdition,
-} from './src/types/tenant';
 
 const DJANGO_BACKEND_URL = (process.env.DJANGO_BACKEND_URL || '').trim().replace(/\/+$/, '');
 const IS_VERCEL = Boolean(process.env.VERCEL);
@@ -67,7 +73,6 @@ const CREDS_FILE = path.resolve(DATA_DIR, 'taqvion_server_creds.json');
 const META_FILE = path.resolve(DATA_DIR, 'taqvion_server_meta.json');
 const INTEGRATIONS_FILE = path.resolve(DATA_DIR, 'taqvion_server_integrations.json');
 const OTP_STATE_FILE = path.resolve(DATA_DIR, 'taqvion_server_otp_state.json');
-const DEMO_ACCESS_FILE = path.resolve(DATA_DIR, 'taqvion_demo_access.json');
 const LOCAL_SECRET_FILE = path.resolve(DATA_DIR, '.local_signing_secret');
 
 const FOUNDER_USER_ID = 'usr-founder-super';
@@ -109,10 +114,6 @@ interface ServerMeta {
   revision: number;
   updatedAt: string;
   processedMutations: string[];
-  provisionedKeys?: Record<
-    string,
-    { tenantId: string; hospitalId: string; branchId: string; ownerUserId: string; createdAt: string }
-  >;
   tombstones?: Record<string, Record<string, string>>;
   lastBackupAt?: string | null;
   lastBackupFile?: string | null;
@@ -130,14 +131,6 @@ interface AuthClaims {
   isPatientPortal?: boolean;
   patientId?: string;
   patientMobile?: string;
-  isDemoAccess?: boolean;
-  demoAccountId?: string;
-  demoSessionId?: string;
-  demoActivePanel?: string;
-  demoAllowedPanels?: string[];
-  demoExpiresAt?: string | null;
-  demoClientName?: string;
-  demoOrganizationName?: string;
   jti?: string;
   exp?: number;
 }
@@ -156,7 +149,6 @@ let lastAutoBackupRunMs = 0;
 
 const sseClients = new Set<SseClient>();
 const revokedTokenJtis = new Set<string>();
-let activeDemoAccessController: ReturnType<typeof createDemoAccessController> | null = null;
 
 function ensureDataDirs(): void {
   fs.mkdirSync(BACKUP_DIR, { recursive: true });
@@ -172,7 +164,6 @@ function writeFileAtomic(targetPath: string, content: string): void {
   else if (resolved === META_FILE) markPgDirty('meta');
   else if (resolved === INTEGRATIONS_FILE) markPgDirty('integrations');
   else if (resolved === OTP_STATE_FILE) markPgDirty('otp_state');
-  else if (resolved === DEMO_ACCESS_FILE) markPgDirty('demo_access');
 
   try {
     fs.mkdirSync(path.dirname(resolved), { recursive: true });
@@ -212,13 +203,9 @@ function verifyPasswordScrypt(password: string, salt: string, storedHash: string
   }
 }
 
-function signToken(
-  payload: Record<string, unknown>,
-  ttlSeconds = 60 * 60 * 12
-): { token: string; jti: string; exp: number } {
+function signToken(payload: Record<string, unknown>): { token: string; jti: string; exp: number } {
   const jti = crypto.randomUUID();
-  const safeTtl = Math.max(60, Math.floor(ttlSeconds));
-  const exp = Math.floor(Date.now() / 1000) + safeTtl;
+  const exp = Math.floor(Date.now() / 1000) + 60 * 60 * 12;
   const fullPayload = Buffer.from(JSON.stringify({ ...payload, jti, exp })).toString('base64url');
   const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(fullPayload).digest('base64url');
   return { token: `${fullPayload}.${sig}`, jti, exp };
@@ -401,6 +388,7 @@ interface HospitalIntegrationSecretRecord {
     updatedBy?: string;
     updatedByName?: string;
   };
+  abdmConfig?: AbdmHospitalConfig;
   paymentSubmissions?: {
     id: string;
     tenantId: string;
@@ -434,9 +422,7 @@ let serverIntegrations: Record<string, HospitalIntegrationSecretRecord> = {};
 let serverOtpState: OtpStateStore = createEmptyOtpState();
 let pgLoaded = false;
 let pgLastCredsUpdatedAt: string | null = null;
-let pgLastDemoAccessUpdatedAt: string | null = null;
-let pendingDemoAccessPgSnapshot: unknown = null;
-const pendingPgDirty = new Set<'db' | 'creds' | 'meta' | 'integrations' | 'otp_state' | 'demo_access'>();
+const pendingPgDirty = new Set<'db' | 'creds' | 'meta' | 'integrations' | 'otp_state'>();
 
 function getOtpHashSecret(): string {
   const fromEnv = normalizeEnvValue(process.env.OTP_HASH_SECRET);
@@ -449,7 +435,7 @@ function persistOtpState(): void {
   writeFileAtomic(OTP_STATE_FILE, JSON.stringify(serverOtpState));
 }
 
-function markPgDirty(key: 'db' | 'creds' | 'meta' | 'integrations' | 'otp_state' | 'demo_access'): void {
+function markPgDirty(key: 'db' | 'creds' | 'meta' | 'integrations' | 'otp_state'): void {
   if (isPgEnabled()) pendingPgDirty.add(key);
 }
 
@@ -457,18 +443,14 @@ async function flushPgWrites(): Promise<void> {
   if (!isPgEnabled() || pendingPgDirty.size === 0) return;
   const keys = [...pendingPgDirty];
   pendingPgDirty.clear();
-  const entries: { key: 'db' | 'creds' | 'meta' | 'integrations' | 'otp_state' | 'demo_access'; value: unknown }[] = [];
+  const entries: { key: 'db' | 'creds' | 'meta' | 'integrations' | 'otp_state'; value: unknown }[] = [];
   for (const k of keys) {
     if (k === 'db' && serverDb) entries.push({ key: 'db', value: serverDb });
     if (k === 'creds') entries.push({ key: 'creds', value: serverCreds });
     if (k === 'meta') entries.push({ key: 'meta', value: serverMeta });
     if (k === 'integrations') entries.push({ key: 'integrations', value: serverIntegrations });
     if (k === 'otp_state') entries.push({ key: 'otp_state', value: serverOtpState });
-    if (k === 'demo_access' && activeDemoAccessController) {
-      entries.push({ key: 'demo_access', value: activeDemoAccessController.exportState() });
-    }
   }
-  if (entries.length === 0) return;
   try {
     await savePgEntries(entries);
   } catch (err) {
@@ -538,48 +520,6 @@ function syncCredsFromUsers(users: HmsDatabase['users']): void {
   if (changed) {
     writeFileAtomic(CREDS_FILE, JSON.stringify(serverCreds, null, 2));
   }
-}
-
-const REQUIRED_HOSPITAL_OWNER_STORE_PERMISSIONS = [
-  'store.view',
-  'store.create',
-  'store.update',
-  'store.approve',
-  'store.export',
-] as const;
-
-function reconcileStoreOwnerPermissions(): boolean {
-  const ts = new Date().toISOString();
-  let changed = false;
-  for (const r of serverDb.roles || []) {
-    if (
-      r.code === 'hospital_owner' &&
-      r.isSystem &&
-      r.deletedAt === null &&
-      Array.isArray(r.permissions)
-    ) {
-      let roleChanged = false;
-      for (const perm of REQUIRED_HOSPITAL_OWNER_STORE_PERMISSIONS) {
-        if (!r.permissions.includes(perm)) {
-          r.permissions.push(perm);
-          roleChanged = true;
-        }
-      }
-      if (roleChanged) {
-        r.version = (r.version || 1) + 1;
-        r.updatedAt = ts;
-        changed = true;
-      }
-    }
-  }
-  if (changed) {
-    try {
-      writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
-    } catch {
-      // Ignore ephemeral/read-only disk errors; in-memory & PG state remain reconciled
-    }
-  }
-  return changed;
 }
 
 function reconcileFounderAccount(): boolean {
@@ -1027,7 +967,6 @@ function loadServerState(): void {
       const parsed = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) as HmsDatabase;
       if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
         serverDb = parsed;
-        reconcileStoreOwnerPermissions();
         syncCredsFromUsers(serverDb.users);
         reconcileFounderAccount();
         if (listBackupFiles().length === 0) {
@@ -1063,7 +1002,6 @@ async function ensurePgStateLoaded(forceCheck = true): Promise<void> {
       const parsed = bundle.db as HmsDatabase;
       if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
         serverDb = parsed;
-        reconcileStoreOwnerPermissions();
         serverCreds = (bundle.creds || {}) as Record<string, ServerCredEntry>;
         if (bundle.integrations && typeof bundle.integrations === 'object') {
           serverIntegrations = bundle.integrations as Record<string, HospitalIntegrationSecretRecord>;
@@ -1093,17 +1031,12 @@ async function ensurePgStateLoaded(forceCheck = true): Promise<void> {
           lastBackupChecksum: m.lastBackupChecksum ?? null,
           backupCount: m.backupCount ?? 0,
         };
-        if (bundle.demo_access && typeof bundle.demo_access === 'object') {
-          pendingDemoAccessPgSnapshot = bundle.demo_access;
-          activeDemoAccessController?.hydrateState(bundle.demo_access);
-        }
         const reconciled = reconcileFounderAccount();
         if (reconciled) {
           await flushPgWrites();
         }
         const info = await getPgMetaRevision();
         pgLastCredsUpdatedAt = info?.credsUpdatedAt ?? null;
-        pgLastDemoAccessUpdatedAt = info?.demoAccessUpdatedAt ?? null;
         pgLoaded = true;
         return;
       }
@@ -1120,18 +1053,12 @@ async function ensurePgStateLoaded(forceCheck = true): Promise<void> {
     await flushPgWrites();
     const info = await getPgMetaRevision();
     pgLastCredsUpdatedAt = info?.credsUpdatedAt ?? null;
-    pgLastDemoAccessUpdatedAt = info?.demoAccessUpdatedAt ?? null;
     pgLoaded = true;
     return;
   }
   if (forceCheck) {
     const info = await getPgMetaRevision();
-    if (
-      info &&
-      (info.revision > serverMeta.revision ||
-        (info.credsUpdatedAt && info.credsUpdatedAt !== pgLastCredsUpdatedAt) ||
-        (info.demoAccessUpdatedAt && info.demoAccessUpdatedAt !== pgLastDemoAccessUpdatedAt))
-    ) {
+    if (info && (info.revision > serverMeta.revision || (info.credsUpdatedAt && info.credsUpdatedAt !== pgLastCredsUpdatedAt))) {
       const bundle = await loadPgBundle();
       if (bundle) {
         const parsed = bundle.db as HmsDatabase;
@@ -1154,10 +1081,6 @@ async function ensurePgStateLoaded(forceCheck = true): Promise<void> {
                   : { dateKey: todayDateKey(), count: 0 },
             };
           }
-          if (bundle.demo_access && typeof bundle.demo_access === 'object') {
-            pendingDemoAccessPgSnapshot = bundle.demo_access;
-            activeDemoAccessController?.hydrateState(bundle.demo_access);
-          }
           const m = (bundle.meta || {}) as Partial<ServerMeta>;
           serverMeta = {
             ...serverMeta,
@@ -1166,13 +1089,11 @@ async function ensurePgStateLoaded(forceCheck = true): Promise<void> {
             tombstones: m.tombstones && typeof m.tombstones === 'object' ? m.tombstones : {},
           };
           pgLastCredsUpdatedAt = info.credsUpdatedAt ?? pgLastCredsUpdatedAt;
-          pgLastDemoAccessUpdatedAt = info.demoAccessUpdatedAt ?? pgLastDemoAccessUpdatedAt;
           const reconciled = reconcileFounderAccount();
           if (reconciled) {
             await flushPgWrites();
             const refreshed = await getPgMetaRevision();
             pgLastCredsUpdatedAt = refreshed?.credsUpdatedAt ?? pgLastCredsUpdatedAt;
-            pgLastDemoAccessUpdatedAt = refreshed?.demoAccessUpdatedAt ?? pgLastDemoAccessUpdatedAt;
           }
         }
       }
@@ -1256,7 +1177,6 @@ function analyzeDb(db: HmsDatabase) {
 }
 
 function getAllowedTenantsForClaims(claims: AuthClaims): Set<string> | null {
-  if (claims.isDemoAccess) return new Set<string>([DEMO_TENANT_ID]);
   if (claims.isSuperAdmin) return null; // null = unrestricted (platform operator)
   const set = new Set<string>();
   for (const m of serverDb.memberships || []) {
@@ -1280,14 +1200,6 @@ function extractAuthClaims(req: Request, allowQueryToken = false): AuthClaims | 
   const parsed = verifyToken(token);
   if (!parsed || typeof parsed.sub !== 'string') return null;
   if (parsed.kind === 'guest_consult' || parsed.kind === 'patient_select') return null;
-
-  // Credential-based Demo Access sessions are strictly re-validated on every request
-  if (parsed.kind === 'demo_access') {
-    if (!activeDemoAccessController) return null;
-    const result = activeDemoAccessController.validateTokenClaims(parsed);
-    if (!result.ok) return null;
-    return result.claims;
-  }
 
   // Dedicated patient portal sessions are validated against the live patient record (never elevated to staff/super_admin)
   if (parsed.kind === 'patient_otp' || parsed.kind === 'patient_portal') {
@@ -1592,6 +1504,7 @@ function filterDbForPatientSession(db: HmsDatabase, claims: AuthClaims): HmsData
       )
     : [];
   const allowedPatientIds = new Set(allowedPatients.map((p) => p.id));
+  const allowedPatientHospitalMap = new Map(allowedPatients.map((p) => [p.id, p.hospitalId]));
 
   const out: Record<string, unknown> = {
     schemaVersion: sanitized.schemaVersion,
@@ -1611,15 +1524,16 @@ function filterDbForPatientSession(db: HmsDatabase, claims: AuthClaims): HmsData
     doctorLeaves: (sanitized.doctorLeaves || []).filter((l) => l.tenantId === tid && l.deletedAt === null),
     appointments: (sanitized.appointments || []).filter((a) => a.tenantId === tid && allowedPatientIds.has(a.patientId) && a.deletedAt === null),
     queueTokens: (sanitized.queueTokens || []).filter((q) => q.tenantId === tid && allowedPatientIds.has(q.patientId) && q.deletedAt === null),
-    labReportVersions: (sanitized.labReportVersions || []).filter(
-      (r) =>
-        r.tenantId === tid &&
-        allowedPatientIds.has(r.patientId) &&
-        allowedPatients.some((p) => p.id === r.patientId && p.hospitalId === r.hospitalId) &&
-        r.status === 'released' &&
-        !r.isDraftPreview &&
-        r.deletedAt === null
-    ),
+    // Never expose unreleased lab work orders to patient portal sessions
+    labWorkOrders: [],
+    labReportVersions: (sanitized.labReportVersions || []).filter((r) => {
+      if (r.tenantId !== tid || r.deletedAt !== null) return false;
+      if (!allowedPatientIds.has(r.patientId)) return false;
+      if (String(r.status || '').toLowerCase() !== 'released') return false;
+      const patHospitalId = allowedPatientHospitalMap.get(r.patientId);
+      if (patHospitalId && r.hospitalId && r.hospitalId !== patHospitalId) return false;
+      return true;
+    }),
     radOrders: (sanitized.radOrders || []).filter(
       (r) => r.tenantId === tid && allowedPatientIds.has(r.patientId) && r.status === 'final' && r.deletedAt === null
     ),
@@ -1707,11 +1621,7 @@ function appendServerAudit(
   });
 }
 
-function filterDbForAllowedTenants(
-  db: HmsDatabase,
-  allowedTenantIds: Set<string> | null,
-  includePlatform = true
-): HmsDatabase {
+function filterDbForAllowedTenants(db: HmsDatabase, allowedTenantIds: Set<string> | null): HmsDatabase {
   const sanitized = sanitizeDbForClient(db);
   if (allowedTenantIds === null) return sanitized; // Super Admin sees all
 
@@ -1750,13 +1660,13 @@ function filterDbForAllowedTenants(
       filtered[key] = value.filter((row) => {
         const rec = row as { tenantId?: string; branchId?: string };
         if (typeof rec.tenantId === 'string') {
-          return allowedTenantIds.has(rec.tenantId) || (includePlatform && rec.tenantId === 'platform');
+          return allowedTenantIds.has(rec.tenantId) || rec.tenantId === 'platform';
         }
         if (typeof rec.branchId === 'string') {
           const tid = branchToTenant.get(rec.branchId);
           return tid ? allowedTenantIds.has(tid) : false;
         }
-        return includePlatform;
+        return true;
       });
     }
   }
@@ -1951,7 +1861,7 @@ export async function createApiApp(): Promise<express.Express> {
 
   // Keep serverless instances synchronized with PostgreSQL and flush pending writes before response ends
   if (isPgEnabled() && !DJANGO_BACKEND_URL) {
-    app.use(['/api/v1', '/api/admin', '/api/demo'], async (req: Request, res: Response, next) => {
+    app.use('/api/v1', async (req: Request, res: Response, next) => {
       try {
         if (req.path !== '/sync/events') {
           await ensurePgStateLoaded(true);
@@ -1965,7 +1875,6 @@ export async function createApiApp(): Promise<express.Express> {
             .then(async () => {
               const info = await getPgMetaRevision().catch(() => null);
               if (info?.credsUpdatedAt) pgLastCredsUpdatedAt = info.credsUpdatedAt;
-              if (info?.demoAccessUpdatedAt) pgLastDemoAccessUpdatedAt = info.demoAccessUpdatedAt;
               origJson(body);
             })
             .catch((err) => {
@@ -2009,85 +1918,6 @@ export async function createApiApp(): Promise<express.Express> {
       }
     });
   } else {
-    // Initialize independent credential-based Demo Access controller
-    activeDemoAccessController = createDemoAccessController({
-      dataDir: DATA_DIR,
-      getServerDb: () => serverDb,
-      hashPasswordScrypt,
-      verifyPasswordScrypt,
-      signToken,
-      verifyToken,
-      revokeJti: (jti: string) => revokedTokenJtis.add(jti),
-      requireSuperAdmin: (req, res) => {
-        const claims = requireAuth(req, res);
-        if (!claims) return null;
-        if (!claims.isSuperAdmin || claims.isDemoAccess) {
-          res.status(403).json({
-            code: 'FORBIDDEN',
-            message: 'Founder / Platform Super Admin access required.',
-          });
-          return null;
-        }
-        const liveUser = serverDb.users.find((u) => u.id === claims.sub && u.deletedAt === null);
-        return {
-          sub: claims.sub,
-          email: claims.email,
-          userName: liveUser?.fullName || 'Platform Super Admin',
-        };
-      },
-      writeFileAtomic,
-    });
-    if (pendingDemoAccessPgSnapshot) {
-      activeDemoAccessController.hydrateState(pendingDemoAccessPgSnapshot);
-    }
-    activeDemoAccessController.registerRoutes(app);
-
-    // Server-side guard: block Demo Access sessions from mutating live DB or triggering external services
-    app.use('/api/v1', (req: Request, res: Response, next) => {
-      const auth = String(req.headers.authorization || '');
-      const queryToken = req.path === '/sync/events' && typeof req.query.token === 'string' ? req.query.token.trim() : '';
-      const rawToken = auth.startsWith('Bearer ') ? auth.slice(7).trim() : queryToken;
-      if (!rawToken) {
-        next();
-        return;
-      }
-      const parsed = verifyToken(rawToken);
-      if (!parsed || parsed.kind !== 'demo_access') {
-        next();
-        return;
-      }
-      const method = req.method.toUpperCase();
-      const isAllowedRead = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
-      const isLogout = method === 'POST' && req.path === '/auth/logout';
-      if (isLogout) {
-        next();
-        return;
-      }
-      if (!isAllowedRead) {
-        res.status(403).json({
-          code: 'DEMO_SANDBOX_READ_ONLY',
-          message: 'This action is restricted inside the isolated demo environment.',
-        });
-        return;
-      }
-      // Block sensitive admin/backup/integration config reads inside demo sessions
-      if (
-        req.path.startsWith('/backups') ||
-        req.path.startsWith('/migration') ||
-        req.path.startsWith('/integrations/google') ||
-        req.path.startsWith('/integrations/whatsapp') ||
-        req.path.startsWith('/integrations/video') ||
-        req.path.startsWith('/admin/')
-      ) {
-        res.status(403).json({
-          code: 'DEMO_FORBIDDEN',
-          message: 'You do not have permission to access this demo panel.',
-        });
-        return;
-      }
-      next();
-    });
-
     app.get('/api/v1/health', (_req, res) => {
       const backup = getBackupStatusSummary();
       res.json({
@@ -2348,14 +2178,6 @@ export async function createApiApp(): Promise<express.Express> {
       }
 
       const verifiedSuperAdmin = isFounderAccount(user);
-      // Block legacy seeded demo accounts from signing in via regular hospital login (must use /demo-login)
-      if (!verifiedSuperAdmin && user.isDemoAccount) {
-        res.status(403).json({
-          code: 'DEMO_AUTH_REQUIRED',
-          message: 'Demo accounts require authorized credentials. Please sign in using Login for Demo View.',
-        });
-        return;
-      }
       const allMemberships = serverDb.memberships.filter(
         (m) => m.userId === user.id && m.deletedAt === null
       );
@@ -2400,9 +2222,6 @@ export async function createApiApp(): Promise<express.Express> {
       if (!activeRole) {
         res.status(403).json({ code: 'ROLE_MISSING', message: 'Assigned role definition is missing.' });
         return;
-      }
-      if (activeRole.code === 'hospital_owner' && activeRole.isSystem) {
-        reconcileStoreOwnerPermissions();
       }
       if (activeRole.code === 'super_admin' && !verifiedSuperAdmin) {
         res.status(403).json({ code: 'FORBIDDEN', message: 'Platform Super Admin access is restricted.' });
@@ -2469,19 +2288,172 @@ export async function createApiApp(): Promise<express.Express> {
       });
     });
 
+    const isAllowedHospitalDemoUser = (u: HmsDatabase['users'][number]): boolean => {
+      if (u.deletedAt !== null || !u.isActive || !u.isDemoAccount) return false;
+      if (u.isSuperAdmin || isFounderAccount(u)) return false;
+      const normEmail = u.email.trim().toLowerCase();
+      if (normEmail === getFounderEmail() || normEmail === 'superadmin@taqvion.ai') return false;
+      if (u.tenantId === 'platform') return false;
+      const usableMems = (serverDb.memberships || []).filter(
+        (m) => m.userId === u.id && m.deletedAt === null && m.isActive && m.status !== 'revoked'
+      );
+      const roleIds = new Set(usableMems.flatMap((m) => m.roleIds || []));
+      const roles = (serverDb.roles || []).filter((r) => roleIds.has(r.id) && r.deletedAt === null);
+      if (roles.length === 0) return false;
+      if (roles.every((r) => r.code === 'patient_portal')) return false;
+      return true;
+    };
+
+    const getUsableHospitalMemberships = (userId: string) =>
+      serverDb.memberships.filter((m) => {
+        if (m.userId !== userId || m.deletedAt !== null) return false;
+        if (!m.isActive || m.status === 'inactive' || m.status === 'revoked') return false;
+        if (!Array.isArray(m.roleIds) || m.roleIds.length === 0) return false;
+        if (m.tenantId === 'platform') return false;
+        const tenant = serverDb.tenants.find((t) => t.id === m.tenantId && t.deletedAt === null);
+        return Boolean(tenant && tenant.subscriptionStatus !== 'suspended');
+      });
+
     app.get('/api/v1/auth/demo-accounts', (_req, res) => {
+      const accounts = serverDb.users
+        .filter((u) => isAllowedHospitalDemoUser(u))
+        .map((u) => {
+          const usableMems = getUsableHospitalMemberships(u.id);
+          const mem = usableMems[0];
+          if (!mem) return null;
+          const roles = mem.roleIds
+            .map((rid) => serverDb.roles.find((r) => r.id === rid && r.deletedAt === null))
+            .filter((r): r is NonNullable<typeof r> => Boolean(r));
+          if (roles.some((r) => r.code === 'super_admin')) return null;
+          const tenant = serverDb.tenants.find((t) => t.id === mem.tenantId);
+          return {
+            userId: u.id,
+            fullName: u.fullName,
+            email: u.email,
+            roleLabel: roles.map((r) => r.name).join(' / ') || u.designation,
+            tenantName: tenant?.name ?? mem.tenantId,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
       res.json({
-        accounts: [],
+        accounts,
         founderLocked: true,
-        demoProtected: true,
-        message: 'Public demo access is disabled. Use Login for Demo View with authorized credentials.',
+        founderEmail: getFounderEmail(),
       });
     });
 
-    app.post('/api/v1/auth/demo-login', (_req, res) => {
-      res.status(403).json({
-        code: 'DEMO_AUTH_REQUIRED',
-        message: 'Public demo auto-login has been disabled. Please sign in at /demo-login with your authorized demo credentials.',
+    app.post('/api/v1/auth/demo-login', (req, res) => {
+      const email = String(req.body?.email || '').trim().toLowerCase();
+      if (!email) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Demo account email is required.' });
+        return;
+      }
+
+      if (email === getFounderEmail() || email === 'superadmin@taqvion.ai') {
+        res.status(403).json({
+          code: 'FOUNDER_LOCKED',
+          message: 'Platform Super Admin is locked. Sign in with your founder email and password.',
+        });
+        return;
+      }
+
+      const user = serverDb.users.find(
+        (u) => u.deletedAt === null && u.email.trim().toLowerCase() === email
+      );
+      if (!user || !isAllowedHospitalDemoUser(user)) {
+        res.status(403).json({
+          code: 'DEMO_ACCESS_DENIED',
+          message: 'This account is not available for demo sign-in. Please use email and password.',
+        });
+        return;
+      }
+
+      const usableMems = getUsableHospitalMemberships(user.id);
+      if (usableMems.length === 0) {
+        res.status(403).json({
+          code: 'NO_ACTIVE_MEMBERSHIP',
+          message: 'No active hospital membership found for this demo account.',
+        });
+        return;
+      }
+
+      const mem = usableMems[0];
+      const activeRole = serverDb.roles.find(
+        (r) => r.id === mem.roleIds[0] && r.deletedAt === null
+      );
+      if (!activeRole || activeRole.code === 'super_admin') {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Demo sign-in is restricted to hospital roles only.',
+        });
+        return;
+      }
+
+      const { token, exp } = signToken({
+        sub: user.id,
+        email: user.email,
+        tenantId: mem.tenantId,
+        hospitalId: mem.hospitalId,
+        isSuperAdmin: false,
+      });
+
+      appendServerAudit(
+        {
+          userId: user.id,
+          userName: user.fullName,
+          actorRole: activeRole.name,
+          tenantId: mem.tenantId,
+          hospitalId: mem.hospitalId,
+          branchId: mem.branchId,
+        },
+        'login',
+        'session',
+        user.id,
+        `Demo panel sign-in for ${user.email}`
+      );
+      writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
+
+      const availableHospitals = usableMems.map((m) => {
+        const tenant = serverDb.tenants.find((t) => t.id === m.tenantId);
+        const hospital = serverDb.hospitals.find((h) => h.id === m.hospitalId);
+        return {
+          membershipId: m.id,
+          tenantId: m.tenantId,
+          tenantName: tenant?.name ?? m.tenantId,
+          hospitalId: m.hospitalId,
+          hospitalName: hospital?.name ?? m.hospitalId,
+          branchId: m.branchId,
+          roleIds: [...m.roleIds],
+        };
+      });
+
+      const session = {
+        userId: user.id,
+        userName: user.fullName,
+        userEmail: user.email,
+        tenantId: mem.tenantId,
+        hospitalId: mem.hospitalId,
+        branchId: mem.branchId,
+        allowedBranchIds: [...mem.allowedBranchIds],
+        activeRoleId: activeRole.id,
+        activeRoleCode: activeRole.code,
+        activeRoleName: activeRole.name,
+        availableRoleIds: [...mem.roleIds],
+        permissions: [...activeRole.permissions],
+        isSuperAdmin: false,
+        loginAt: new Date().toISOString(),
+        sessionToken: token,
+        availableHospitals,
+        passwordResetRequired: false,
+      };
+
+      res.json({
+        accessToken: token,
+        expiresAt: new Date(exp * 1000).toISOString(),
+        userId: user.id,
+        tenantId: mem.tenantId,
+        session,
       });
     });
 
@@ -2569,13 +2541,7 @@ export async function createApiApp(): Promise<express.Express> {
           );
       }
       if (!target) {
-        const who = targetEmail || targetUserId;
-        res.status(404).json({
-          code: 'NOT_FOUND',
-          message: claims.isSuperAdmin
-            ? `User account (${who}) was not found on the central server. Please ensure the account is synced or provisioned before setting its password.`
-            : 'User not found.',
-        });
+        res.status(404).json({ code: 'NOT_FOUND', message: 'User not found.' });
         return;
       }
       if (target.id === FOUNDER_USER_ID && !claims.isSuperAdmin) {
@@ -2629,9 +2595,7 @@ export async function createApiApp(): Promise<express.Express> {
       const auth = String(req.headers.authorization || '');
       if (auth.startsWith('Bearer ')) {
         const claims = verifyToken(auth.slice(7).trim());
-        if (claims && claims.kind === 'demo_access') {
-          activeDemoAccessController?.revokeSessionByParsed(claims);
-        } else if (claims && typeof claims.jti === 'string') {
+        if (claims && typeof claims.jti === 'string') {
           revokedTokenJtis.add(claims.jti);
         }
       }
@@ -3836,40 +3800,6 @@ export async function createApiApp(): Promise<express.Express> {
       const claims = requireAuth(req, res);
       if (!claims) return;
       const backup = getBackupStatusSummary();
-      if (claims.isDemoAccess) {
-        if (claims.demoActivePanel === 'patient_portal') {
-          const demoPat = serverDb.patients.find(
-            (p) => p.id === 'pat-arogya-1' && p.tenantId === DEMO_TENANT_ID && p.deletedAt === null
-          );
-          res.json({
-            revision: serverMeta.revision,
-            updatedAt: serverMeta.updatedAt,
-            backend: 'express-demo-sandbox',
-            lastBackupAt: null,
-            backupCount: 0,
-            lastBackupChecksum: null,
-            db: filterDbForPatientSession(serverDb, {
-              ...claims,
-              isPatientPortal: true,
-              tenantId: DEMO_TENANT_ID,
-              hospitalId: demoPat?.hospitalId ?? claims.hospitalId,
-              patientId: demoPat?.id ?? 'pat-arogya-1',
-              patientMobile: demoPat?.mobile ?? '',
-            }),
-          });
-          return;
-        }
-        res.json({
-          revision: serverMeta.revision,
-          updatedAt: serverMeta.updatedAt,
-          backend: 'express-demo-sandbox',
-          lastBackupAt: null,
-          backupCount: 0,
-          lastBackupChecksum: null,
-          db: filterDbForAllowedTenants(serverDb, new Set([DEMO_TENANT_ID]), false),
-        });
-        return;
-      }
       if (claims.isPatientPortal) {
         res.json({
           revision: serverMeta.revision,
@@ -4056,541 +3986,6 @@ export async function createApiApp(): Promise<express.Express> {
         lastBackupChecksum: backup.lastBackupChecksum,
         db: filterDbForAllowedTenants(serverDb, allowed),
       });
-    });
-
-    // Atomic, transactional, idempotent Founder tenant onboarding endpoint
-    app.post('/api/v1/platform/tenants/provision', (req, res) => {
-      const claims = requireAuth(req, res);
-      if (!claims) return;
-      const liveActor = (serverDb.users || []).find(
-        (u) => u.id === claims.sub && u.deletedAt === null && u.isActive
-      );
-      if (!claims.isSuperAdmin || claims.isDemoAccess || !isFounderAccount(liveActor)) {
-        res.status(403).json({
-          code: 'FORBIDDEN',
-          message: 'Only TAQVION Founder / Platform Super Admin can onboard a new hospital tenant.',
-        });
-        return;
-      }
-
-      const body = (req.body || {}) as Record<string, unknown>;
-      const idempotencyKey = String(body.idempotencyKey || '').trim().slice(0, 128);
-      const sourceClientId = String(req.headers['x-client-id'] || body.clientId || '').trim();
-
-      // Idempotent replay check: never create duplicate tenants on double-click or retry
-      if (idempotencyKey && serverMeta.provisionedKeys?.[idempotencyKey]) {
-        const prev = serverMeta.provisionedKeys[idempotencyKey];
-        const prevTenant = (serverDb.tenants || []).find((t) => t.id === prev.tenantId && t.deletedAt === null);
-        const prevHospital = (serverDb.hospitals || []).find((h) => h.id === prev.hospitalId && h.deletedAt === null);
-        const prevBranch = (serverDb.branches || []).find((b) => b.id === prev.branchId && b.deletedAt === null);
-        const prevOwner = (serverDb.users || []).find((u) => u.id === prev.ownerUserId && u.deletedAt === null);
-        if (prevTenant && prevHospital && prevBranch && prevOwner) {
-          res.status(200).json({
-            ok: true,
-            deduplicated: true,
-            revision: serverMeta.revision,
-            updatedAt: serverMeta.updatedAt,
-            tenant: prevTenant,
-            hospital: prevHospital,
-            branch: prevBranch,
-            owner: {
-              id: prevOwner.id,
-              fullName: prevOwner.fullName,
-              email: prevOwner.email,
-              username: prevOwner.username,
-              requirePasswordChange: Boolean(prevOwner.passwordResetRequired),
-              founderPasswordPreserved: isFounderAccount(prevOwner),
-            },
-            db: filterDbForAllowedTenants(serverDb, null),
-          });
-          return;
-        }
-      }
-
-      const organizationName = String(body.organizationName || '').trim();
-      const legalName = String(body.legalName || '').trim();
-      const edition = String(body.edition || 'growth').trim() as TenantEdition;
-      const subscriptionStatus = String(body.subscriptionStatus || 'active').trim() as SubscriptionStatus;
-      const hospitalName = String(body.hospitalName || '').trim();
-      const hospitalCode = String(body.hospitalCode || '').trim().toUpperCase();
-      const registrationNumber = String(body.registrationNumber || '').trim();
-      const gstin = String(body.gstin || '').trim().toUpperCase();
-      const branchName = String(body.branchName || '').trim();
-      const branchCode = String(body.branchCode || '').trim().toUpperCase();
-      const city = String(body.city || '').trim();
-      const state = String(body.state || '').trim();
-      const pinCode = String(body.pinCode || '').trim();
-      const hospitalPhone = String(body.hospitalPhone || '').trim();
-      const hospitalEmail = String(body.hospitalEmail || '').trim().toLowerCase();
-      const ownerName = String(body.ownerName || '').trim();
-      const ownerEmail = String(body.ownerEmail || '').trim().toLowerCase();
-      const rawOwnerUsername = String(body.ownerUsername || '').trim().toLowerCase();
-      const ownerUsername = rawOwnerUsername || undefined;
-      const ownerMobile = String(body.ownerMobile || '').trim();
-      const ownerPassword = String(body.ownerPassword || '');
-      const requirePasswordChange = body.requirePasswordChange !== false;
-
-      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-      if (organizationName.length < 3 || legalName.length < 3) {
-        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Organisation display name and registered legal name (min 3 chars) are required.' });
-        return;
-      }
-      if (!['starter', 'growth', 'enterprise'].includes(edition)) {
-        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Invalid subscription edition.' });
-        return;
-      }
-      if (!['trial', 'active'].includes(subscriptionStatus)) {
-        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Initial subscription status must be trial or active.' });
-        return;
-      }
-      if (hospitalName.length < 3 || hospitalCode.length < 2 || hospitalCode.length > 6) {
-        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Hospital name (min 3 chars) and hospital short code (2-6 chars) are required.' });
-        return;
-      }
-      if (registrationNumber.length < 4) {
-        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Clinical establishment registration number (min 4 chars) is required.' });
-        return;
-      }
-      if (gstin.length !== 15) {
-        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'GSTIN must be exactly 15 characters.' });
-        return;
-      }
-      if (branchName.length < 3 || branchCode.length < 2 || branchCode.length > 6) {
-        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Main branch name (min 3 chars) and branch code (2-6 chars) are required.' });
-        return;
-      }
-      if (city.length < 2 || state.length < 2 || !/^\d{6}$/.test(pinCode)) {
-        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Valid city, state, and 6-digit PIN code are required.' });
-        return;
-      }
-      if (hospitalPhone.length < 8 || !emailRegex.test(hospitalEmail || ownerEmail)) {
-        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Valid hospital phone (min 8 chars) and official email are required.' });
-        return;
-      }
-      if (ownerName.length < 3 || !emailRegex.test(ownerEmail)) {
-        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Owner full name (min 3 chars) and valid work email are required.' });
-        return;
-      }
-      if (ownerUsername && !/^[a-z0-9._-]{3,40}$/.test(ownerUsername)) {
-        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Owner username must be 3-40 characters using letters, numbers, dots, underscores, or hyphens.' });
-        return;
-      }
-      if (!/^\d{10}$/.test(ownerMobile)) {
-        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Owner mobile number must be exactly 10 digits.' });
-        return;
-      }
-
-      const existingOwner = (serverDb.users || []).find(
-        (u) => u.email.trim().toLowerCase() === ownerEmail
-      );
-      const isLinkingFounder = Boolean(existingOwner && isFounderAccount(existingOwner)) || ownerEmail === getFounderEmail();
-      if (!isLinkingFounder && ownerPassword.length < 8) {
-        res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Initial owner password must be at least 8 characters.' });
-        return;
-      }
-      if (existingOwner && existingOwner.deletedAt !== null) {
-        res.status(409).json({ code: 'OWNER_ARCHIVED', message: `An archived user account already exists for ${ownerEmail}. Please use a different owner email.` });
-        return;
-      }
-      if (existingOwner && !existingOwner.isActive) {
-        res.status(409).json({ code: 'OWNER_INACTIVE', message: `Owner account ${ownerEmail} is deactivated and cannot be assigned to a new hospital.` });
-        return;
-      }
-      if (existingOwner && existingOwner.isDemoAccount && !isLinkingFounder) {
-        res.status(409).json({ code: 'OWNER_IS_DEMO', message: `${ownerEmail} belongs to a demo account and cannot own a real hospital tenant.` });
-        return;
-      }
-      if (ownerUsername) {
-        const takenUsername = (serverDb.users || []).find(
-          (u) => u.deletedAt === null && u.username?.trim().toLowerCase() === ownerUsername
-        );
-        if (takenUsername && takenUsername.email.trim().toLowerCase() !== ownerEmail) {
-          res.status(409).json({ code: 'USERNAME_TAKEN', message: `Username "${ownerUsername}" is already in use by another account.` });
-          return;
-        }
-      }
-
-      // Duplicate tenant / hospital protection
-      const activeTenants = (serverDb.tenants || []).filter((t) => t.deletedAt === null);
-      const dupTenant = activeTenants.find((t) => t.name.trim().toLowerCase() === organizationName.toLowerCase());
-      if (dupTenant) {
-        res.status(409).json({
-          code: 'DUPLICATE_TENANT',
-          message: `An organisation named "${dupTenant.name}" already exists. Please open Tenants & Modules or choose a unique name.`,
-        });
-        return;
-      }
-      const activeHospitals = (serverDb.hospitals || []).filter((h) => h.deletedAt === null);
-      const dupHosp = activeHospitals.find(
-        (h) =>
-          h.code.trim().toUpperCase() === hospitalCode ||
-          h.registrationNumber.trim().toLowerCase() === registrationNumber.toLowerCase()
-      );
-      if (dupHosp) {
-        res.status(409).json({
-          code: 'DUPLICATE_HOSPITAL',
-          message: `A hospital with code "${dupHosp.code}" or registration number "${dupHosp.registrationNumber}" already exists (${dupHosp.name}).`,
-        });
-        return;
-      }
-
-      // Sanitize modules
-      const MODULE_KEYS: HmsModuleKey[] = [
-        'opd',
-        'emr',
-        'lab',
-        'pharmacy',
-        'store',
-        'billing',
-        'insurance',
-        'ipd',
-        'er_icu_ot',
-        'support',
-        'portal',
-        'ai_assistant',
-      ];
-      const rawModules = (body.modules && typeof body.modules === 'object' ? body.modules : {}) as Record<string, unknown>;
-      const modules = {} as Record<HmsModuleKey, boolean>;
-      for (const key of MODULE_KEYS) {
-        modules[key] = Boolean(rawModules[key]);
-      }
-
-      // Snapshot affected state for atomic rollback on any failure
-      const prevDbSnapshot = {
-        tenants: serverDb.tenants,
-        hospitals: serverDb.hospitals,
-        branches: serverDb.branches,
-        departments: serverDb.departments,
-        roles: serverDb.roles,
-        users: serverDb.users,
-        memberships: serverDb.memberships,
-        numberingConfigs: serverDb.numberingConfigs,
-        auditEvents: serverDb.auditEvents,
-        auditSequence: serverDb.auditSequence,
-      };
-      const prevCredsSnapshot = { ...serverCreds };
-      const prevMetaSnapshot = {
-        ...serverMeta,
-        provisionedKeys: serverMeta.provisionedKeys ? { ...serverMeta.provisionedKeys } : undefined,
-      };
-
-      const genId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
-      const ts = new Date().toISOString();
-      const tenantId = genId('ten');
-      const hospitalId = genId('hosp');
-      const branchId = genId('br');
-      const resolvedOwnerEmail = isLinkingFounder ? getFounderEmail() : ownerEmail;
-      const founderRecord = isLinkingFounder
-        ? (serverDb.users || []).find((u) => u.id === FOUNDER_USER_ID && u.deletedAt === null)
-        : undefined;
-      if (isLinkingFounder && !founderRecord) {
-        res.status(409).json({
-          code: 'FOUNDER_MISSING',
-          message: 'Founder account record could not be verified on the server.',
-        });
-        return;
-      }
-      const ownerUserId = founderRecord ? founderRecord.id : existingOwner ? existingOwner.id : genId('usr');
-      const effectiveHospitalEmail = hospitalEmail || resolvedOwnerEmail;
-
-      try {
-        const tenant: Tenant = {
-          id: tenantId,
-          tenantId,
-          name: organizationName,
-          legalName,
-          edition,
-          subscriptionStatus,
-          primaryContactName: ownerName,
-          primaryContactEmail: resolvedOwnerEmail,
-          primaryContactMobile: ownerMobile,
-          modules,
-          createdAt: ts,
-          createdBy: liveActor!.id,
-          updatedAt: ts,
-          updatedBy: liveActor!.id,
-          version: 1,
-          deletedAt: null,
-        };
-
-        const hospital = {
-          id: hospitalId,
-          tenantId,
-          name: hospitalName,
-          code: hospitalCode,
-          registrationNumber,
-          gstin,
-          phone: hospitalPhone,
-          email: effectiveHospitalEmail,
-          address: {
-            line1: `${branchName} Campus`,
-            city,
-            state,
-            pinCode,
-          },
-          letterhead: {
-            headerTitle: hospitalName,
-            headerSubtitle: `${organizationName} · ${city}`,
-            registrationLine: `Reg. No: ${registrationNumber} | GSTIN: ${gstin}`,
-            footerLine: `${city}, ${state} - ${pinCode} | Ph: ${hospitalPhone}`,
-          },
-          createdAt: ts,
-          createdBy: liveActor!.id,
-          updatedAt: ts,
-          updatedBy: liveActor!.id,
-          version: 1,
-          deletedAt: null,
-        };
-
-        const branch = {
-          id: branchId,
-          tenantId,
-          hospitalId,
-          name: branchName,
-          code: branchCode,
-          phone: hospitalPhone,
-          email: effectiveHospitalEmail,
-          address: {
-            line1: `${branchName} Campus`,
-            city,
-            state,
-            pinCode,
-          },
-          isMain: true,
-          isActive: true,
-          createdAt: ts,
-          createdBy: liveActor!.id,
-          updatedAt: ts,
-          updatedBy: liveActor!.id,
-          version: 1,
-          deletedAt: null,
-        };
-
-        const department = {
-          id: genId('dept'),
-          tenantId,
-          hospitalId,
-          branchId,
-          name: 'General Medicine',
-          code: 'GM',
-          type: 'clinical' as const,
-          isActive: true,
-          createdAt: ts,
-          createdBy: liveActor!.id,
-          updatedAt: ts,
-          updatedBy: liveActor!.id,
-          version: 1,
-          deletedAt: null,
-        };
-
-        let ownerRoleId = '';
-        let adminRoleId = '';
-        const newRoles = Object.entries(ROLE_TEMPLATES)
-          .filter(([k]) => k !== 'super_admin')
-          .map(([key, tpl]) => {
-            const roleId = genId(`role-${key}`);
-            if (key === 'hospital_owner') ownerRoleId = roleId;
-            if (key === 'hospital_admin') adminRoleId = roleId;
-            return {
-              id: roleId,
-              tenantId,
-              code: tpl.code,
-              name: tpl.name,
-              description: tpl.description,
-              isSystem: true,
-              permissions: [...tpl.permissions],
-              createdAt: ts,
-              createdBy: liveActor!.id,
-              updatedAt: ts,
-              updatedBy: liveActor!.id,
-              version: 1,
-              deletedAt: null,
-            };
-          });
-
-        const nextUsers = [...(serverDb.users || [])];
-        let ownerRecordOut: HmsDatabase['users'][number];
-        if (founderRecord) {
-          ownerRecordOut = founderRecord;
-        } else if (existingOwner) {
-          const updatedOwner: HmsDatabase['users'][number] = {
-            ...existingOwner,
-            fullName: ownerName || existingOwner.fullName,
-            username: ownerUsername || existingOwner.username,
-            mobile: ownerMobile || existingOwner.mobile,
-            passwordDemo: '__SERVER_MANAGED__',
-            passwordResetRequired: requirePasswordChange,
-            lastPasswordResetAt: ts,
-            updatedAt: ts,
-            updatedBy: liveActor!.id,
-            version: (existingOwner.version || 1) + 1,
-          };
-          const idx = nextUsers.findIndex((u) => u.id === existingOwner.id);
-          nextUsers[idx] = updatedOwner;
-          ownerRecordOut = updatedOwner;
-        } else {
-          const newOwner: HmsDatabase['users'][number] = {
-            id: ownerUserId,
-            tenantId,
-            fullName: ownerName,
-            email: resolvedOwnerEmail,
-            username: ownerUsername,
-            mobile: ownerMobile,
-            passwordDemo: '__SERVER_MANAGED__',
-            designation: 'Hospital Owner',
-            isSuperAdmin: false,
-            isActive: true,
-            isDemoAccount: false,
-            passwordResetRequired: requirePasswordChange,
-            lastPasswordResetAt: ts,
-            createdAt: ts,
-            createdBy: liveActor!.id,
-            updatedAt: ts,
-            updatedBy: liveActor!.id,
-            version: 1,
-            deletedAt: null,
-          };
-          nextUsers.push(newOwner);
-          ownerRecordOut = newOwner;
-        }
-
-        const membership = {
-          id: genId('mem'),
-          tenantId,
-          userId: ownerUserId,
-          hospitalId,
-          branchId,
-          allowedBranchIds: [branchId],
-          roleIds: [ownerRoleId, adminRoleId].filter(Boolean),
-          isActive: true,
-          status: 'active' as const,
-          createdAt: ts,
-          createdBy: liveActor!.id,
-          updatedAt: ts,
-          updatedBy: liveActor!.id,
-          version: 1,
-          deletedAt: null,
-        };
-
-        const numTypes: { type: NumberingEntityType; prefix: string }[] = [
-          { type: 'uhid', prefix: branchCode },
-          { type: 'bill', prefix: `INV-${branchCode}` },
-          { type: 'receipt', prefix: `RCPT-${branchCode}` },
-          { type: 'lab_accession', prefix: `LAB-${branchCode}` },
-          { type: 'ipd', prefix: `IPD-${branchCode}` },
-        ];
-        const newNumberingConfigs = numTypes.map((nt) => ({
-          id: genId('num'),
-          tenantId,
-          hospitalId,
-          branchId,
-          entityType: nt.type,
-          prefix: nt.prefix,
-          financialYear: '2026-27',
-          padding: 5,
-          nextSequence: 1,
-          createdAt: ts,
-          createdBy: liveActor!.id,
-          updatedAt: ts,
-          updatedBy: liveActor!.id,
-          version: 1,
-          deletedAt: null,
-        }));
-
-        // Apply all changes cleanly using new array references (atomic swap)
-        serverDb.tenants = [...(serverDb.tenants || []), tenant];
-        serverDb.hospitals = [...(serverDb.hospitals || []), hospital];
-        serverDb.branches = [...(serverDb.branches || []), branch];
-        serverDb.departments = [...(serverDb.departments || []), department];
-        serverDb.roles = [...(serverDb.roles || []), ...newRoles];
-        serverDb.users = nextUsers;
-        serverDb.memberships = [...(serverDb.memberships || []), membership];
-        serverDb.numberingConfigs = [...(serverDb.numberingConfigs || []), ...newNumberingConfigs];
-
-        if (!isLinkingFounder) {
-          const { salt, hash } = hashPasswordScrypt(ownerPassword);
-          serverCreds[ownerUserId] = {
-            userId: ownerUserId,
-            email: resolvedOwnerEmail,
-            salt,
-            hash,
-            source: 'changed',
-            updatedAt: ts,
-          };
-          writeFileAtomic(CREDS_FILE, JSON.stringify(serverCreds, null, 2));
-        }
-
-        if (idempotencyKey) {
-          serverMeta.provisionedKeys = {
-            ...(serverMeta.provisionedKeys || {}),
-            [idempotencyKey]: { tenantId, hospitalId, branchId, ownerUserId, createdAt: ts },
-          };
-        }
-
-        appendServerAudit(
-          {
-            userId: liveActor!.id,
-            userName: liveActor!.fullName,
-            actorRole: 'Platform Super Admin',
-            tenantId: 'platform',
-            hospitalId: 'platform',
-          },
-          'create',
-          'platform_tenants',
-          tenantId,
-          `Onboarded tenant "${tenant.name}" (${tenant.edition}, hospital ${hospitalCode}, branch ${branchCode}, owner ${resolvedOwnerEmail})`
-        );
-
-        persistServerState(sourceClientId, null, true);
-
-        res.status(201).json({
-          ok: true,
-          deduplicated: false,
-          revision: serverMeta.revision,
-          updatedAt: serverMeta.updatedAt,
-          tenant,
-          hospital,
-          branch,
-          owner: {
-            id: ownerRecordOut.id,
-            fullName: ownerRecordOut.fullName,
-            email: ownerRecordOut.email,
-            username: ownerRecordOut.username,
-            requirePasswordChange: isLinkingFounder ? false : requirePasswordChange,
-            founderPasswordPreserved: isLinkingFounder,
-          },
-          db: filterDbForAllowedTenants(serverDb, null),
-        });
-      } catch (err) {
-        // Full rollback on any failure so zero partial tenant/owner records survive
-        serverDb.tenants = prevDbSnapshot.tenants;
-        serverDb.hospitals = prevDbSnapshot.hospitals;
-        serverDb.branches = prevDbSnapshot.branches;
-        serverDb.departments = prevDbSnapshot.departments;
-        serverDb.roles = prevDbSnapshot.roles;
-        serverDb.users = prevDbSnapshot.users;
-        serverDb.memberships = prevDbSnapshot.memberships;
-        serverDb.numberingConfigs = prevDbSnapshot.numberingConfigs;
-        serverDb.auditEvents = prevDbSnapshot.auditEvents;
-        serverDb.auditSequence = prevDbSnapshot.auditSequence;
-        serverCreds = prevCredsSnapshot;
-        serverMeta = prevMetaSnapshot;
-        pendingPgDirty.delete('db');
-        pendingPgDirty.delete('creds');
-        pendingPgDirty.delete('meta');
-        if (!isLinkingFounder) {
-          try {
-            writeFileAtomic(CREDS_FILE, JSON.stringify(prevCredsSnapshot, null, 2));
-          } catch {
-            // ignore rollback disk restore error
-          }
-        }
-        console.error('[taqvion] tenant provision rollback:', err);
-        res.status(500).json({
-          code: 'PROVISION_FAILED',
-          message: err instanceof Error ? err.message : 'Tenant provisioning failed and all changes were rolled back.',
-        });
-      }
     });
 
     app.get('/api/v1/backups/status', (req, res) => {
@@ -7644,6 +7039,159 @@ export async function createApiApp(): Promise<express.Express> {
       });
     });
 
+    // Patient-safe released laboratory reports endpoints (strict tenant, hospital, self/guardian & released-only gates)
+    const buildServerHospitalMeta = (tenantId: string, hospitalId: string) => {
+      const hosp = (serverDb.hospitals || []).find(
+        (h) => h.id === hospitalId && h.tenantId === tenantId && h.deletedAt === null
+      );
+      if (!hosp) return undefined;
+      const addr = hosp.address
+        ? [hosp.address.line1, hosp.address.line2, hosp.address.city, hosp.address.state, hosp.address.pinCode]
+            .filter(Boolean)
+            .join(', ')
+        : undefined;
+      return {
+        hospitalName: hosp.name,
+        phone: hosp.phone,
+        email: hosp.email,
+        address: addr,
+        letterhead: hosp.letterhead,
+      };
+    };
+
+    const resolveAllowedPatientFamily = (claims: AuthClaims) => {
+      const tid = claims.tenantId;
+      const selfPatient = claims.patientId
+        ? (serverDb.patients || []).find(
+            (p) => p.id === claims.patientId && p.tenantId === tid && p.deletedAt === null && !p.mergedIntoPatientId
+          )
+        : undefined;
+      const user = !selfPatient
+        ? (serverDb.users || []).find((u) => u.id === claims.sub && u.tenantId === tid && u.deletedAt === null)
+        : undefined;
+      const mob10 = normalizeIndianMobile(selfPatient?.mobile || claims.patientMobile || user?.mobile || '').mobile10;
+      const primary =
+        selfPatient ??
+        (mob10
+          ? (serverDb.patients || []).find(
+              (p) =>
+                p.tenantId === tid &&
+                p.deletedAt === null &&
+                !p.mergedIntoPatientId &&
+                normalizeIndianMobile(p.mobile || '').mobile10 === mob10
+            )
+          : undefined);
+      if (!primary) return { primary: undefined, family: [] };
+      const primaryMob10 = normalizeIndianMobile(primary.mobile || '').mobile10;
+      const family = (serverDb.patients || []).filter(
+        (p) =>
+          p.tenantId === tid &&
+          p.deletedAt === null &&
+          !p.mergedIntoPatientId &&
+          (p.id === primary.id || (Boolean(primaryMob10) && normalizeIndianMobile(p.mobile || '').mobile10 === primaryMob10))
+      );
+      return { primary, family };
+    };
+
+    const isMinorConsentBlockedServer = (tenantId: string, patient: { id: string; ageYears: number; guardianName?: string }) => {
+      if (patient.ageYears >= 18) return false;
+      const hasGuardian = Boolean(patient.guardianName?.trim());
+      const hasActiveConsent = (serverDb.consents || []).some(
+        (c) =>
+          c.tenantId === tenantId &&
+          c.patientId === patient.id &&
+          (c.consentType === 'treatment' || c.consentType === 'data_sharing') &&
+          c.status === 'active' &&
+          c.deletedAt === null
+      );
+      return !hasGuardian || !hasActiveConsent;
+    };
+
+    app.get('/api/v1/patient/lab-reports', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const requestedPatientId = String(req.query.patientId || '').trim() || undefined;
+      const requestedHospitalId = String(req.query.hospitalId || '').trim() || undefined;
+
+      const { primary, family } = resolveAllowedPatientFamily(claims);
+      if (!primary) {
+        res.status(404).json({ code: 'PATIENT_NOT_FOUND', message: 'No linked patient profile found.' });
+        return;
+      }
+      const activePatient = requestedPatientId ? family.find((p) => p.id === requestedPatientId) : primary;
+      if (!activePatient) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'You are not authorized to view reports for this patient.' });
+        return;
+      }
+      if (requestedHospitalId && activePatient.hospitalId && requestedHospitalId !== activePatient.hospitalId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'You are not authorized to view reports for this hospital.' });
+        return;
+      }
+      const guardianConsentBlocked = isMinorConsentBlockedServer(claims.tenantId, activePatient);
+      const reports = guardianConsentBlocked
+        ? []
+        : (serverDb.labReportVersions || [])
+            .filter(
+              (r) =>
+                r.tenantId === claims.tenantId &&
+                (!activePatient.hospitalId || !r.hospitalId || r.hospitalId === activePatient.hospitalId) &&
+                r.patientId === activePatient.id &&
+                String(r.status || '').toLowerCase() === 'released' &&
+                r.deletedAt === null
+            )
+            .sort((a, b) => (b.releasedAt || b.createdAt).localeCompare(a.releasedAt || a.createdAt));
+
+      res.json({
+        ok: true,
+        patientId: activePatient.id,
+        hospitalId: activePatient.hospitalId,
+        guardianConsentBlocked,
+        count: reports.length,
+        reports,
+        hospitalMeta: buildServerHospitalMeta(claims.tenantId, activePatient.hospitalId),
+      });
+    });
+
+    app.get('/api/v1/patient/lab-reports/:reportId', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const reportId = String(req.params.reportId || '').trim();
+      const report = (serverDb.labReportVersions || []).find(
+        (r) => r.id === reportId && r.deletedAt === null
+      );
+      if (!report) {
+        res.status(404).json({ code: 'REPORT_NOT_FOUND', message: 'Lab report not found.' });
+        return;
+      }
+      if (report.tenantId !== claims.tenantId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'You are not authorized to access this report.' });
+        return;
+      }
+      if (String(report.status || '').toLowerCase() !== 'released') {
+        res.status(403).json({ code: 'UNRELEASED_REPORT', message: 'This report has not been released yet.' });
+        return;
+      }
+      const { family } = resolveAllowedPatientFamily(claims);
+      const pat = family.find((p) => p.id === report.patientId);
+      if (!pat) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'You are not authorized to access another patient report.' });
+        return;
+      }
+      if (pat.hospitalId && report.hospitalId && report.hospitalId !== pat.hospitalId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Cross-hospital report access denied.' });
+        return;
+      }
+      if (isMinorConsentBlockedServer(claims.tenantId, pat)) {
+        res.status(403).json({ code: 'GUARDIAN_CONSENT_REQUIRED', message: 'Active guardian consent is required for minor reports.' });
+        return;
+      }
+      res.json({
+        ok: true,
+        report,
+        hospitalMeta: buildServerHospitalMeta(claims.tenantId, report.hospitalId),
+      });
+    });
+
     // Narrow patient-portal booking endpoint (keeps /api/v1/state/sync strictly blocked for patients)
     app.post('/api/v1/patient/teleconsultations/book', (req, res) => {
       const claims = requireAuth(req, res);
@@ -7927,501 +7475,6 @@ export async function createApiApp(): Promise<express.Express> {
         `Patient booked teleconsultation ${tc.roomCode} with ${sch.doctorName} (${scheduledDate} ${slotTime})`
       );
       res.status(201).json({ ok: true, teleconsult: tc, appointment: appt });
-    });
-
-    // --- Narrow Patient Portal Feedback Endpoints (reuses serverDb.grievanceTickets; keeps /api/v1/state/sync strictly blocked for patients) ---
-    const ALLOWED_FEEDBACK_CATEGORIES = new Set([
-      'Billing',
-      'Clinical Care',
-      'Waiting Time',
-      'Housekeeping',
-      'Staff Behaviour',
-      'Food/Dietary',
-      'Other',
-    ]);
-    const TICKET_NUMBER_RE = /^[A-Z]{2,8}-[A-Z0-9]{2,12}\/\d{4}-\d{2}\/\d{3,8}$/;
-    const SAFE_TICKET_ID_RE = /^[a-zA-Z0-9_-]{4,80}$/;
-
-    const getAuthorizedPortalPatients = (claims: AuthClaims) => {
-      if (!claims.isPatientPortal || !claims.patientId || !claims.tenantId) {
-        return { ok: false as const, status: 403, message: 'Patient portal session required.' };
-      }
-      const selfPat = (serverDb.patients || []).find(
-        (p) => p.id === claims.patientId && p.tenantId === claims.tenantId && p.deletedAt === null && !p.mergedIntoPatientId
-      );
-      if (!selfPat) {
-        return { ok: false as const, status: 403, message: 'Authenticated patient profile not found.' };
-      }
-      const selfMob10 = normalizeIndianMobile(selfPat.mobile || claims.patientMobile || '').mobile10;
-      const allowedPatients = (serverDb.patients || []).filter(
-        (p) =>
-          p.tenantId === claims.tenantId &&
-          p.deletedAt === null &&
-          !p.mergedIntoPatientId &&
-          (p.id === selfPat.id ||
-            (Boolean(selfMob10) && normalizeIndianMobile(p.mobile || '').mobile10 === selfMob10))
-      );
-      const allowedPatientIds = new Set(allowedPatients.map((p) => p.id));
-      return { ok: true as const, selfPat, allowedPatients, allowedPatientIds };
-    };
-
-    const pickHospitalGrievanceOwner = (tenantId: string, hospitalId: string, branchId: string) => {
-      const rolesById = new Map(
-        (serverDb.roles || [])
-          .filter((r) => r.tenantId === tenantId && r.deletedAt === null)
-          .map((r) => [r.id, r.code])
-      );
-      const candidates = (serverDb.memberships || [])
-        .filter(
-          (m) =>
-            m.tenantId === tenantId &&
-            m.hospitalId === hospitalId &&
-            m.deletedAt === null &&
-            m.isActive &&
-            m.status !== 'revoked' &&
-            m.status !== 'inactive'
-        )
-        .map((m) => {
-          const user = (serverDb.users || []).find(
-            (u) => u.id === m.userId && u.tenantId === tenantId && !u.isSuperAdmin && u.isActive && u.deletedAt === null
-          );
-          if (!user) return null;
-          const codes = (m.roleIds || []).map((rid) => rolesById.get(rid) || '');
-          let rank = 99;
-          if (codes.includes('hospital_admin')) rank = 1;
-          else if (codes.includes('hospital_owner')) rank = 2;
-          else if (codes.includes('quality_manager')) rank = 3;
-          else if (codes.includes('branch_manager')) rank = 4;
-          else if (codes.every((c) => c === 'patient_portal')) return null;
-          const branchBonus = m.branchId === branchId ? 0 : 10;
-          return { id: user.id, fullName: user.fullName, score: rank + branchBonus };
-        })
-        .filter((x): x is { id: string; fullName: string; score: number } => Boolean(x))
-        .sort((a, b) => a.score - b.score);
-      if (candidates.length > 0) {
-        return { id: candidates[0].id, fullName: candidates[0].fullName };
-      }
-      const fallbackUser = (serverDb.users || []).find(
-        (u) => u.tenantId === tenantId && !u.isSuperAdmin && u.isActive && u.deletedAt === null
-      );
-      return { id: fallbackUser?.id || `hospital-admin-${hospitalId}`, fullName: fallbackUser?.fullName || 'Hospital Admin' };
-    };
-
-    const allocateServerGrievanceNumber = (
-      tenantId: string,
-      hospitalId: string,
-      branchId: string,
-      actorId: string,
-      preferredTicketNumber?: string
-    ): string => {
-      serverDb.numberingConfigs = serverDb.numberingConfigs || [];
-      let cfg = serverDb.numberingConfigs.find(
-        (c) =>
-          c.tenantId === tenantId &&
-          c.branchId === branchId &&
-          c.entityType === 'grievance' &&
-          c.deletedAt === null
-      );
-      const ts = new Date().toISOString();
-      if (!cfg) {
-        const branch = (serverDb.branches || []).find(
-          (b) => b.id === branchId && b.tenantId === tenantId && b.deletedAt === null
-        );
-        const branchCode = (branch?.code || 'HOSP').toUpperCase();
-        cfg = {
-          id: `num-${crypto.randomBytes(6).toString('hex')}`,
-          tenantId,
-          hospitalId,
-          branchId,
-          entityType: 'grievance',
-          prefix: `GRV-${branchCode}`,
-          financialYear: '2026-27',
-          padding: 5,
-          nextSequence: 1,
-          createdAt: ts,
-          createdBy: actorId,
-          updatedAt: ts,
-          updatedBy: actorId,
-          version: 1,
-          deletedAt: null,
-        };
-        serverDb.numberingConfigs.push(cfg);
-      }
-      if (preferredTicketNumber && TICKET_NUMBER_RE.test(preferredTicketNumber)) {
-        const seqMatch = preferredTicketNumber.match(/\/(\d+)$/);
-        if (seqMatch) {
-          const parsedSeq = Number(seqMatch[1]);
-          if (Number.isFinite(parsedSeq) && parsedSeq >= cfg.nextSequence) {
-            cfg.nextSequence = parsedSeq + 1;
-            cfg.version = (cfg.version || 1) + 1;
-            cfg.updatedAt = ts;
-            cfg.updatedBy = actorId;
-          }
-        }
-        return preferredTicketNumber;
-      }
-      // Guarantee we never reuse a ticket number already present in serverDb.grievanceTickets
-      const usedNumbers = new Set(
-        (serverDb.grievanceTickets || [])
-          .filter((t) => t.tenantId === tenantId)
-          .map((t) => String(t.ticketNumber || '').trim().toUpperCase())
-      );
-      let candidate = '';
-      for (let attempt = 0; attempt < 500; attempt++) {
-        const seq = cfg.nextSequence;
-        cfg.nextSequence += 1;
-        const padded = String(seq).padStart(cfg.padding || 5, '0');
-        const nextNum = `${cfg.prefix}/${cfg.financialYear}/${padded}`;
-        if (!usedNumbers.has(nextNum.toUpperCase())) {
-          candidate = nextNum;
-          break;
-        }
-      }
-      if (!candidate) {
-        candidate = `${cfg.prefix}/${cfg.financialYear}/${String(Date.now()).slice(-5)}`;
-      }
-      cfg.version = (cfg.version || 1) + 1;
-      cfg.updatedAt = ts;
-      cfg.updatedBy = actorId;
-      return candidate;
-    };
-
-    const listPortalTicketsForSet = (tenantId: string, allowedPatientIds: Set<string>, filterPatientId?: string) =>
-      (serverDb.grievanceTickets || [])
-        .filter(
-          (g) =>
-            g.tenantId === tenantId &&
-            g.deletedAt === null &&
-            Boolean(g.patientId) &&
-            allowedPatientIds.has(g.patientId!) &&
-            (!filterPatientId || g.patientId === filterPatientId)
-        )
-        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
-
-    app.get('/api/v1/patient-portal/feedback', (req, res) => {
-      const claims = requireAuth(req, res);
-      if (!claims) return;
-      const ctx = getAuthorizedPortalPatients(claims);
-      if (!ctx.ok) {
-        res.status(ctx.status).json({ code: 'FORBIDDEN', message: ctx.message });
-        return;
-      }
-      const requestedPatientId = String(req.query?.patientId || '').trim();
-      if (requestedPatientId && !ctx.allowedPatientIds.has(requestedPatientId)) {
-        res.status(403).json({ code: 'FORBIDDEN', message: 'You can only view feedback for your own linked profiles.' });
-        return;
-      }
-      const tickets = listPortalTicketsForSet(claims.tenantId, ctx.allowedPatientIds, requestedPatientId || undefined);
-      res.json({ ok: true, tickets });
-    });
-
-    app.post('/api/v1/patient-portal/feedback', (req, res) => {
-      const claims = requireAuth(req, res);
-      if (!claims) return;
-      const ctx = getAuthorizedPortalPatients(claims);
-      if (!ctx.ok) {
-        res.status(ctx.status).json({ code: 'FORBIDDEN', message: ctx.message });
-        return;
-      }
-      const patientId = String(req.body?.patientId || ctx.selfPat.id).trim();
-      const targetPat = ctx.allowedPatients.find((p) => p.id === patientId);
-      if (!targetPat) {
-        res.status(403).json({ code: 'FORBIDDEN', message: 'You can only submit feedback for your own linked profiles.' });
-        return;
-      }
-      const rawSubject = String(req.body?.subject || '').trim().slice(0, 200);
-      const rawComments = String(req.body?.comments ?? req.body?.description ?? '').trim().slice(0, 2000);
-      if (!rawSubject || !rawComments) {
-        res.status(400).json({ code: 'INVALID_FEEDBACK', message: 'Feedback subject and comments are required.' });
-        return;
-      }
-      const rawCategory = String(req.body?.category || 'Other').trim();
-      const category = (ALLOWED_FEEDBACK_CATEGORIES.has(rawCategory) ? rawCategory : 'Other') as
-        | 'Billing'
-        | 'Clinical Care'
-        | 'Waiting Time'
-        | 'Housekeeping'
-        | 'Staff Behaviour'
-        | 'Food/Dietary'
-        | 'Other';
-      const numericRating = Number(req.body?.rating);
-      const patientRating = Number.isFinite(numericRating)
-        ? Math.min(5, Math.max(1, Math.round(numericRating)))
-        : 5;
-
-      const requestedId = String(req.body?.id || '').trim();
-      const safeId = requestedId && SAFE_TICKET_ID_RE.test(requestedId) ? requestedId : undefined;
-      const requestedTicketNumber = String(req.body?.ticketNumber || '').trim().toUpperCase();
-      const validRequestedNumber =
-        requestedTicketNumber && TICKET_NUMBER_RE.test(requestedTicketNumber) ? requestedTicketNumber : undefined;
-
-      serverDb.grievanceTickets = serverDb.grievanceTickets || [];
-      const existing = serverDb.grievanceTickets.find(
-        (t) =>
-          t.deletedAt === null &&
-          ((safeId && t.id === safeId) ||
-            (validRequestedNumber && String(t.ticketNumber || '').trim().toUpperCase() === validRequestedNumber))
-      );
-      if (existing) {
-        if (existing.tenantId === claims.tenantId && existing.patientId && ctx.allowedPatientIds.has(existing.patientId)) {
-          res.status(200).json({ ok: true, ticket: existing, deduplicated: true });
-          return;
-        }
-        res.status(409).json({ code: 'TICKET_CONFLICT', message: 'Ticket identifier is already in use.' });
-        return;
-      }
-
-      const rawCreatedAt = String(req.body?.createdAt || '').trim();
-      const parsedCreated = rawCreatedAt ? Date.parse(rawCreatedAt) : NaN;
-      const ts = !Number.isNaN(parsedCreated) && parsedCreated <= Date.now() + 300_000
-        ? new Date(parsedCreated).toISOString()
-        : new Date().toISOString();
-      const ticketNumber = allocateServerGrievanceNumber(
-        targetPat.tenantId,
-        targetPat.hospitalId,
-        targetPat.branchId,
-        claims.sub,
-        validRequestedNumber
-      );
-      const owner = pickHospitalGrievanceOwner(targetPat.tenantId, targetPat.hospitalId, targetPat.branchId);
-      const slaHours = 48;
-      const tkt: NonNullable<typeof serverDb.grievanceTickets>[number] = {
-        id: safeId || `grv-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`,
-        tenantId: targetPat.tenantId,
-        hospitalId: targetPat.hospitalId,
-        branchId: targetPat.branchId,
-        ticketNumber,
-        patientId: targetPat.id,
-        complainantName: targetPat.fullName,
-        mobile: targetPat.mobile || '',
-        category,
-        severity: 'low',
-        subject: rawSubject,
-        description: rawComments,
-        ownerId: owner.id,
-        ownerName: owner.fullName,
-        status: 'open',
-        slaHours,
-        slaDeadlineAt: new Date(Date.parse(ts) + slaHours * 3600000).toISOString(),
-        escalationLevel: 0,
-        patientAcknowledged: false,
-        patientRating,
-        patientFeedbackComment: rawComments,
-        createdAt: ts,
-        createdBy: claims.sub,
-        updatedAt: ts,
-        updatedBy: claims.sub,
-        version: 1,
-        deletedAt: null,
-      };
-      serverDb.grievanceTickets.unshift(tkt);
-      appendServerAudit(
-        {
-          userId: claims.sub,
-          userName: targetPat.fullName,
-          actorRole: 'patient',
-          tenantId: targetPat.tenantId,
-          hospitalId: targetPat.hospitalId,
-          branchId: targetPat.branchId,
-        },
-        'create',
-        'grievance',
-        tkt.id,
-        `Patient submitted feedback ${tkt.ticketNumber} (${tkt.category}, ${patientRating}/5)`
-      );
-      persistServerState('patient-feedback-create', new Set([targetPat.tenantId]), false);
-      res.status(201).json({ ok: true, ticket: tkt, deduplicated: false });
-    });
-
-    app.post('/api/v1/patient-portal/feedback/reconcile', (req, res) => {
-      const claims = requireAuth(req, res);
-      if (!claims) return;
-      const ctx = getAuthorizedPortalPatients(claims);
-      if (!ctx.ok) {
-        res.status(ctx.status).json({ code: 'FORBIDDEN', message: ctx.message });
-        return;
-      }
-      const incomingRaw = Array.isArray(req.body?.tickets) ? req.body.tickets.slice(0, 50) : [];
-      serverDb.grievanceTickets = serverDb.grievanceTickets || [];
-      let migratedCount = 0;
-      let skippedCount = 0;
-      const nowIso = new Date().toISOString();
-
-      for (const item of incomingRaw) {
-        if (!item || typeof item !== 'object') {
-          skippedCount += 1;
-          continue;
-        }
-        const rec = item as Record<string, unknown>;
-        const recPatientId = String(rec.patientId || '').trim();
-        const targetPat = ctx.allowedPatients.find((p) => p.id === recPatientId);
-        if (!targetPat) {
-          skippedCount += 1;
-          continue;
-        }
-        const rawSubject = String(rec.subject || '').trim().slice(0, 200);
-        const rawComments = String(rec.description ?? rec.patientFeedbackComment ?? rec.comments ?? '').trim().slice(0, 2000);
-        if (!rawSubject || !rawComments) {
-          skippedCount += 1;
-          continue;
-        }
-        const rawId = String(rec.id || '').trim();
-        const safeId = rawId && SAFE_TICKET_ID_RE.test(rawId) ? rawId : undefined;
-        const rawTicketNo = String(rec.ticketNumber || '').trim().toUpperCase();
-        const validTicketNo = rawTicketNo && TICKET_NUMBER_RE.test(rawTicketNo) ? rawTicketNo : undefined;
-        if (!validTicketNo && !safeId) {
-          skippedCount += 1;
-          continue;
-        }
-        // Strictly deduplicate across all non-deleted & existing server tickets
-        const alreadyExists = serverDb.grievanceTickets.some(
-          (t) =>
-            (safeId && t.id === safeId) ||
-            (validTicketNo && String(t.ticketNumber || '').trim().toUpperCase() === validTicketNo)
-        );
-        if (alreadyExists) {
-          skippedCount += 1;
-          continue;
-        }
-        const rawCat = String(rec.category || 'Other').trim();
-        const category = (ALLOWED_FEEDBACK_CATEGORIES.has(rawCat) ? rawCat : 'Other') as
-          | 'Billing'
-          | 'Clinical Care'
-          | 'Waiting Time'
-          | 'Housekeeping'
-          | 'Staff Behaviour'
-          | 'Food/Dietary'
-          | 'Other';
-        const numericRating = Number(rec.patientRating ?? rec.rating);
-        const patientRating = Number.isFinite(numericRating)
-          ? Math.min(5, Math.max(1, Math.round(numericRating)))
-          : 5;
-        const rawCreated = String(rec.createdAt || '').trim();
-        const parsedCreated = rawCreated ? Date.parse(rawCreated) : NaN;
-        const createdAt = !Number.isNaN(parsedCreated) && parsedCreated <= Date.now() + 300_000
-          ? new Date(parsedCreated).toISOString()
-          : nowIso;
-        const ticketNumber = allocateServerGrievanceNumber(
-          targetPat.tenantId,
-          targetPat.hospitalId,
-          targetPat.branchId,
-          claims.sub,
-          validTicketNo
-        );
-        const owner = pickHospitalGrievanceOwner(targetPat.tenantId, targetPat.hospitalId, targetPat.branchId);
-        const slaHours = 48;
-        const tkt: NonNullable<typeof serverDb.grievanceTickets>[number] = {
-          id: safeId || `grv-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`,
-          tenantId: targetPat.tenantId,
-          hospitalId: targetPat.hospitalId,
-          branchId: targetPat.branchId,
-          ticketNumber,
-          patientId: targetPat.id,
-          complainantName: targetPat.fullName,
-          mobile: targetPat.mobile || '',
-          category,
-          severity: 'low',
-          subject: rawSubject,
-          description: rawComments,
-          ownerId: owner.id,
-          ownerName: owner.fullName,
-          status: 'open',
-          slaHours,
-          slaDeadlineAt: new Date(Date.parse(createdAt) + slaHours * 3600000).toISOString(),
-          escalationLevel: 0,
-          patientAcknowledged: false,
-          patientRating,
-          patientFeedbackComment: rawComments,
-          createdAt,
-          createdBy: claims.sub,
-          updatedAt: nowIso,
-          updatedBy: claims.sub,
-          version: 1,
-          deletedAt: null,
-        };
-        serverDb.grievanceTickets.unshift(tkt);
-        appendServerAudit(
-          {
-            userId: claims.sub,
-            userName: targetPat.fullName,
-            actorRole: 'patient',
-            tenantId: targetPat.tenantId,
-            hospitalId: targetPat.hospitalId,
-            branchId: targetPat.branchId,
-          },
-          'create',
-          'grievance',
-          tkt.id,
-          `Reconciled local-only patient feedback ${tkt.ticketNumber} into central grievance desk`
-        );
-        migratedCount += 1;
-      }
-
-      if (migratedCount > 0) {
-        persistServerState('patient-feedback-reconcile', new Set([claims.tenantId]), false);
-      }
-      const tickets = listPortalTicketsForSet(claims.tenantId, ctx.allowedPatientIds);
-      res.json({ ok: true, migratedCount, skippedCount, tickets });
-    });
-
-    app.post('/api/v1/patient-portal/feedback/:ticketId/acknowledge', (req, res) => {
-      const claims = requireAuth(req, res);
-      if (!claims) return;
-      const ctx = getAuthorizedPortalPatients(claims);
-      if (!ctx.ok) {
-        res.status(ctx.status).json({ code: 'FORBIDDEN', message: ctx.message });
-        return;
-      }
-      const ticketId = String(req.params.ticketId || '').trim();
-      const ticket = (serverDb.grievanceTickets || []).find(
-        (t) => t.id === ticketId && t.tenantId === claims.tenantId && t.deletedAt === null
-      );
-      if (!ticket) {
-        res.status(404).json({ code: 'NOT_FOUND', message: 'Feedback ticket not found.' });
-        return;
-      }
-      if (!ticket.patientId || !ctx.allowedPatientIds.has(ticket.patientId)) {
-        res.status(403).json({ code: 'FORBIDDEN', message: 'You can only acknowledge your own feedback tickets.' });
-        return;
-      }
-      if (ticket.status !== 'resolved') {
-        res.status(409).json({
-          code: 'INVALID_STATUS',
-          message: 'Only resolved feedback tickets can be acknowledged.',
-        });
-        return;
-      }
-      const ts = new Date().toISOString();
-      const rawRating = Number(req.body?.rating);
-      if (Number.isFinite(rawRating)) {
-        ticket.patientRating = Math.min(5, Math.max(1, Math.round(rawRating)));
-      }
-      const rawComment = typeof req.body?.comment === 'string' ? req.body.comment.trim().slice(0, 1000) : '';
-      if (rawComment) {
-        ticket.patientFeedbackComment = rawComment;
-      }
-      ticket.status = 'acknowledged';
-      ticket.patientAcknowledged = true;
-      ticket.patientAcknowledgedAt = ts;
-      ticket.updatedAt = ts;
-      ticket.updatedBy = claims.sub;
-      ticket.version = (ticket.version || 1) + 1;
-      appendServerAudit(
-        {
-          userId: claims.sub,
-          userName: ticket.complainantName,
-          actorRole: 'patient',
-          tenantId: ticket.tenantId,
-          hospitalId: ticket.hospitalId,
-          branchId: ticket.branchId,
-        },
-        'update',
-        'grievance',
-        ticket.id,
-        `Patient acknowledged resolution of ${ticket.ticketNumber}`
-      );
-      persistServerState('patient-feedback-ack', new Set([ticket.tenantId]), false);
-      res.json({ ok: true, ticket });
     });
 
     app.post('/api/v1/integrations/google/create-meet', async (req, res) => {
@@ -11446,6 +10499,422 @@ export async function createApiApp(): Promise<express.Express> {
         `${decision === 'verify' ? 'Verified' : 'Rejected'} manual payment ${sub.utrReference} for bill ${sub.billNumber}`
       );
       res.json({ ok: true, submission: sub });
+    });
+
+    // =========================================================================
+    // Assistive AI Assistant (Server-Side Gemini + Honest Health + Explicit Demo)
+    // =========================================================================
+    const ALLOWED_AI_PANELS = new Set<AiPanelContext>([
+      'reception',
+      'doctor',
+      'lab',
+      'pharmacy',
+      'billing',
+      'owner',
+      'general',
+    ]);
+
+    app.get('/api/v1/ai/health', async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (claims.isPatientPortal) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Staff session required for Assistive AI health check.' });
+        return;
+      }
+      const hospitalId = String(req.query.hospitalId || claims.hospitalId || '').trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Access denied to this hospital.' });
+        return;
+      }
+      const roles = resolvePaymentActorRoles(claims, access.tenantId);
+      if (!isStaffAuthorizedForAi(roles)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Your role does not have access to the Assistive AI Workbench.' });
+        return;
+      }
+      const liveVerify = req.query.verify === '1' || req.query.verify === 'true';
+      const health = await checkGeminiHealth({ liveVerify });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...health, hospitalId });
+    });
+
+    app.post('/api/v1/ai/chat', async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (claims.isPatientPortal) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Staff session required for Assistive AI.' });
+        return;
+      }
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Access denied to this hospital tenant.' });
+        return;
+      }
+      const roles = resolvePaymentActorRoles(claims, access.tenantId);
+      const rawPanel = String(req.body?.panelContext || 'general').trim().toLowerCase() as AiPanelContext;
+      const panelContext: AiPanelContext = ALLOWED_AI_PANELS.has(rawPanel) ? rawPanel : 'general';
+
+      if (!isAuthorizedForAiPanel(roles, panelContext)) {
+        appendServerAudit(
+          { userId: claims.sub, userName: getActorName(claims), actorRole: roles[0] || 'unknown', tenantId: access.tenantId, hospitalId },
+          'access_denied',
+          'ai_assistant',
+          hospitalId,
+          `Denied AI chat access for panel=${panelContext}`
+        );
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: `Your role is not authorized to use AI context "${panelContext}".`,
+        });
+        return;
+      }
+
+      const mode = req.body?.mode === 'demo' ? 'demo' : 'live';
+      const message = String(req.body?.message || '');
+      const history = Array.isArray(req.body?.history) ? req.body.history : [];
+      const contextSummary =
+        req.body?.contextSummary && typeof req.body.contextSummary === 'object'
+          ? (req.body.contextSummary as Record<string, unknown>)
+          : undefined;
+
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.tenantId === access.tenantId);
+
+      // Attach server-verified aggregate KPIs for owner panel (ZERO PHI)
+      let enrichedContext = contextSummary;
+      if (panelContext === 'owner') {
+        const tenantBills = (serverDb.billingDocuments || []).filter(
+          (b) => b.tenantId === access.tenantId && b.hospitalId === hospitalId && b.deletedAt === null && b.status !== 'cancelled_by_credit_note'
+        );
+        const tenantBeds = (serverDb.beds || []).filter(
+          (b) => b.tenantId === access.tenantId && b.hospitalId === hospitalId && b.deletedAt === null && b.status !== 'maintenance' && b.status !== 'blocked'
+        );
+        const occupiedBeds = tenantBeds.filter((b) => b.status === 'occupied').length;
+        const tenantApts = (serverDb.appointments || []).filter(
+          (a) => a.tenantId === access.tenantId && a.hospitalId === hospitalId && a.deletedAt === null
+        );
+        const billedPaise = tenantBills.reduce((s, b) => s + (b.netPayablePaise || 0), 0);
+        const paidPaise = tenantBills.reduce((s, b) => s + (b.paidPaise || 0), 0);
+        enrichedContext = {
+          ...(contextSummary || {}),
+          totalBilledINR: Math.round(billedPaise / 100),
+          totalCollectedINR: Math.round(paidPaise / 100),
+          collectionRatioPercent: billedPaise > 0 ? Math.round((paidPaise / billedPaise) * 100) : 0,
+          activeOperationalBeds: tenantBeds.length,
+          occupiedBeds,
+          occupancyPercent: tenantBeds.length > 0 ? Math.round((occupiedBeds / tenantBeds.length) * 100) : 0,
+          appointmentsCount: tenantApts.length,
+          phiIncluded: false,
+        };
+      }
+
+      try {
+        const out = await runAiChat({
+          panelContext,
+          message,
+          mode,
+          history,
+          contextSummary: enrichedContext,
+          hospitalName: hosp?.name,
+          roleCode: roles[0],
+        });
+
+        appendServerAudit(
+          { userId: claims.sub, userName: getActorName(claims), actorRole: roles[0] || 'staff', tenantId: access.tenantId, hospitalId },
+          'create',
+          'ai_assistant',
+          hospitalId,
+          `AI chat (${panelContext}, mode=${out.isDemoFallback ? 'demo' : 'live'}, model=${out.model}, promptLen=${message.trim().length}, topic="${redactPhiForAudit(message).slice(0, 48)}")`
+        );
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(out);
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : 'AI request failed.';
+        const status = rawMsg.startsWith('INVALID_MESSAGE:')
+          ? 400
+          : rawMsg.startsWith('GEMINI_NOT_CONFIGURED:')
+            ? 503
+            : 502;
+        const code = rawMsg.startsWith('INVALID_MESSAGE:')
+          ? 'INVALID_MESSAGE'
+          : rawMsg.startsWith('GEMINI_NOT_CONFIGURED:')
+            ? 'GEMINI_NOT_CONFIGURED'
+            : 'GEMINI_UNAVAILABLE';
+        const messageClean = rawMsg.replace(/^[A-Z_]+:\s*/, '');
+        res.status(status).json({
+          ok: false,
+          code,
+          status: code === 'GEMINI_NOT_CONFIGURED' ? 'DEMO MODE' : 'AI UNAVAILABLE',
+          message: messageClean,
+        });
+      }
+    });
+
+    app.post('/api/v1/ai/draft', async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (claims.isPatientPortal) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Staff session required.' });
+        return;
+      }
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Access denied to this hospital tenant.' });
+        return;
+      }
+      const roles = resolvePaymentActorRoles(claims, access.tenantId);
+      const feature = String(req.body?.feature || 'general').trim();
+      const panelMap: Record<string, AiPanelContext> = {
+        visit_note_draft: 'doctor',
+        chart_summary: 'doctor',
+        billing_anomaly: 'billing',
+        no_show_risk: 'reception',
+        owner_kpi_qa: 'owner',
+      };
+      const panelContext = panelMap[feature] || 'general';
+      if (!isAuthorizedForAiPanel(roles, panelContext)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: `Role not authorized for AI draft feature "${feature}".` });
+        return;
+      }
+
+      const mode = req.body?.mode === 'demo' ? 'demo' : 'live';
+      const prompt = String(req.body?.prompt || '').trim();
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.tenantId === access.tenantId);
+
+      try {
+        const out = await runAiChat({
+          panelContext,
+          message: prompt,
+          mode,
+          contextSummary:
+            req.body?.contextSummary && typeof req.body.contextSummary === 'object'
+              ? (req.body.contextSummary as Record<string, unknown>)
+              : undefined,
+          hospitalName: hosp?.name,
+          roleCode: roles[0],
+        });
+        appendServerAudit(
+          { userId: claims.sub, userName: getActorName(claims), actorRole: roles[0] || 'staff', tenantId: access.tenantId, hospitalId },
+          'create',
+          'ai_assistant',
+          hospitalId,
+          `AI draft (${feature}, mode=${out.isDemoFallback ? 'demo' : 'live'}, model=${out.model}, promptLen=${prompt.length})`
+        );
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ ...out, feature });
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : 'AI draft failed.';
+        const status = rawMsg.startsWith('INVALID_MESSAGE:')
+          ? 400
+          : rawMsg.startsWith('GEMINI_NOT_CONFIGURED:')
+            ? 503
+            : 502;
+        const code = rawMsg.startsWith('INVALID_MESSAGE:')
+          ? 'INVALID_MESSAGE'
+          : rawMsg.startsWith('GEMINI_NOT_CONFIGURED:')
+            ? 'GEMINI_NOT_CONFIGURED'
+            : 'GEMINI_UNAVAILABLE';
+        res.status(status).json({
+          ok: false,
+          code,
+          status: code === 'GEMINI_NOT_CONFIGURED' ? 'DEMO MODE' : 'AI UNAVAILABLE',
+          message: rawMsg.replace(/^[A-Z_]+:\s*/, ''),
+        });
+      }
+    });
+
+    // =========================================================================
+    // ABDM Sandbox Configuration, Verification & FHIR R4 Validation
+    // =========================================================================
+    app.get('/api/v1/abdm/status', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (claims.isPatientPortal) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Staff session required.' });
+        return;
+      }
+      const hospitalId = String(req.query.hospitalId || claims.hospitalId || '').trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Access denied to this hospital ABDM status.' });
+        return;
+      }
+      const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.tenantId === access.tenantId);
+      const pats = (serverDb.patients || []).filter(
+        (p) => p.tenantId === access.tenantId && p.hospitalId === hospitalId && p.deletedAt === null && !p.mergedIntoPatientId
+      );
+      const ccs = (serverDb.abdmCareContexts || []).filter(
+        (c) => c.tenantId === access.tenantId && (!c.hospitalId || c.hospitalId === hospitalId) && c.deletedAt === null
+      );
+      const arts = (serverDb.abdmConsentArtefacts || []).filter(
+        (a) => a.tenantId === access.tenantId && a.deletedAt === null
+      );
+      const audits = (serverDb.auditEvents || []).filter(
+        (a) =>
+          a.tenantId === access.tenantId &&
+          (!a.hospitalId || a.hospitalId === hospitalId) &&
+          (a.resource === 'compliance_hardening' || a.resource === 'abdm')
+      );
+
+      const isDemoData =
+        process.env.NODE_ENV !== 'production' ||
+        access.tenantId === 'ten-arogya' ||
+        access.tenantId === 'ten-surya';
+
+      const statusPayload = buildAbdmStatusResponse({
+        hospitalId,
+        tenantId: access.tenantId,
+        hospitalName: hosp?.name || 'TAQVION Hospital',
+        config: serverIntegrations[hospitalId]?.abdmConfig,
+        isDemoData,
+        counts: {
+          totalPatients: pats.length,
+          abhaFieldsPopulated: pats.filter((p) => Boolean(p.abhaNumber)).length,
+          careContexts: ccs.length,
+          consentArtefacts: arts.length,
+          auditEvents: audits.length,
+        },
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(statusPayload);
+    });
+
+    app.post('/api/v1/abdm/config', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (claims.isPatientPortal) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Admin authorization required.' });
+        return;
+      }
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Access denied to this hospital.' });
+        return;
+      }
+      if (!isHospitalAdminForTenant(claims, access.tenantId)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Only Hospital Owner or Hospital Admin can update ABDM HIP configuration.' });
+        return;
+      }
+
+      const hipId = String(req.body?.hipId || '').trim().slice(0, 80);
+      const hipName = String(req.body?.hipName || '').trim().slice(0, 120);
+      const facilityId = String(req.body?.facilityId || '').trim().slice(0, 80);
+      const environment: 'sandbox' | 'production' = req.body?.environment === 'production' ? 'production' : 'sandbox';
+      const cbCheck = validateCallbackBaseUrl(req.body?.callbackBaseUrl);
+      if (!cbCheck.ok) {
+        res.status(400).json({ code: 'INVALID_CALLBACK_URL', message: cbCheck.reason });
+        return;
+      }
+
+      const actorName = getActorName(claims);
+      const existingRec = serverIntegrations[hospitalId] || { hospitalId, tenantId: access.tenantId };
+      const prevConfig = existingRec.abdmConfig;
+      const nextConfig: AbdmHospitalConfig = {
+        hipId,
+        hipName,
+        facilityId,
+        environment,
+        callbackBaseUrl: cbCheck.value || '',
+        updatedAt: new Date().toISOString(),
+        updatedByName: actorName,
+        // Never preserve verified sandbox state when config changes
+        lastSandboxVerifyAt: prevConfig?.lastSandboxVerifyAt,
+        lastSandboxVerifyOk: false,
+        lastSandboxVerifyMessage: 'Configuration updated — re-verify ABDM sandbox connectivity.',
+      };
+      existingRec.abdmConfig = nextConfig;
+      serverIntegrations[hospitalId] = existingRec;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+
+      appendServerAudit(
+        { userId: claims.sub, userName: actorName, actorRole: 'admin', tenantId: access.tenantId, hospitalId },
+        'update',
+        'abdm',
+        hospitalId,
+        `Updated ABDM HIP metadata (env=${environment}, hipIdSet=${Boolean(hipId)}, facilityIdSet=${Boolean(facilityId)})`
+      );
+      res.json({ ok: true, hospitalConfig: nextConfig });
+    });
+
+    app.post('/api/v1/abdm/verify-sandbox', async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (claims.isPatientPortal) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Admin authorization required.' });
+        return;
+      }
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Access denied to this hospital.' });
+        return;
+      }
+      if (!isHospitalAdminForTenant(claims, access.tenantId)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Only Hospital Owner or Hospital Admin can verify ABDM sandbox connectivity.' });
+        return;
+      }
+
+      const verifyRes = await verifyAbdmSandboxSession();
+      const existingRec = serverIntegrations[hospitalId] || { hospitalId, tenantId: access.tenantId };
+      existingRec.abdmConfig = {
+        environment: existingRec.abdmConfig?.environment || 'sandbox',
+        ...(existingRec.abdmConfig || {}),
+        lastSandboxVerifyAt: verifyRes.verifiedAt,
+        lastSandboxVerifyOk: verifyRes.ok,
+        lastSandboxVerifyMessage: verifyRes.message,
+      };
+      serverIntegrations[hospitalId] = existingRec;
+      writeFileAtomic(INTEGRATIONS_FILE, JSON.stringify(serverIntegrations, null, 2));
+
+      appendServerAudit(
+        { userId: claims.sub, userName: getActorName(claims), actorRole: 'admin', tenantId: access.tenantId, hospitalId },
+        'update',
+        'abdm',
+        hospitalId,
+        `ABDM sandbox verification attempt -> ${verifyRes.ok ? 'SANDBOX CONNECTED' : 'NOT CONNECTED'}`
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(verifyRes.ok ? 200 : 503).json({
+        ...verifyRes,
+        status: verifyRes.ok ? 'SANDBOX CONNECTED' : 'NOT CONNECTED',
+      });
+    });
+
+    app.post('/api/v1/abdm/validate-fhir', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (claims.isPatientPortal) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Staff session required.' });
+        return;
+      }
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Access denied to this hospital.' });
+        return;
+      }
+      const bundle = req.body?.bundle as FhirR4Bundle | undefined;
+      if (!bundle || typeof bundle !== 'object') {
+        res.status(400).json({ code: 'INVALID_BUNDLE', message: 'FHIR R4 bundle JSON object is required.' });
+        return;
+      }
+      const validation = validateFhirR4Bundle(bundle);
+      const roles = resolvePaymentActorRoles(claims, access.tenantId);
+      appendServerAudit(
+        { userId: claims.sub, userName: getActorName(claims), actorRole: roles[0] || 'staff', tenantId: access.tenantId, hospitalId },
+        'create',
+        'abdm',
+        String(bundle.id || 'fhir-bundle'),
+        `Server-validated FHIR R4 bundle (valid=${validation.valid}, resources=${Object.values(validation.resourceCounts).reduce((a, b) => a + b, 0)}, errors=${validation.errors.length})`
+      );
+      res.json({
+        ok: true,
+        validation,
+        validatorScope: 'LOCAL_STRUCTURAL_R4_ONLY',
+        nhaValidatorConnected: false,
+      });
     });
   }
 

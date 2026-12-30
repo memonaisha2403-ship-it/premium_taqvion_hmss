@@ -241,16 +241,30 @@ export function validateFhirR4Bundle(bundle: FhirR4Bundle): FhirValidationResult
   }
 
   const patientIds = new Set<string>();
+  const seenFullUrls = new Set<string>();
+  const seenResourceKeys = new Set<string>();
 
   for (const item of bundle.entry) {
     if (!item.fullUrl || (!item.fullUrl.startsWith('urn:uuid:') && !item.fullUrl.startsWith('http'))) {
       errors.push(`Entry missing valid fullUrl: "${String(item.fullUrl)}".`);
+    } else if (seenFullUrls.has(item.fullUrl)) {
+      errors.push(`Duplicate Bundle.entry.fullUrl detected: "${item.fullUrl}".`);
+    } else {
+      seenFullUrls.add(item.fullUrl);
     }
+
     const res = item.resource;
     if (!res || !res.resourceType || !res.id) {
       errors.push('Entry resource missing mandatory resourceType or id.');
       continue;
     }
+    const resourceKey = `${res.resourceType}/${res.id}`;
+    if (seenResourceKeys.has(resourceKey)) {
+      errors.push(`Duplicate resource identifier in bundle: "${resourceKey}".`);
+    } else {
+      seenResourceKeys.add(resourceKey);
+    }
+
     resourceCounts[res.resourceType] = (resourceCounts[res.resourceType] ?? 0) + 1;
     if (res.resourceType === 'Patient') {
       patientIds.add(`Patient/${res.id}`);
@@ -263,6 +277,16 @@ export function validateFhirR4Bundle(bundle: FhirR4Bundle): FhirValidationResult
       }
       if (!Array.isArray(res.identifier) || res.identifier.length === 0) {
         errors.push(`Patient/${res.id} missing identifier array.`);
+      } else {
+        const hasAbha = (res.identifier as Array<Record<string, unknown>>).some(
+          (idn) => String(idn.system || '').includes('abdm') && Boolean(idn.value)
+        );
+        if (!hasAbha) {
+          warnings.push(`Patient/${res.id} has no ABHA identifier (local UHID only).`);
+        }
+      }
+      if (res.birthDate && Number.isNaN(Date.parse(String(res.birthDate)))) {
+        errors.push(`Patient/${res.id} has invalid birthDate "${String(res.birthDate)}".`);
       }
     }
   }
@@ -280,6 +304,12 @@ export function validateFhirR4Bundle(bundle: FhirR4Bundle): FhirValidationResult
         `${res.resourceType}/${res.id} references unknown patient "${String(subj?.reference)}".`
       );
     }
+    if (res.resourceType === 'AllergyIntolerance' && (!res.code || !res.clinicalStatus)) {
+      errors.push(`AllergyIntolerance/${res.id} missing code or clinicalStatus.`);
+    }
+    if (res.resourceType === 'Condition' && (!res.code || !res.clinicalStatus)) {
+      errors.push(`Condition/${res.id} missing code or clinicalStatus.`);
+    }
     if (res.resourceType === 'Encounter' && (!res.status || !res.class)) {
       errors.push(`Encounter/${res.id} missing status or class.`);
     }
@@ -294,7 +324,11 @@ export function validateFhirR4Bundle(bundle: FhirR4Bundle): FhirValidationResult
     }
   }
 
-  warnings.push('UNVERIFIED: Local structural FHIR R4 check only; NHA NRCES IG validator not connected.');
+  if (!bundle.meta?.profile || bundle.meta.profile.length === 0) {
+    warnings.push('Bundle.meta.profile is not specified (expected NRCES DocumentBundle profile for ABDM).');
+  }
+  warnings.push('LOCAL ONLY: Structural FHIR R4 validation passed locally; official NHA NRCES IG validator is NOT CONNECTED.');
+  warnings.push('DATA NOTE: Verify whether this bundle contains DEMO/TEST patient records before any external sandbox submission.');
 
   return {
     valid: errors.length === 0,

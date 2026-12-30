@@ -64,75 +64,6 @@ function evaluateFlag(
   return { flag: 'normal', numeric: num, refLabel };
 }
 
-export function formatHospitalAddressLine(
-  addr?: { line1?: string; line2?: string; city?: string; state?: string; pincode?: string }
-): string {
-  if (!addr) return '';
-  return [addr.line1, addr.line2, addr.city, addr.state, addr.pincode]
-    .map((s) => (s ?? '').trim())
-    .filter(Boolean)
-    .join(', ');
-}
-
-export function buildDraftReportPreview(order: LabWorkOrder): LabReportVersion {
-  const ts = nowISO();
-  return {
-    id: `draft-${order.id}`,
-    tenantId: order.tenantId,
-    hospitalId: order.hospitalId,
-    branchId: order.branchId,
-    labWorkOrderId: order.id,
-    accessionNumber: order.accessionNumber,
-    barcodeValue: order.barcodeValue,
-    reportNumber: `DRAFT-${order.accessionNumber}`,
-    versionNumber: 0,
-    status: 'pending_correction_approval',
-    workOrderStatus: order.status,
-    isDraftPreview: true,
-    isOutsourced: order.isOutsourced,
-    outsourcedLabName: order.outsourcedLabName,
-    patientId: order.patientId,
-    patientName: order.patientName,
-    patientUhid: order.patientUhid,
-    patientAgeYears: order.patientAgeYears,
-    patientSex: order.patientSex,
-    orderingDoctorId: order.orderingDoctorId,
-    orderingDoctorName: order.orderingDoctorName,
-    testName: order.testName,
-    specimenType: order.specimenType,
-    collectedAt: order.collectedAt,
-    enteredAt: order.enteredAt,
-    verifiedAt: order.verifiedAt,
-    validatedAt: order.validatedAt,
-    resultValues: order.resultValues,
-    interpretation: order.interpretation ?? 'Preliminary — awaiting final validation and release.',
-    hasCriticalValue: order.hasCriticalValue,
-    verifiedByName: order.verifiedByName ?? 'Pending Technician Verification',
-    validatedByName: order.validatedByName ?? 'Pending Pathologist Validation',
-    releasedAt: '',
-    verificationToken: 'DRAFT-NOT-RELEASED',
-    createdAt: order.createdAt,
-    createdBy: order.createdBy,
-    updatedAt: ts,
-    updatedBy: order.updatedBy,
-    version: order.version,
-    deletedAt: null,
-  };
-}
-
-function nextUniqueReportSequence(db: ReturnType<typeof getDb>, tenantId: string): number {
-  let maxSeq = 0;
-  for (const r of db.labReportVersions) {
-    if (r.tenantId !== tenantId) continue;
-    const m = /\/(\d+)(?:-V\d+)?$/.exec(r.reportNumber);
-    if (m) {
-      const n = Number(m[1]);
-      if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
-    }
-  }
-  return maxSeq + 1;
-}
-
 export const lisApi = {
   getLetterhead(session: SessionContext, hospitalId?: string): LetterheadConfig | undefined {
     const db = getDb();
@@ -144,50 +75,93 @@ export const lisApi = {
     return hosp?.letterhead;
   },
 
-  getHospitalInfo(
+  getHospitalReportMeta(
     session: SessionContext,
     hospitalId?: string
   ): {
-    name: string;
+    hospitalName: string;
     phone?: string;
     email?: string;
-    addressLine?: string;
+    address?: string;
     letterhead?: LetterheadConfig;
   } {
     const db = getDb();
-    requirePermission(db, session, 'lab.view', 'lab');
+    if (session.activeRoleCode === 'patient_portal') {
+      requirePermission(db, session, 'patient_portal.view', 'patient_portal');
+    } else {
+      requirePermission(db, session, 'lab.view', 'lab');
+    }
+    const targetHospId = hospitalId || session.hospitalId;
     const hosp =
       db.hospitals.find(
-        (h) => h.tenantId === session.tenantId && h.deletedAt === null && (!hospitalId || h.id === hospitalId)
+        (h) => h.tenantId === session.tenantId && h.deletedAt === null && (!targetHospId || h.id === targetHospId)
       ) ?? db.hospitals.find((h) => h.tenantId === session.tenantId && h.deletedAt === null);
+    const addr = hosp?.address
+      ? [hosp.address.line1, hosp.address.line2, hosp.address.city, hosp.address.state, hosp.address.pinCode]
+          .filter(Boolean)
+          .join(', ')
+      : undefined;
     return {
-      name: hosp?.name ?? 'Hospital Laboratory',
+      hospitalName: hosp?.name ?? 'Hospital Laboratory',
       phone: hosp?.phone,
       email: hosp?.email,
-      addressLine: formatHospitalAddressLine(hosp?.address),
+      address: addr,
       letterhead: hosp?.letterhead,
     };
   },
 
-  getReportPreview(session: SessionContext, workOrderId: string): LabReportVersion {
+  buildDraftReportPreview(session: SessionContext, workOrderId: string): LabReportVersion {
     const db = getDb();
-    requirePermission(db, session, 'lab.view', 'lab');
     if (session.activeRoleCode === 'patient_portal') {
-      throw new ForbiddenError('Draft or unreleased lab reports cannot be viewed from the Patient Portal.');
+      throw new ForbiddenError('Draft or unreleased laboratory reports are not accessible in the Patient Portal.');
     }
+    requirePermission(db, session, 'lab.view', 'lab');
     const order = db.labWorkOrders.find((w) => w.id === workOrderId && w.deletedAt === null);
     if (!order) throw new NotFoundError('Lab work order not found.');
     assertTenantScope(db, session, order.tenantId, 'lab', workOrderId);
     if (order.resultValues.length === 0) {
-      throw new ValidationError('No saved results available to preview yet.');
+      throw new ValidationError('Results must be entered before previewing a draft lab report.');
     }
-    if (order.status === 'released') {
-      const released = db.labReportVersions
-        .filter((r) => r.tenantId === session.tenantId && r.labWorkOrderId === order.id && r.status === 'released' && r.deletedAt === null)
-        .sort((a, b) => b.versionNumber - a.versionNumber)[0];
-      if (released) return released;
-    }
-    return buildDraftReportPreview(order);
+    const ts = order.updatedAt || nowISO();
+    return {
+      id: `draft-${order.id}`,
+      tenantId: order.tenantId,
+      hospitalId: order.hospitalId,
+      branchId: order.branchId,
+      labWorkOrderId: order.id,
+      accessionNumber: order.accessionNumber,
+      reportNumber: `DRAFT-${order.accessionNumber}`,
+      versionNumber: 0,
+      status: 'pending_correction_approval',
+      patientId: order.patientId,
+      patientName: order.patientName,
+      patientUhid: order.patientUhid,
+      patientAgeYears: order.patientAgeYears,
+      patientSex: order.patientSex,
+      orderingDoctorId: order.orderingDoctorId,
+      orderingDoctorName: order.orderingDoctorName,
+      testName: order.testName,
+      specimenType: order.specimenType,
+      isOutsourced: order.isOutsourced,
+      outsourcedLabName: order.outsourcedLabName,
+      resultValues: order.resultValues,
+      interpretation: order.interpretation ?? 'Correlate clinically.',
+      hasCriticalValue: order.hasCriticalValue,
+      collectedAt: order.collectedAt,
+      resultedAt: order.enteredAt,
+      verifiedByName: order.verifiedByName ?? 'Pending Technician Verification',
+      verifiedAt: order.verifiedAt,
+      validatedByName: order.validatedByName ?? 'Pending Pathologist Validation',
+      validatedAt: order.validatedAt,
+      releasedAt: '',
+      verificationToken: 'DRAFT-NOT-RELEASED',
+      createdAt: order.createdAt,
+      createdBy: order.createdBy,
+      updatedAt: ts,
+      updatedBy: order.updatedBy,
+      version: order.version,
+      deletedAt: null,
+    };
   },
 
   listPendingClinicalLabOrders(session: SessionContext): ClinicalOrder[] {
@@ -761,7 +735,13 @@ export const lisApi = {
     order.updatedAt = ts;
     order.updatedBy = session.userId;
 
-    const seq = nextUniqueReportSequence(db, session.tenantId);
+    const existingTenantReports = db.labReportVersions.filter((r) => r.tenantId === session.tenantId);
+    const maxSeq = existingTenantReports.reduce((max, r) => {
+      const m = r.reportNumber.match(/\/(\d+)(?:-V\d+)?$/);
+      const n = m ? Number(m[1]) : 0;
+      return Number.isFinite(n) && n > max ? n : max;
+    }, 0);
+    const seq = Math.max(maxSeq, existingTenantReports.length) + 1;
     const branch = db.branches.find((b) => b.id === order.branchId);
     const reportNumber = `RPT-${branch?.code ?? 'HMS'}/2026-27/${String(seq).padStart(5, '0')}-V1`;
 
@@ -772,13 +752,9 @@ export const lisApi = {
       branchId: order.branchId,
       labWorkOrderId: order.id,
       accessionNumber: order.accessionNumber,
-      barcodeValue: order.barcodeValue,
       reportNumber,
       versionNumber: 1,
       status: 'released',
-      workOrderStatus: 'released',
-      isOutsourced: order.isOutsourced,
-      outsourcedLabName: order.outsourcedLabName,
       patientId: order.patientId,
       patientName: order.patientName,
       patientUhid: order.patientUhid,
@@ -788,15 +764,17 @@ export const lisApi = {
       orderingDoctorName: order.orderingDoctorName,
       testName: order.testName,
       specimenType: order.specimenType,
-      collectedAt: order.collectedAt,
-      enteredAt: order.enteredAt,
-      verifiedAt: order.verifiedAt,
-      validatedAt: order.validatedAt,
+      isOutsourced: order.isOutsourced,
+      outsourcedLabName: order.outsourcedLabName,
       resultValues: order.resultValues,
       interpretation: order.interpretation ?? 'Correlate clinically.',
       hasCriticalValue: order.hasCriticalValue,
+      collectedAt: order.collectedAt,
+      resultedAt: order.enteredAt,
       verifiedByName: order.verifiedByName ?? 'Lab Technician',
+      verifiedAt: order.verifiedAt,
       validatedByName: order.validatedByName ?? session.userName,
+      validatedAt: order.validatedAt ?? ts,
       releasedAt: ts,
       releasedBy: session.userId,
       releasedByName: session.userName,
@@ -812,9 +790,6 @@ export const lisApi = {
 
     // Push into Doctor Results Inbox
     const summaryStr = order.resultValues.map((rv) => `${rv.name}: ${rv.valueText} ${rv.unit}`).join(' · ');
-    const outsourcedSuffix = order.isOutsourced
-      ? ` [Outsourced${order.outsourcedLabName ? `: ${order.outsourcedLabName}` : ''}]`
-      : '';
     db.labResults.unshift({
       id: generateId('res'),
       tenantId: session.tenantId,
@@ -825,7 +800,7 @@ export const lisApi = {
       patientName: order.patientName,
       patientUhid: order.patientUhid,
       doctorId: order.orderingDoctorId,
-      testName: `${order.testName}${outsourcedSuffix}`,
+      testName: order.testName,
       category: 'lab',
       resultSummary: summaryStr,
       referenceRange: order.resultValues[0]?.refRangeLabel,
@@ -884,8 +859,10 @@ export const lisApi = {
   listReportVersions(session: SessionContext, labWorkOrderId?: string): LabReportVersion[] {
     const db = getDb();
     requirePermission(db, session, 'lab.view', 'lab');
+    const isPortal = session.activeRoleCode === 'patient_portal';
     return filterTenantRecords(session, db.labReportVersions)
       .filter((r) => (labWorkOrderId ? r.labWorkOrderId === labWorkOrderId : true))
+      .filter((r) => (isPortal ? r.status === 'released' : true))
       .sort((a, b) => b.versionNumber - a.versionNumber || b.createdAt.localeCompare(a.createdAt));
   },
 
@@ -992,7 +969,6 @@ export const lisApi = {
       });
 
     newVer.status = 'released';
-    newVer.workOrderStatus = 'released';
     newVer.approvedBy = session.userId;
     newVer.approvedByName = session.userName;
     newVer.validatedByName = session.userName;
