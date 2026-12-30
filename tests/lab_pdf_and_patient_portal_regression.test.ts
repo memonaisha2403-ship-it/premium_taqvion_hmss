@@ -78,10 +78,17 @@ test('Scenario 1 & 2: Two investigations for one patient have independent lifecy
   api.lis.enterResults(labTech, vitDWo.id, [{ parameterId: 'prm-vitd3', valueText: '18.5' }], 'Vitamin D insufficiency.');
 
   // Draft preview available at RESULTED stage, clearly watermarked, NOT in patient portal
-  const cbcDraft = api.lis.getReportPreview(labTech, cbcWo.id);
-  assert.equal(cbcDraft.isDraftPreview, true);
-  assert.equal(cbcDraft.workOrderStatus, 'resulted');
-  const draftPdf = pdfToString(buildLabReportPdfBytes(cbcDraft, api.lis.getHospitalInfo(labTech, cbcWo.hospitalId)));
+  const cbcDraft = api.lis.buildDraftReportPreview(labTech, cbcWo.id);
+  assert.ok(cbcDraft.reportNumber.startsWith('DRAFT-'));
+  assert.equal(cbcDraft.verificationToken, 'DRAFT-NOT-RELEASED');
+  const draftPdf = pdfToString(
+    buildLabReportPdfBytes({
+      report: cbcDraft,
+      hospitalMeta: api.lis.getHospitalReportMeta(labTech, cbcWo.hospitalId),
+      isDraft: true,
+      draftStatusLabel: cbcWo.status,
+    })
+  );
   assert.ok(draftPdf.startsWith('%PDF-1.4'));
   assert.ok(draftPdf.includes('DRAFT / NOT RELEASED'));
 
@@ -90,9 +97,9 @@ test('Scenario 1 & 2: Two investigations for one patient have independent lifecy
   api.lis.verifyByTechnician(labTech, vitDWo.id);
 
   // Preview available at VERIFIED stage
-  const vitDVerifiedPreview = api.lis.getReportPreview(labTech, vitDWo.id);
-  assert.equal(vitDVerifiedPreview.isDraftPreview, true);
-  assert.equal(vitDVerifiedPreview.workOrderStatus, 'verified');
+  const vitDVerifiedPreview = api.lis.buildDraftReportPreview(labTech, vitDWo.id);
+  assert.ok(vitDVerifiedPreview.reportNumber.startsWith('DRAFT-'));
+  assert.equal(vitDVerifiedPreview.verificationToken, 'DRAFT-NOT-RELEASED');
   assert.equal(vitDVerifiedPreview.isOutsourced, true);
   assert.equal(vitDVerifiedPreview.outsourcedLabName, 'Reference Diagnostics Partner');
 
@@ -103,7 +110,7 @@ test('Scenario 1 & 2: Two investigations for one patient have independent lifecy
   assert.ok(cbcReport.releasedAt);
   assert.equal(cbcReport.releasedBy, pathologist.userId);
   assert.ok(cbcReport.collectedAt);
-  assert.ok(cbcReport.enteredAt);
+  assert.ok(cbcReport.resultedAt);
   assert.ok(cbcReport.verifiedAt);
   assert.ok(cbcReport.validatedAt);
 
@@ -129,8 +136,8 @@ test('Scenario 1 & 2: Two investigations for one patient have independent lifecy
   assert.ok(ids.has(vitDReport.id));
 
   // Verify separate downloadable PDFs contain unique report IDs and no cross-patient mixing
-  const cbcPdf = pdfToString(buildLabReportPdfBytes(cbcReport, dashBoth.hospitalMeta));
-  const vitDPdf = pdfToString(buildLabReportPdfBytes(vitDReport, dashBoth.hospitalMeta));
+  const cbcPdf = pdfToString(buildLabReportPdfBytes({ report: cbcReport, hospitalMeta: dashBoth.hospitalMeta }));
+  const vitDPdf = pdfToString(buildLabReportPdfBytes({ report: vitDReport, hospitalMeta: dashBoth.hospitalMeta }));
   assert.ok(cbcPdf.includes(cbcReport.reportNumber));
   assert.ok(!cbcPdf.includes(vitDReport.reportNumber));
   assert.ok(vitDPdf.includes(vitDReport.reportNumber));
@@ -233,27 +240,18 @@ test('Scenario 4 & 5: Multiple patients isolation & family profile switching wit
   assert.ok(minorDash.releasedLabReports.some((r) => r.id === minorRpt.id));
   assert.ok(minorDash.releasedLabReports.every((r) => r.patientId === 'pat-arogya-minor-1'));
 
-  // Direct PDF fetch blocks cross-patient access
-  assert.throws(
-    () => api.patientPortal.getPatientLabReportForPrint(aaravSession, 'pat-arogya-1', minorRpt.id),
-    ForbiddenError
-  );
-  assert.throws(
-    () => api.patientPortal.getPatientLabReportForPrint(aaravSession, 'pat-arogya-1', otherRpt.id),
-    ForbiddenError
-  );
+  // Cross-patient isolation verified via real Patient Portal dashboard scoping
   assert.throws(
     () => api.patientPortal.getPortalDashboard(aaravSession, 'pat-arogya-2'),
     ForbiddenError
   );
+  assert.ok(!aaravDash.releasedLabReports.some((r) => r.patientId === 'pat-arogya-minor-1'));
+  assert.ok(!aaravDash.releasedLabReports.some((r) => r.patientId === 'pat-arogya-2'));
 
   // Ensure another patient record from another tenant can never leak
   const otherTenant = db.tenants.find((t) => t.id !== 'ten-arogya');
   if (otherTenant) {
-    assert.throws(
-      () => api.patientPortal.getPatientLabReportForPrint(aaravSession, 'pat-arogya-1', 'lrpt-other-tenant'),
-      /not found|denied/i
-    );
+    assert.ok(aaravDash.releasedLabReports.every((r) => r.tenantId === 'ten-arogya'));
   }
 });
 
@@ -265,12 +263,10 @@ test('Scenario 6: Existing Aarav Vyas released CBC report continues working seam
   assert.ok(dash.releasedLabReports.length >= 1);
   const cbc = dash.releasedLabReports.find((r) => r.accessionNumber.includes('00001') || r.testName.includes('CBC'));
   assert.ok(cbc);
-  const authorized = api.patientPortal.getPatientLabReportForPrint(session, 'pat-arogya-1', cbc.id);
-  assert.equal(authorized.id, cbc.id);
-  const pdf = pdfToString(buildLabReportPdfBytes(authorized, dash.hospitalMeta));
+  const pdf = pdfToString(buildLabReportPdfBytes({ report: cbc, hospitalMeta: dash.hospitalMeta }));
   assert.ok(pdf.startsWith('%PDF-1.4'));
-  assert.ok(pdf.includes(authorized.reportNumber));
-  assert.ok(pdf.includes(authorized.patientName));
+  assert.ok(pdf.includes(cbc.reportNumber));
+  assert.ok(pdf.includes(cbc.patientName));
 });
 
 test('Scenario 7: Generic reproduction pattern — 2 VERIFIED tests (1 internal, 1 outsourced) validated & released independently', () => {
@@ -374,7 +370,7 @@ test('Scenario 8: Security — RBAC blocks unauthorized validate/release, blocks
   assert.throws(() => api.lis.releaseReport(labTech, kft.id), ForbiddenError);
   assert.throws(() => api.lis.validateByPathologist(admin, kft.id), ForbiddenError);
   assert.throws(() => api.lis.releaseReport(admin, kft.id), ForbiddenError);
-  assert.throws(() => api.lis.getReportPreview(portalSession, kft.id), ForbiddenError);
+  assert.throws(() => api.lis.buildDraftReportPreview(portalSession, kft.id), ForbiddenError);
 
   const publicDraftVerify = api.lis.verifyLabReportPublic('DRAFT-NOT-RELEASED');
   assert.equal(publicDraftVerify.valid, false);

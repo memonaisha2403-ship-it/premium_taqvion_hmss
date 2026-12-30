@@ -10507,12 +10507,32 @@ export async function createApiApp(): Promise<express.Express> {
     const ALLOWED_AI_PANELS = new Set<AiPanelContext>([
       'reception',
       'doctor',
+      'nursing',
       'lab',
       'pharmacy',
+      'store',
       'billing',
       'owner',
       'general',
     ]);
+
+    const ALLOWED_AI_FEATURE_KEYS = new Set([
+      'visit_note_draft',
+      'chart_summary',
+      'billing_anomaly',
+      'no_show_risk',
+      'owner_kpi_qa',
+    ]);
+
+    function isServerAiFeatureEnabled(tenantId: string, featureKey: string): boolean {
+      if (!ALLOWED_AI_FEATURE_KEYS.has(featureKey)) return true;
+      const cfg = (serverDb.aiFeatureConfigs || []).find(
+        (c) => c.tenantId === tenantId && c.deletedAt === null
+      );
+      if (!cfg) return true;
+      const flag = (cfg.features as Record<string, boolean> | undefined)?.[featureKey];
+      return flag !== false;
+    }
 
     app.get('/api/v1/ai/health', async (req, res) => {
       const claims = requireAuth(req, res);
@@ -10536,6 +10556,108 @@ export async function createApiApp(): Promise<express.Express> {
       const health = await checkGeminiHealth({ liveVerify });
       res.setHeader('Cache-Control', 'no-store');
       res.json({ ok: true, ...health, hospitalId });
+    });
+
+    app.get('/api/v1/ai/features', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (claims.isPatientPortal) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Staff session required.' });
+        return;
+      }
+      const hospitalId = String(req.query.hospitalId || claims.hospitalId || '').trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Access denied to this hospital tenant.' });
+        return;
+      }
+      const roles = resolvePaymentActorRoles(claims, access.tenantId);
+      if (!isStaffAuthorizedForAi(roles)) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Unauthorized role.' });
+        return;
+      }
+      const cfg = (serverDb.aiFeatureConfigs || []).find(
+        (c) => c.tenantId === access.tenantId && c.deletedAt === null
+      );
+      const features = {
+        visit_note_draft: true,
+        chart_summary: true,
+        billing_anomaly: true,
+        no_show_risk: true,
+        owner_kpi_qa: true,
+        ...(cfg?.features || {}),
+      };
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, tenantId: access.tenantId, hospitalId, features });
+    });
+
+    app.post('/api/v1/ai/feature-toggle', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (claims.isPatientPortal) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Staff session required.' });
+        return;
+      }
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || '').trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Access denied to this hospital tenant.' });
+        return;
+      }
+      const roles = resolvePaymentActorRoles(claims, access.tenantId);
+      if (!isAuthorizedForAiPanel(roles, 'owner')) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Owner or Admin role required to toggle AI features.' });
+        return;
+      }
+      const feature = String(req.body?.feature || '').trim();
+      if (!ALLOWED_AI_FEATURE_KEYS.has(feature)) {
+        res.status(400).json({ code: 'INVALID_FEATURE', message: `Unknown AI feature "${feature}".` });
+        return;
+      }
+      const enabled = Boolean(req.body?.enabled);
+      if (!Array.isArray(serverDb.aiFeatureConfigs)) {
+        serverDb.aiFeatureConfigs = [];
+      }
+      const now = new Date().toISOString();
+      let cfg = serverDb.aiFeatureConfigs.find(
+        (c) => c.tenantId === access.tenantId && c.deletedAt === null
+      );
+      if (!cfg) {
+        cfg = {
+          id: `aiconf-${Date.now()}`,
+          tenantId: access.tenantId,
+          features: {
+            visit_note_draft: true,
+            chart_summary: true,
+            billing_anomaly: true,
+            no_show_risk: true,
+            owner_kpi_qa: true,
+          },
+          providerName: 'Server AI Policy',
+          modelId: 'policy',
+          isMockProvider: false,
+          createdAt: now,
+          createdBy: claims.sub,
+          updatedAt: now,
+          updatedBy: claims.sub,
+          version: 1,
+          deletedAt: null,
+        };
+        serverDb.aiFeatureConfigs.push(cfg);
+      }
+      (cfg.features as Record<string, boolean>)[feature] = enabled;
+      cfg.updatedAt = now;
+      cfg.updatedBy = claims.sub;
+      cfg.version = (cfg.version || 1) + 1;
+      appendServerAudit(
+        { userId: claims.sub, userName: getActorName(claims), actorRole: roles[0] || 'admin', tenantId: access.tenantId, hospitalId },
+        'update',
+        'ai_assistant',
+        cfg.id,
+        `${enabled ? 'Enabled' : 'Disabled'} AI feature "${feature}" for tenant`
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, tenantId: access.tenantId, feature, enabled, features: cfg.features });
     });
 
     app.post('/api/v1/ai/chat', async (req, res) => {
@@ -10570,7 +10692,16 @@ export async function createApiApp(): Promise<express.Express> {
         return;
       }
 
+      if (panelContext === 'owner' && !isServerAiFeatureEnabled(access.tenantId, 'owner_kpi_qa')) {
+        res.status(403).json({
+          code: 'FEATURE_DISABLED',
+          message: 'AI feature "owner_kpi_qa" is disabled for this hospital tenant.',
+        });
+        return;
+      }
+
       const mode = req.body?.mode === 'demo' ? 'demo' : 'live';
+      const language = typeof req.body?.language === 'string' ? req.body.language : undefined;
       const message = String(req.body?.message || '');
       const history = Array.isArray(req.body?.history) ? req.body.history : [];
       const contextSummary =
@@ -10613,6 +10744,7 @@ export async function createApiApp(): Promise<express.Express> {
           panelContext,
           message,
           mode,
+          language,
           history,
           contextSummary: enrichedContext,
           hospitalName: hosp?.name,
@@ -10624,7 +10756,7 @@ export async function createApiApp(): Promise<express.Express> {
           'create',
           'ai_assistant',
           hospitalId,
-          `AI chat (${panelContext}, mode=${out.isDemoFallback ? 'demo' : 'live'}, model=${out.model}, promptLen=${message.trim().length}, topic="${redactPhiForAudit(message).slice(0, 48)}")`
+          `AI chat (${panelContext}, lang=${out.language}, mode=${out.isDemoFallback ? 'demo' : 'live'}, model=${out.model}, promptLen=${message.trim().length}, topic="${redactPhiForAudit(message).slice(0, 48)}")`
         );
         res.setHeader('Cache-Control', 'no-store');
         res.json(out);
@@ -10634,12 +10766,16 @@ export async function createApiApp(): Promise<express.Express> {
           ? 400
           : rawMsg.startsWith('GEMINI_NOT_CONFIGURED:')
             ? 503
-            : 502;
+            : rawMsg.startsWith('DEPRECATED_MODEL:')
+              ? 503
+              : 502;
         const code = rawMsg.startsWith('INVALID_MESSAGE:')
           ? 'INVALID_MESSAGE'
           : rawMsg.startsWith('GEMINI_NOT_CONFIGURED:')
             ? 'GEMINI_NOT_CONFIGURED'
-            : 'GEMINI_UNAVAILABLE';
+            : rawMsg.startsWith('DEPRECATED_MODEL:')
+              ? 'DEPRECATED_MODEL'
+              : 'GEMINI_UNAVAILABLE';
         const messageClean = rawMsg.replace(/^[A-Z_]+:\s*/, '');
         res.status(status).json({
           ok: false,
@@ -10678,7 +10814,23 @@ export async function createApiApp(): Promise<express.Express> {
         return;
       }
 
+      if (ALLOWED_AI_FEATURE_KEYS.has(feature) && !isServerAiFeatureEnabled(access.tenantId, feature)) {
+        appendServerAudit(
+          { userId: claims.sub, userName: getActorName(claims), actorRole: roles[0] || 'staff', tenantId: access.tenantId, hospitalId },
+          'access_denied',
+          'ai_assistant',
+          hospitalId,
+          `Blocked disabled AI feature "${feature}"`
+        );
+        res.status(403).json({
+          code: 'FEATURE_DISABLED',
+          message: `AI feature "${feature.replace(/_/g, ' ')}" is turned off for this hospital tenant.`,
+        });
+        return;
+      }
+
       const mode = req.body?.mode === 'demo' ? 'demo' : 'live';
+      const language = typeof req.body?.language === 'string' ? req.body.language : undefined;
       const prompt = String(req.body?.prompt || '').trim();
       const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.tenantId === access.tenantId);
 
@@ -10687,6 +10839,7 @@ export async function createApiApp(): Promise<express.Express> {
           panelContext,
           message: prompt,
           mode,
+          language,
           contextSummary:
             req.body?.contextSummary && typeof req.body.contextSummary === 'object'
               ? (req.body.contextSummary as Record<string, unknown>)
@@ -10699,7 +10852,7 @@ export async function createApiApp(): Promise<express.Express> {
           'create',
           'ai_assistant',
           hospitalId,
-          `AI draft (${feature}, mode=${out.isDemoFallback ? 'demo' : 'live'}, model=${out.model}, promptLen=${prompt.length})`
+          `AI draft (${feature}, lang=${out.language}, mode=${out.isDemoFallback ? 'demo' : 'live'}, model=${out.model}, promptLen=${prompt.length})`
         );
         res.setHeader('Cache-Control', 'no-store');
         res.json({ ...out, feature });
@@ -10709,12 +10862,16 @@ export async function createApiApp(): Promise<express.Express> {
           ? 400
           : rawMsg.startsWith('GEMINI_NOT_CONFIGURED:')
             ? 503
-            : 502;
+            : rawMsg.startsWith('DEPRECATED_MODEL:')
+              ? 503
+              : 502;
         const code = rawMsg.startsWith('INVALID_MESSAGE:')
           ? 'INVALID_MESSAGE'
           : rawMsg.startsWith('GEMINI_NOT_CONFIGURED:')
             ? 'GEMINI_NOT_CONFIGURED'
-            : 'GEMINI_UNAVAILABLE';
+            : rawMsg.startsWith('DEPRECATED_MODEL:')
+              ? 'DEPRECATED_MODEL'
+              : 'GEMINI_UNAVAILABLE';
         res.status(status).json({
           ok: false,
           code,

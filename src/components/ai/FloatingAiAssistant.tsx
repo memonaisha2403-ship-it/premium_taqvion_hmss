@@ -3,21 +3,40 @@ import { useLocation } from 'react-router-dom';
 import {
   AlertTriangle,
   Bot,
+  Globe,
   Mic,
   MicOff,
   RefreshCw,
   Send,
   ShieldAlert,
   Sparkles,
+  Square,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import {
   aiClient,
   type AiHealthResponse,
+  type AiLanguage,
   type AiPanelContext,
 } from '../../api/aiClient';
 import { useAuthStore } from '../../store/useAuthStore';
 import { Button, StatusChip } from '../ui';
+
+const LANGUAGE_OPTIONS: Array<{ value: AiLanguage; speechLang: string; label: string }> = [
+  { value: 'en', speechLang: 'en-IN', label: 'English (en-IN)' },
+  { value: 'hi', speechLang: 'hi-IN', label: 'हिन्दी (hi-IN)' },
+  { value: 'gu', speechLang: 'gu-IN', label: 'ગુજરાતી (gu-IN)' },
+];
+
+function getTtsSupported(): boolean {
+  return typeof window !== 'undefined' && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined';
+}
+
+function getSpeechLang(lang: AiLanguage): string {
+  return LANGUAGE_OPTIONS.find((l) => l.value === lang)?.speechLang || 'en-IN';
+}
 
 interface BrowserSpeechRecognition {
   lang: string;
@@ -98,8 +117,17 @@ const PANEL_META: Record<
     subtitle: 'AI DRAFT documentation — clinician review required',
     prompts: [
       'Structure a SOAP draft from brief fever & cough notes',
+      'How to start a doctor-wise Google Meet teleconsultation',
       'Discharge summary checklist for a routine stay',
-      'Follow-up counselling points checklist for hypertension',
+    ],
+  },
+  nursing: {
+    label: 'IPD & Nursing',
+    subtitle: 'Ward checklists, MAR review & dietary coordination',
+    prompts: [
+      'Shift handoff checklist for inpatient ward',
+      'How to coordinate inpatient meal orders with Dietary & Kitchen',
+      'Medication verification reminders before MAR entry',
     ],
   },
   lab: {
@@ -107,8 +135,8 @@ const PANEL_META: Record<
     subtitle: 'LIS lifecycle, QC & report release checklist',
     prompts: [
       'Summarize the independent lab report release lifecycle',
+      'Why do draft reports stay hidden from the Patient Portal?',
       'Checklist before submitting a verified report to pathologist',
-      'Handling rejected or hemolyzed sample correction workflow',
     ],
   },
   pharmacy: {
@@ -120,12 +148,21 @@ const PANEL_META: Record<
       'Stock reconciliation checklist for high-value items',
     ],
   },
+  store: {
+    label: 'Central Store',
+    subtitle: 'Item Master, indents & purchase workflow help',
+    prompts: [
+      'How to add a new store item in Item Master',
+      'Checklist before submitting a stock indent',
+      'How to verify active Manufacturer / Brand entries',
+    ],
+  },
   billing: {
     label: 'Billing & RCM',
     subtitle: 'Invoice audit, TPA & payment workflow assistance',
     prompts: [
       'Pre-discharge billing leak audit checklist',
-      'How to reconcile stale unbilled charges (>7 days)',
+      'Where do I configure the hospital UPI/Payment QR?',
       'Checklist for TPA pre-authorization documentation',
     ],
   },
@@ -134,8 +171,8 @@ const PANEL_META: Record<
     subtitle: 'Aggregated hospital KPIs only — ZERO PHI sent',
     prompts: [
       'Summarize billed revenue, collections, and bed occupancy',
-      'Which operational metrics should we review this week?',
-      'Key checks for claim rejection and lab TAT trends',
+      'How to add a new store item in Central Store',
+      'Where do I upload the hospital logo and Payment QR?',
     ],
   },
   general: {
@@ -151,10 +188,16 @@ const PANEL_META: Record<
 function detectPanelContext(pathname: string, roleCode?: string): AiPanelContext {
   const p = pathname.toLowerCase();
   if (p.startsWith('/lis') || p.includes('/lab')) return 'lab';
-  if (p.startsWith('/pharmacy') || p.startsWith('/store')) return 'pharmacy';
+  if (p.startsWith('/store')) return 'store';
+  if (p.startsWith('/pharmacy')) return 'pharmacy';
   if (p.startsWith('/billing') || p.startsWith('/insurance') || p.startsWith('/revenue')) return 'billing';
   if (p.startsWith('/analytics') || p.startsWith('/owner')) return 'owner';
-  if (p.startsWith('/emr') || p.startsWith('/ipd') || p.startsWith('/icu') || p.startsWith('/ot')) return 'doctor';
+  if (p.startsWith('/ipd') || p.startsWith('/support/dietary')) {
+    const r = (roleCode || '').toLowerCase();
+    if (r.includes('nurs')) return 'nursing';
+    return p.startsWith('/ipd') ? 'nursing' : 'general';
+  }
+  if (p.startsWith('/emr') || p.startsWith('/icu') || p.startsWith('/ot')) return 'doctor';
   if (p.startsWith('/opd') || p.startsWith('/patients') || p.startsWith('/telemedicine')) {
     const r = (roleCode || '').toLowerCase();
     if (r.includes('doc') || r.includes('resident') || r.includes('surgeon')) return 'doctor';
@@ -162,7 +205,9 @@ function detectPanelContext(pathname: string, roleCode?: string): AiPanelContext
   }
   const r = (roleCode || '').toLowerCase();
   if (r.includes('lab') || r.includes('path')) return 'lab';
-  if (r.includes('pharm') || r.includes('store')) return 'pharmacy';
+  if (r.includes('store') || r.includes('inventory')) return 'store';
+  if (r.includes('pharm')) return 'pharmacy';
+  if (r.includes('nurs')) return 'nursing';
   if (r.includes('bill') || r.includes('account') || r.includes('cashier')) return 'billing';
   if (r.includes('owner') || r.includes('admin')) return 'owner';
   if (r.includes('doc') || r.includes('resident') || r.includes('surgeon')) return 'doctor';
@@ -203,10 +248,15 @@ export function FloatingAiAssistant() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isListening, setIsListening] = useState(false);
   const [micNotice, setMicNotice] = useState('');
+  const [language, setLanguage] = useState<AiLanguage>('en');
+  const [voiceRepliesEnabled, setVoiceRepliesEnabled] = useState(false);
+  const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
+  const [ttsNotice, setTtsNotice] = useState('');
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
   const speechSupported = Boolean(getSpeechRecognitionCtor());
+  const ttsSupported = getTtsSupported();
 
   const loadHealth = useCallback(
     async (verify = false) => {
@@ -252,6 +302,58 @@ export function FloatingAiAssistant() {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, sending]);
 
+  const stopSpeaking = useCallback(() => {
+    if (getTtsSupported()) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore speech cancel errors
+      }
+    }
+    setSpeakingMessageId(null);
+  }, []);
+
+  const speakText = useCallback(
+    (messageId: string, rawText: string, langOverride?: AiLanguage) => {
+      if (!getTtsSupported()) {
+        setTtsNotice('Voice playback (Text-to-Speech) is not supported in this browser.');
+        return;
+      }
+      stopSpeaking();
+      const targetLang = getSpeechLang(langOverride ?? language);
+      const cleanText = rawText.replace(/^\[[^\]]+\]\s*/g, '').replace(/[•→]/g, ' ').trim();
+      if (!cleanText) return;
+      try {
+        const utterance = new SpeechSynthesisUtterance(cleanText);
+        utterance.lang = targetLang;
+        const voices = window.speechSynthesis.getVoices?.() || [];
+        const langPrefix = targetLang.split('-')[0].toLowerCase();
+        const matchingVoice = voices.find((v) => v.lang.toLowerCase().startsWith(langPrefix));
+        if (matchingVoice) {
+          utterance.voice = matchingVoice;
+          setTtsNotice('');
+        } else if (langPrefix === 'gu' || langPrefix === 'hi') {
+          setTtsNotice(
+            `No ${langPrefix === 'gu' ? 'Gujarati' : 'Hindi'} voice is installed on this browser/OS. Playback uses the system default voice.`
+          );
+        } else {
+          setTtsNotice('');
+        }
+        utterance.onend = () => setSpeakingMessageId(null);
+        utterance.onerror = () => {
+          setSpeakingMessageId(null);
+          setTtsNotice('Voice playback failed in this browser.');
+        };
+        setSpeakingMessageId(messageId);
+        window.speechSynthesis.speak(utterance);
+      } catch {
+        setSpeakingMessageId(null);
+        setTtsNotice('Voice playback is unavailable in this browser.');
+      }
+    },
+    [language, stopSpeaking]
+  );
+
   useEffect(() => {
     return () => {
       try {
@@ -259,8 +361,9 @@ export function FloatingAiAssistant() {
       } catch {
         // ignore teardown stop errors
       }
+      stopSpeaking();
     };
-  }, []);
+  }, [stopSpeaking]);
 
   if (!isVisible || !session) return null;
 
@@ -283,7 +386,7 @@ export function FloatingAiAssistant() {
     }
     try {
       const rec = new Ctor();
-      rec.lang = 'en-IN';
+      rec.lang = getSpeechLang(language);
       rec.continuous = false;
       rec.interimResults = false;
       rec.onresult = (event) => {
@@ -299,12 +402,23 @@ export function FloatingAiAssistant() {
         }
       };
       rec.onerror = (ev) => {
-        setMicNotice(`Voice input stopped (${ev.error || 'permission denied'}).`);
+        const errCode = ev.error || 'permission denied';
+        setMicNotice(
+          errCode === 'not-allowed' || errCode === 'permission-denied'
+            ? 'Microphone permission denied. Allow mic access in browser settings or type your message.'
+            : `Voice input stopped (${errCode}). You can edit or type your message below.`
+        );
         setIsListening(false);
       };
       rec.onend = () => setIsListening(false);
       recognitionRef.current = rec;
-      setMicNotice('');
+      setMicNotice(
+        language === 'gu'
+          ? 'Listening in Gujarati (gu-IN). Recognition accuracy depends on browser/OS speech support. Edit transcript before sending.'
+          : language === 'hi'
+            ? 'Listening in Hindi (hi-IN). Edit transcript before sending.'
+            : 'Listening in English (en-IN). Edit transcript before sending.'
+      );
       rec.start();
       setIsListening(true);
     } catch {
@@ -334,12 +448,14 @@ export function FloatingAiAssistant() {
         panelContext,
         message: text,
         mode: useDemoMode ? 'demo' : 'live',
+        language,
         history: messages.slice(-6).map((m) => ({ role: m.role, text: m.text })),
       });
+      const replyId = `a-${Date.now()}`;
       setMessages((prev) => [
         ...prev,
         {
-          id: `a-${Date.now()}`,
+          id: replyId,
           role: 'assistant',
           text: res.reply,
           isDemoFallback: res.isDemoFallback,
@@ -347,6 +463,9 @@ export function FloatingAiAssistant() {
           createdAt: res.generatedAt,
         },
       ]);
+      if (voiceRepliesEnabled && ttsSupported) {
+        speakText(replyId, res.reply, res.language ?? language);
+      }
       if (!res.isDemoFallback && res.status === 'AI CONNECTED') {
         setHealth((prev) =>
           prev
@@ -440,6 +559,40 @@ export function FloatingAiAssistant() {
                 </label>
               </div>
             </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+                <Globe className="h-3.5 w-3.5 text-slate-500" />
+                <select
+                  aria-label="Assistant language"
+                  value={language}
+                  onChange={(e) => setLanguage(e.target.value as AiLanguage)}
+                  className="hms-focus rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold text-[#020B2D]"
+                >
+                  {LANGUAGE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                type="button"
+                onClick={() => {
+                  if (voiceRepliesEnabled) stopSpeaking();
+                  setVoiceRepliesEnabled((v) => !v);
+                }}
+                disabled={!ttsSupported}
+                title={ttsSupported ? 'Toggle spoken voice replies' : 'Text-to-Speech unavailable in this browser'}
+                className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-semibold cursor-pointer disabled:opacity-50 ${
+                  voiceRepliesEnabled
+                    ? 'border-[#020B2D] bg-[#020B2D] text-[#12D9FF]'
+                    : 'border-slate-300 bg-white text-slate-700 hover:border-[#020B2D]'
+                }`}
+              >
+                {voiceRepliesEnabled ? <Volume2 className="h-3 w-3" /> : <VolumeX className="h-3 w-3" />}
+                Voice replies {voiceRepliesEnabled ? 'On' : 'Off'}
+              </button>
+            </div>
             {health?.reason && (
               <p className="text-[11px] text-slate-600 leading-snug">{health.reason}</p>
             )}
@@ -487,7 +640,33 @@ export function FloatingAiAssistant() {
                     <span className={m.isDemoFallback ? 'text-amber-800' : 'text-emerald-700'}>
                       {m.isDemoFallback ? 'DEMO MODE · AI DRAFT' : 'AI DRAFT · GEMINI'}
                     </span>
-                    {m.model && <span className="font-mono text-slate-500">{m.model}</span>}
+                    <div className="flex items-center gap-1.5">
+                      {m.model && <span className="font-mono text-slate-500">{m.model}</span>}
+                      {ttsSupported && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            speakingMessageId === m.id
+                              ? stopSpeaking()
+                              : speakText(m.id, m.text)
+                          }
+                          aria-label={speakingMessageId === m.id ? 'Stop speaking' : 'Speak reply'}
+                          className="inline-flex items-center gap-0.5 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 hover:border-[#020B2D] cursor-pointer"
+                        >
+                          {speakingMessageId === m.id ? (
+                            <>
+                              <Square className="h-2.5 w-2.5" />
+                              Stop
+                            </>
+                          ) : (
+                            <>
+                              <Volume2 className="h-2.5 w-2.5" />
+                              Speak
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
                 {m.text}
@@ -525,6 +704,11 @@ export function FloatingAiAssistant() {
             {micNotice && (
               <div className="rounded bg-amber-50 border border-amber-200 px-2 py-1 text-[11px] text-amber-900">
                 {micNotice}
+              </div>
+            )}
+            {ttsNotice && (
+              <div className="rounded bg-slate-100 border border-slate-300 px-2 py-1 text-[11px] text-slate-700">
+                {ttsNotice}
               </div>
             )}
             <div className="flex items-end gap-2">

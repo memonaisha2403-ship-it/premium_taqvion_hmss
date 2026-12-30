@@ -125,6 +125,11 @@ export function AiAssistantPage() {
     try {
       const next = !config.features[feature];
       api.ai.setFeatureToggle(session, feature, next);
+      void aiClient
+        .setFeatureToggle({ hospitalId: session.hospitalId, feature, enabled: next })
+        .catch(() => {
+          // Keep local workbench responsive when server sync is unavailable offline
+        });
       pushToast({ variant: 'info', title: `${feature.replace(/_/g, ' ')} ${next ? 'enabled' : 'disabled'}` });
       refresh();
     } catch (err) {

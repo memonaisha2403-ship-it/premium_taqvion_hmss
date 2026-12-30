@@ -63,11 +63,12 @@ async function getPgMetaRevision() {
   const res = await getPool().query(
     `SELECT key, (value->>'revision')::int AS revision, updated_at::text AS updated_at
      FROM taqvion_hms_kv
-     WHERE key IN ('meta', 'creds')`
+     WHERE key IN ('meta', 'creds', 'demo_access')`
   );
   if (res.rows.length === 0) return null;
   let revision = 0;
   let credsUpdatedAt = null;
+  let demoAccessUpdatedAt = null;
   for (const row of res.rows) {
     if (row.key === "meta" && typeof row.revision === "number") {
       revision = row.revision;
@@ -75,14 +76,17 @@ async function getPgMetaRevision() {
     if (row.key === "creds") {
       credsUpdatedAt = row.updated_at;
     }
+    if (row.key === "demo_access") {
+      demoAccessUpdatedAt = row.updated_at;
+    }
   }
-  return { revision, credsUpdatedAt };
+  return { revision, credsUpdatedAt, demoAccessUpdatedAt };
 }
 async function loadPgBundle() {
   if (!isPgEnabled()) return null;
   await ensureSchema();
   const res = await getPool().query(
-    `SELECT key, value FROM taqvion_hms_kv WHERE key IN ('db', 'creds', 'meta', 'integrations', 'otp_state')`
+    `SELECT key, value FROM taqvion_hms_kv WHERE key IN ('db', 'creds', 'meta', 'integrations', 'otp_state', 'demo_access')`
   );
   if (res.rows.length === 0) return null;
   let db = null;
@@ -90,6 +94,7 @@ async function loadPgBundle() {
   let meta = {};
   let integrations = {};
   let otp_state = {};
+  let demo_access;
   for (const row of res.rows) {
     if (row.key === "db") db = row.value;
     if (row.key === "creds" && row.value && typeof row.value === "object") {
@@ -104,9 +109,12 @@ async function loadPgBundle() {
     if (row.key === "otp_state" && row.value && typeof row.value === "object") {
       otp_state = row.value;
     }
+    if (row.key === "demo_access" && row.value && typeof row.value === "object") {
+      demo_access = row.value;
+    }
   }
   if (!db) return null;
-  return { db, creds, meta, integrations, otp_state };
+  return { db, creds, meta, integrations, otp_state, demo_access };
 }
 async function loadOrCreatePgSecret(key, generatedValue) {
   if (!isPgEnabled()) return generatedValue;
@@ -150,15 +158,613 @@ async function savePgEntries(entries) {
 
 // server/aiService.ts
 import { GoogleGenAI } from "@google/genai";
-var GEMINI_MODEL_ID = "gemini-helium";
+
+// server/hmsKnowledge.ts
+function detectLanguage(text, explicit) {
+  if (explicit === "gu" || explicit === "gu-IN") return "gu";
+  if (explicit === "hi" || explicit === "hi-IN") return "hi";
+  if (explicit === "en" || explicit === "en-IN") {
+    if (/[\u0A80-\u0AFF]/.test(text)) return "gu";
+    if (/[\u0900-\u097F]/.test(text)) return "hi";
+    return "en";
+  }
+  if (/[\u0A80-\u0AFF]/.test(text)) return "gu";
+  if (/[\u0900-\u097F]/.test(text)) return "hi";
+  return "en";
+}
+var VERIFIED_HMS_TOPICS = [
+  {
+    id: "patient_registration",
+    route: "/patients",
+    menuLabel: "Patient Directory",
+    keywords: [
+      "patient registration",
+      "register patient",
+      "new patient",
+      "uhid",
+      "consent",
+      "\u0930\u091C\u093F\u0938\u094D\u091F\u094D\u0930\u0947\u0936\u0928",
+      "\u092A\u0902\u091C\u0940\u0915\u0930\u0923",
+      "\u0928\u092F\u093E \u092E\u0930\u0940\u091C",
+      "\u0AB0\u0A9C\u0ABF\u0AB8\u0ACD\u0A9F\u0ACD\u0AB0\u0AC7\u0AB6\u0AA8",
+      "\u0AA8\u0ACB\u0A82\u0AA7\u0AA3\u0AC0",
+      "\u0AA8\u0AB5\u0ACB \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0",
+      "\u0AAA\u0AC7\u0AB6\u0AA8\u0ACD\u0A9F"
+    ],
+    answer: {
+      en: [
+        "Verified Patient Registration Workflow (Menu: Patient Directory \u2192 /patients):",
+        "1. Confirm the active hospital/branch in the top bar before creating any record.",
+        '2. Open "Patient Directory" (/patients) and search by mobile/UHID/name first to avoid duplicates.',
+        '3. Click "Register Patient" to enter demographics, mobile number, and ABHA details (optional).',
+        "4. Capture patient registration consent before saving; the system generates the hospital-scoped UHID automatically.",
+        '5. After saving, proceed to "OPD & Appointments" (/opd/appointments) to book a visit slot.'
+      ].join("\n"),
+      hi: [
+        "\u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u0930\u094B\u0917\u0940 \u092A\u0902\u091C\u0940\u0915\u0930\u0923 \u092A\u094D\u0930\u0915\u094D\u0930\u093F\u092F\u093E (\u092E\u0947\u0928\u0942: \u0930\u094B\u0917\u0940 \u0928\u093F\u0930\u094D\u0926\u0947\u0936\u093F\u0915\u093E \u2192 /patients):",
+        "1. \u0928\u092F\u093E \u0930\u093F\u0915\u0949\u0930\u094D\u0921 \u092C\u0928\u093E\u0928\u0947 \u0938\u0947 \u092A\u0939\u0932\u0947 \u090A\u092A\u0930 \u092C\u093E\u0930 \u092E\u0947\u0902 \u0938\u0915\u094D\u0930\u093F\u092F \u0905\u0938\u094D\u092A\u0924\u093E\u0932/\u0936\u093E\u0916\u093E \u0915\u0940 \u092A\u0941\u0937\u094D\u091F\u093F \u0915\u0930\u0947\u0902\u0964",
+        '2. "\u0930\u094B\u0917\u0940 \u0928\u093F\u0930\u094D\u0926\u0947\u0936\u093F\u0915\u093E" (/patients) \u0916\u094B\u0932\u0947\u0902 \u0914\u0930 \u0921\u0941\u092A\u094D\u0932\u0940\u0915\u0947\u091F \u0938\u0947 \u092C\u091A\u0928\u0947 \u0915\u0947 \u0932\u093F\u090F \u092A\u0939\u0932\u0947 \u092E\u094B\u092C\u093E\u0907\u0932, UHID \u092F\u093E \u0928\u093E\u092E \u0938\u0947 \u0916\u094B\u091C\u0947\u0902\u0964',
+        "3. \u0928\u092F\u093E \u092A\u0902\u091C\u0940\u0915\u0930\u0923 \u0916\u094B\u0932\u0915\u0930 \u092E\u0930\u0940\u091C \u0915\u093E \u0935\u093F\u0935\u0930\u0923, \u092E\u094B\u092C\u093E\u0907\u0932 \u0928\u0902\u092C\u0930 \u0914\u0930 ABHA (\u0935\u0948\u0915\u0932\u094D\u092A\u093F\u0915) \u0926\u0930\u094D\u091C \u0915\u0930\u0947\u0902\u0964",
+        "4. \u0938\u0947\u0935 \u0915\u0930\u0928\u0947 \u0938\u0947 \u092A\u0939\u0932\u0947 \u0930\u094B\u0917\u0940 \u0915\u0940 \u0938\u0939\u092E\u0924\u093F (consent) \u0926\u0930\u094D\u091C \u0915\u0930\u0947\u0902; \u0938\u093F\u0938\u094D\u091F\u092E \u0938\u094D\u0935\u0924\u0903 \u0905\u0938\u094D\u092A\u0924\u093E\u0932-\u0935\u093E\u0930 UHID \u092C\u0928\u093E\u0924\u093E \u0939\u0948\u0964",
+        '5. \u0907\u0938\u0915\u0947 \u092C\u093E\u0926 "\u0913\u092A\u0940\u0921\u0940 \u0914\u0930 \u0905\u092A\u0949\u0907\u0902\u091F\u092E\u0947\u0902\u091F" (/opd/appointments) \u0938\u0947 \u0938\u094D\u0932\u0949\u091F \u092C\u0941\u0915 \u0915\u0930\u0947\u0902\u0964'
+      ].join("\n"),
+      gu: [
+        "\u0A9A\u0A95\u0ABE\u0AB8\u0ABE\u0AAF\u0AC7\u0AB2 \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0 \u0AB0\u0A9C\u0ABF\u0AB8\u0ACD\u0A9F\u0ACD\u0AB0\u0AC7\u0AB6\u0AA8 \u0AAA\u0ACD\u0AB0\u0A95\u0ACD\u0AB0\u0ABF\u0AAF\u0ABE (\u0AAE\u0AC7\u0AA8\u0AC2: \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0 \u0AA1\u0ABF\u0AB0\u0AC7\u0A95\u0ACD\u0A9F\u0AB0\u0AC0 \u2192 /patients):",
+        "1. \u0AA8\u0AB5\u0ACB \u0AB0\u0AC7\u0A95\u0ACB\u0AB0\u0ACD\u0AA1 \u0AAC\u0AA8\u0ABE\u0AB5\u0AA4\u0ABE \u0AAA\u0AB9\u0AC7\u0AB2\u0ABE \u0A9F\u0ACB\u0AAA \u0AAC\u0ABE\u0AB0\u0AAE\u0ABE\u0A82 \u0AB8\u0A95\u0ACD\u0AB0\u0ABF\u0AAF \u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2/\u0AAC\u0ACD\u0AB0\u0ABE\u0AA8\u0ACD\u0A9A\u0AA8\u0AC0 \u0A96\u0ABE\u0AA4\u0AB0\u0AC0 \u0A95\u0AB0\u0ACB.",
+        '2. "\u0AA6\u0AB0\u0ACD\u0AA6\u0AC0 \u0AA1\u0ABF\u0AB0\u0AC7\u0A95\u0ACD\u0A9F\u0AB0\u0AC0" (/patients) \u0A96\u0ACB\u0AB2\u0ACB \u0A85\u0AA8\u0AC7 \u0AA1\u0AC1\u0AAA\u0ACD\u0AB2\u0ABF\u0A95\u0AC7\u0A9F \u0A9F\u0ABE\u0AB3\u0AB5\u0ABE \u0AAA\u0AB9\u0AC7\u0AB2\u0ABE \u0AAE\u0ACB\u0AAC\u0ABE\u0A87\u0AB2, UHID \u0A85\u0AA5\u0AB5\u0ABE \u0AA8\u0ABE\u0AAE\u0AA5\u0AC0 \u0AB6\u0ACB\u0AA7\u0ACB.',
+        "3. \u0AA8\u0AB5\u0AC1\u0A82 \u0AB0\u0A9C\u0ABF\u0AB8\u0ACD\u0A9F\u0ACD\u0AB0\u0AC7\u0AB6\u0AA8 \u0A96\u0ACB\u0AB2\u0AC0\u0AA8\u0AC7 \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0\u0AA8\u0AC0 \u0AB5\u0ABF\u0A97\u0AA4\u0ACB, \u0AAE\u0ACB\u0AAC\u0ABE\u0A87\u0AB2 \u0AA8\u0A82\u0AAC\u0AB0 \u0A85\u0AA8\u0AC7 ABHA (\u0AB5\u0AC8\u0A95\u0AB2\u0ACD\u0AAA\u0ABF\u0A95) \u0AAD\u0AB0\u0ACB.",
+        "4. \u0AB8\u0AC7\u0AB5 \u0A95\u0AB0\u0AA4\u0ABE \u0AAA\u0AB9\u0AC7\u0AB2\u0ABE \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0\u0AA8\u0AC0 \u0AB8\u0A82\u0AAE\u0AA4\u0ABF (consent) \u0AA8\u0ACB\u0A82\u0AA7\u0ACB; \u0AB8\u0ABF\u0AB8\u0ACD\u0A9F\u0AAE \u0A86\u0AAA\u0ACB\u0A86\u0AAA \u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2-\u0AB5\u0ABE\u0AB0 UHID \u0A9C\u0AA8\u0AB0\u0AC7\u0A9F \u0A95\u0AB0\u0AC7 \u0A9B\u0AC7.",
+        '5. \u0AA4\u0ACD\u0AAF\u0ABE\u0AB0\u0AAC\u0ABE\u0AA6 "\u0A93\u0AAA\u0AC0\u0AA1\u0AC0 \u0A85\u0AA8\u0AC7 \u0A8F\u0AAA\u0ACB\u0A87\u0AA8\u0ACD\u0A9F\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F" (/opd/appointments) \u0AAE\u0ABE\u0A82\u0AA5\u0AC0 \u0AB8\u0ACD\u0AB2\u0ACB\u0A9F \u0AAC\u0AC1\u0A95 \u0A95\u0AB0\u0ACB.'
+      ].join("\n")
+    }
+  },
+  {
+    id: "store_item_creation",
+    route: "/store",
+    menuLabel: "Central Store \u2192 Item Master",
+    keywords: [
+      "store item",
+      "item master",
+      "central store",
+      "add item",
+      "create item",
+      "manufacturer",
+      "brand",
+      "\u0938\u094D\u091F\u094B\u0930 \u0906\u0907\u091F\u092E",
+      "\u0906\u0907\u091F\u092E \u092E\u093E\u0938\u094D\u091F\u0930",
+      "\u0938\u0947\u0902\u091F\u094D\u0930\u0932 \u0938\u094D\u091F\u094B\u0930",
+      "\u0AB8\u0ACD\u0A9F\u0ACB\u0AB0 \u0A86\u0A87\u0A9F\u0AAE",
+      "\u0A86\u0A87\u0A9F\u0AAE \u0AAE\u0ABE\u0AB8\u0ACD\u0A9F\u0AB0",
+      "\u0AB8\u0AC7\u0AA8\u0ACD\u0A9F\u0ACD\u0AB0\u0AB2 \u0AB8\u0ACD\u0A9F\u0ACB\u0AB0"
+    ],
+    answer: {
+      en: [
+        'Verified Central Store Item Creation (Menu: Central Store \u2192 /store \u2192 tab "Item Master"):',
+        '1. Open "Central Store" (/store) with an authorized store/admin/owner role.',
+        '2. Switch to the "Item Master" tab ("Central Store Item Master").',
+        "3. Click to add a new Store Item and fill code, name, category, unit, Manufacturer / Brand, GST/reorder levels, and active status.",
+        "4. Save the item. Once active in Item Master, it becomes selectable for indents, purchase orders, and stock receipts.",
+        "5. I cannot confirm whether a specific item already exists in your live DB; check Item Master directly."
+      ].join("\n"),
+      hi: [
+        '\u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u0938\u0947\u0902\u091F\u094D\u0930\u0932 \u0938\u094D\u091F\u094B\u0930 \u0906\u0907\u091F\u092E \u092C\u0928\u093E\u0928\u093E (\u092E\u0947\u0928\u0942: \u0938\u0947\u0902\u091F\u094D\u0930\u0932 \u0938\u094D\u091F\u094B\u0930 \u2192 /store \u2192 \u091F\u0948\u092C "Item Master"):',
+        '1. \u0905\u0927\u093F\u0915\u0943\u0924 \u0938\u094D\u091F\u094B\u0930/\u090F\u0921\u092E\u093F\u0928/\u0913\u0928\u0930 \u092D\u0942\u092E\u093F\u0915\u093E \u0938\u0947 "\u0938\u0947\u0902\u091F\u094D\u0930\u0932 \u0938\u094D\u091F\u094B\u0930" (/store) \u0916\u094B\u0932\u0947\u0902\u0964',
+        '2. "Item Master" \u091F\u0948\u092C \u091A\u0941\u0928\u0947\u0902\u0964',
+        "3. \u0928\u092F\u093E \u0906\u0907\u091F\u092E \u091C\u094B\u0921\u093C\u0915\u0930 \u0915\u094B\u0921, \u0928\u093E\u092E, \u0936\u094D\u0930\u0947\u0923\u0940, \u092F\u0942\u0928\u093F\u091F, Manufacturer / Brand, \u0930\u0940\u0911\u0930\u094D\u0921\u0930 \u0938\u094D\u0924\u0930 \u0914\u0930 \u0938\u0915\u094D\u0930\u093F\u092F \u0938\u094D\u0925\u093F\u0924\u093F \u092D\u0930\u0947\u0902\u0964",
+        "4. \u0906\u0907\u091F\u092E \u0938\u0947\u0935 \u0915\u0930\u0947\u0902; \u0938\u0915\u094D\u0930\u093F\u092F \u0939\u094B\u0928\u0947 \u0915\u0947 \u092C\u093E\u0926 \u092F\u0939 \u0907\u0902\u0921\u0947\u0902\u091F \u0914\u0930 \u0916\u0930\u0940\u0926 \u092A\u094D\u0930\u0915\u094D\u0930\u093F\u092F\u093E \u092E\u0947\u0902 \u0909\u092A\u0932\u092C\u094D\u0927 \u0939\u094B\u0917\u093E\u0964"
+      ].join("\n"),
+      gu: [
+        '\u0A9A\u0A95\u0ABE\u0AB8\u0ABE\u0AAF\u0AC7\u0AB2 \u0AB8\u0AC7\u0AA8\u0ACD\u0A9F\u0ACD\u0AB0\u0AB2 \u0AB8\u0ACD\u0A9F\u0ACB\u0AB0 \u0A86\u0A87\u0A9F\u0AAE \u0AAC\u0AA8\u0ABE\u0AB5\u0AB5\u0AC0 (\u0AAE\u0AC7\u0AA8\u0AC2: \u0AB8\u0AC7\u0AA8\u0ACD\u0A9F\u0ACD\u0AB0\u0AB2 \u0AB8\u0ACD\u0A9F\u0ACB\u0AB0 \u2192 /store \u2192 \u0A9F\u0AC7\u0AAC "Item Master"):',
+        '1. \u0A85\u0AA7\u0ABF\u0A95\u0AC3\u0AA4 \u0AB8\u0ACD\u0A9F\u0ACB\u0AB0/\u0A8F\u0AA1\u0AAE\u0ABF\u0AA8/\u0A93\u0AA8\u0AB0 \u0AAD\u0AC2\u0AAE\u0ABF\u0A95\u0ABE\u0AA5\u0AC0 "\u0AB8\u0AC7\u0AA8\u0ACD\u0A9F\u0ACD\u0AB0\u0AB2 \u0AB8\u0ACD\u0A9F\u0ACB\u0AB0" (/store) \u0A96\u0ACB\u0AB2\u0ACB.',
+        '2. "Item Master" \u0A9F\u0AC7\u0AAC \u0AAA\u0AB8\u0A82\u0AA6 \u0A95\u0AB0\u0ACB.',
+        "3. \u0AA8\u0AB5\u0AC0 \u0A86\u0A87\u0A9F\u0AAE \u0A89\u0AAE\u0AC7\u0AB0\u0AC0\u0AA8\u0AC7 \u0A95\u0ACB\u0AA1, \u0AA8\u0ABE\u0AAE, \u0A95\u0AC7\u0A9F\u0AC7\u0A97\u0AB0\u0AC0, \u0AAF\u0AC1\u0AA8\u0ABF\u0A9F, Manufacturer / Brand, \u0AB0\u0AC0\u0A93\u0AB0\u0ACD\u0AA1\u0AB0 \u0AB2\u0AC7\u0AB5\u0AB2 \u0A85\u0AA8\u0AC7 \u0AB8\u0A95\u0ACD\u0AB0\u0ABF\u0AAF \u0AB8\u0ACD\u0AA5\u0ABF\u0AA4\u0ABF \u0AAD\u0AB0\u0ACB.",
+        "4. \u0A86\u0A87\u0A9F\u0AAE \u0AB8\u0AC7\u0AB5 \u0A95\u0AB0\u0ACB; \u0AB8\u0A95\u0ACD\u0AB0\u0ABF\u0AAF \u0AA5\u0AAF\u0AC7\u0AB2 \u0A86\u0A87\u0A9F\u0AAE \u0A87\u0AA8\u0ACD\u0AA1\u0AC7\u0AA8\u0ACD\u0A9F \u0A85\u0AA8\u0AC7 \u0AB8\u0ACD\u0A9F\u0ACB\u0A95 \u0AAA\u0ACD\u0AB0\u0A95\u0ACD\u0AB0\u0ABF\u0AAF\u0ABE\u0AAE\u0ABE\u0A82 \u0AAA\u0AB8\u0A82\u0AA6 \u0A95\u0AB0\u0AC0 \u0AB6\u0A95\u0ABE\u0AB6\u0AC7."
+      ].join("\n")
+    }
+  },
+  {
+    id: "patient_feedback_grievance",
+    route: "/support/grievance",
+    menuLabel: "Grievance & Feedback",
+    keywords: [
+      "feedback",
+      "grievance",
+      "complaint",
+      "patient feedback",
+      "rating",
+      "\u0936\u093F\u0915\u093E\u092F\u0924",
+      "\u092A\u094D\u0930\u0924\u093F\u0915\u094D\u0930\u093F\u092F\u093E",
+      "\u0AAB\u0AB0\u0ABF\u0AAF\u0ABE\u0AA6",
+      "\u0AAA\u0ACD\u0AB0\u0AA4\u0ABF\u0AB8\u0ABE\u0AA6"
+    ],
+    answer: {
+      en: [
+        "Verified Patient Feedback & Grievance Workflow (Menu: Grievance & Feedback \u2192 /support/grievance):",
+        "1. Patients submit feedback/grievances from the Patient Portal (/portal) scoped to their hospital.",
+        '2. Authorized staff review, assign, escalate, and close tickets inside "Grievance & Feedback" (/support/grievance).',
+        "3. Every status change and resolution note is tenant/hospital isolated and audit-logged."
+      ].join("\n"),
+      hi: [
+        "\u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u0936\u093F\u0915\u093E\u092F\u0924 \u090F\u0935\u0902 \u092A\u094D\u0930\u0924\u093F\u0915\u094D\u0930\u093F\u092F\u093E \u092A\u094D\u0930\u0915\u094D\u0930\u093F\u092F\u093E (\u092E\u0947\u0928\u0942: \u0936\u093F\u0915\u093E\u092F\u0924 \u090F\u0935\u0902 \u092A\u094D\u0930\u0924\u093F\u0915\u094D\u0930\u093F\u092F\u093E \u2192 /support/grievance):",
+        "1. \u0930\u094B\u0917\u0940 \u0905\u092A\u0928\u0947 \u0905\u0938\u094D\u092A\u0924\u093E\u0932 \u0938\u0947 \u0938\u0902\u092C\u0902\u0927\u093F\u0924 \u092A\u094D\u0930\u0924\u093F\u0915\u094D\u0930\u093F\u092F\u093E/\u0936\u093F\u0915\u093E\u092F\u0924 \u0930\u094B\u0917\u0940 \u092A\u094B\u0930\u094D\u091F\u0932 (/portal) \u0938\u0947 \u0926\u0930\u094D\u091C \u0915\u0930 \u0938\u0915\u0924\u0947 \u0939\u0948\u0902\u0964",
+        '2. \u0905\u0927\u093F\u0915\u0943\u0924 \u0938\u094D\u091F\u093E\u092B "\u0936\u093F\u0915\u093E\u092F\u0924 \u090F\u0935\u0902 \u092A\u094D\u0930\u0924\u093F\u0915\u094D\u0930\u093F\u092F\u093E" (/support/grievance) \u092E\u0947\u0902 \u091F\u093F\u0915\u091F \u0915\u0940 \u0938\u092E\u0940\u0915\u094D\u0937\u093E, \u0905\u0938\u093E\u0907\u0928 \u0914\u0930 \u0938\u092E\u093E\u0927\u093E\u0928 \u0915\u0930\u0924\u0947 \u0939\u0948\u0902\u0964'
+      ].join("\n"),
+      gu: [
+        "\u0A9A\u0A95\u0ABE\u0AB8\u0ABE\u0AAF\u0AC7\u0AB2 \u0AAB\u0AB0\u0ABF\u0AAF\u0ABE\u0AA6 \u0A85\u0AA8\u0AC7 \u0AAA\u0ACD\u0AB0\u0AA4\u0ABF\u0AB8\u0ABE\u0AA6 \u0AAA\u0ACD\u0AB0\u0A95\u0ACD\u0AB0\u0ABF\u0AAF\u0ABE (\u0AAE\u0AC7\u0AA8\u0AC2: \u0AAB\u0AB0\u0ABF\u0AAF\u0ABE\u0AA6 \u0A85\u0AA8\u0AC7 \u0AAA\u0ACD\u0AB0\u0AA4\u0ABF\u0AB8\u0ABE\u0AA6 \u2192 /support/grievance):",
+        "1. \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0\u0A93 \u0AAA\u0ACB\u0AA4\u0ABE\u0AA8\u0AC0 \u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2 \u0AAE\u0ABE\u0A9F\u0AC7 \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0 \u0AAA\u0ACB\u0AB0\u0ACD\u0A9F\u0AB2 (/portal) \u0AAE\u0ABE\u0A82\u0AA5\u0AC0 \u0AAA\u0ACD\u0AB0\u0AA4\u0ABF\u0AB8\u0ABE\u0AA6/\u0AAB\u0AB0\u0ABF\u0AAF\u0ABE\u0AA6 \u0AAE\u0ACB\u0A95\u0AB2\u0AC0 \u0AB6\u0A95\u0AC7 \u0A9B\u0AC7.",
+        '2. \u0A85\u0AA7\u0ABF\u0A95\u0AC3\u0AA4 \u0AB8\u0ACD\u0A9F\u0ABE\u0AAB "\u0AAB\u0AB0\u0ABF\u0AAF\u0ABE\u0AA6 \u0A85\u0AA8\u0AC7 \u0AAA\u0ACD\u0AB0\u0AA4\u0ABF\u0AB8\u0ABE\u0AA6" (/support/grievance) \u0AAE\u0ABE\u0A82 \u0A9F\u0ABF\u0A95\u0ABF\u0A9F\u0AA8\u0AC0 \u0AB8\u0AAE\u0AC0\u0A95\u0ACD\u0AB7\u0ABE \u0A85\u0AA8\u0AC7 \u0AA8\u0ABF\u0AB0\u0ABE\u0A95\u0AB0\u0AA3 \u0A95\u0AB0\u0AC7 \u0A9B\u0AC7.'
+      ].join("\n")
+    }
+  },
+  {
+    id: "hospital_profile",
+    route: "/admin/organization",
+    menuLabel: "Hospitals, Depts & Beds",
+    keywords: [
+      "hospital profile",
+      "organization",
+      "branch",
+      "department",
+      "ward",
+      "bed",
+      "\u0905\u0938\u094D\u092A\u0924\u093E\u0932 \u092A\u094D\u0930\u094B\u092B\u093E\u0907\u0932",
+      "\u0935\u093F\u092D\u093E\u0917",
+      "\u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2 \u0AAA\u0ACD\u0AB0\u0ACB\u0AAB\u0ABE\u0A87\u0AB2",
+      "\u0AB5\u0ABF\u0AAD\u0ABE\u0A97"
+    ],
+    answer: {
+      en: [
+        "Verified Hospital Profile & Organization Setup (Menu: Hospitals, Depts & Beds \u2192 /admin/organization):",
+        '1. Open "Hospitals, Depts & Beds" (/admin/organization) with Admin/Owner access.',
+        "2. Update hospital profile, branches, departments, wards, and beds scoped to your tenant.",
+        '3. For logo, theme branding, WhatsApp Cloud API, Google Meet, or Payment QR settings, open "Branding & Integrations" (/admin/branding).'
+      ].join("\n"),
+      hi: [
+        "\u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u0905\u0938\u094D\u092A\u0924\u093E\u0932 \u092A\u094D\u0930\u094B\u092B\u093E\u0907\u0932 \u0938\u0947\u091F\u0905\u092A (\u092E\u0947\u0928\u0942: \u0905\u0938\u094D\u092A\u0924\u093E\u0932, \u0935\u093F\u092D\u093E\u0917 \u0914\u0930 \u092C\u0947\u0921 \u2192 /admin/organization):",
+        '1. \u090F\u0921\u092E\u093F\u0928/\u0913\u0928\u0930 \u092D\u0942\u092E\u093F\u0915\u093E \u0938\u0947 "\u0905\u0938\u094D\u092A\u0924\u093E\u0932, \u0935\u093F\u092D\u093E\u0917 \u0914\u0930 \u092C\u0947\u0921" (/admin/organization) \u0916\u094B\u0932\u0947\u0902\u0964',
+        "2. \u0905\u0938\u094D\u092A\u0924\u093E\u0932 \u092A\u094D\u0930\u094B\u092B\u093E\u0907\u0932, \u0936\u093E\u0916\u093E\u090F\u0902, \u0935\u093F\u092D\u093E\u0917, \u0935\u093E\u0930\u094D\u0921 \u0914\u0930 \u092C\u0947\u0921 \u0905\u092A\u0921\u0947\u091F \u0915\u0930\u0947\u0902\u0964",
+        '3. \u0932\u094B\u0917\u094B, \u0935\u094D\u0939\u093E\u091F\u094D\u0938\u090F\u092A, \u0917\u0942\u0917\u0932 \u092E\u0940\u091F \u0914\u0930 \u092A\u0947\u092E\u0947\u0902\u091F QR \u0915\u0947 \u0932\u093F\u090F "\u092C\u094D\u0930\u093E\u0902\u0921\u093F\u0902\u0917 \u0935 \u0907\u0902\u091F\u0940\u0917\u094D\u0930\u0947\u0936\u0928" (/admin/branding) \u0916\u094B\u0932\u0947\u0902\u0964'
+      ].join("\n"),
+      gu: [
+        "\u0A9A\u0A95\u0ABE\u0AB8\u0ABE\u0AAF\u0AC7\u0AB2 \u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2 \u0AAA\u0ACD\u0AB0\u0ACB\u0AAB\u0ABE\u0A87\u0AB2 \u0AB8\u0AC7\u0A9F\u0A85\u0AAA (\u0AAE\u0AC7\u0AA8\u0AC2: \u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2, \u0AB5\u0ABF\u0AAD\u0ABE\u0A97 \u0A85\u0AA8\u0AC7 \u0AAC\u0AC7\u0AA1 \u2192 /admin/organization):",
+        '1. \u0A8F\u0AA1\u0AAE\u0ABF\u0AA8/\u0A93\u0AA8\u0AB0 \u0AAD\u0AC2\u0AAE\u0ABF\u0A95\u0ABE\u0AA5\u0AC0 "\u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2, \u0AB5\u0ABF\u0AAD\u0ABE\u0A97 \u0A85\u0AA8\u0AC7 \u0AAC\u0AC7\u0AA1" (/admin/organization) \u0A96\u0ACB\u0AB2\u0ACB.',
+        "2. \u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2 \u0AAA\u0ACD\u0AB0\u0ACB\u0AAB\u0ABE\u0A87\u0AB2, \u0AAC\u0ACD\u0AB0\u0ABE\u0AA8\u0ACD\u0A9A, \u0AB5\u0ABF\u0AAD\u0ABE\u0A97, \u0AB5\u0ACB\u0AB0\u0ACD\u0AA1 \u0A85\u0AA8\u0AC7 \u0AAC\u0AC7\u0AA1 \u0A85\u0AAA\u0AA1\u0AC7\u0A9F \u0A95\u0AB0\u0ACB.",
+        '3. \u0AB2\u0ACB\u0A97\u0ACB, \u0AB5\u0ACB\u0A9F\u0ACD\u0AB8\u0A8F\u0AAA, \u0A97\u0AC2\u0A97\u0AB2 \u0AAE\u0AC0\u0A9F \u0A85\u0AA8\u0AC7 \u0AAA\u0AC7\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F QR \u0AAE\u0ABE\u0A9F\u0AC7 "\u0AAC\u0ACD\u0AB0\u0ABE\u0AA8\u0ACD\u0AA1\u0ABF\u0A82\u0A97 \u0A85\u0AA8\u0AC7 \u0A87\u0AA8\u0ACD\u0A9F\u0ABF\u0A97\u0ACD\u0AB0\u0AC7\u0AB6\u0AA8" (/admin/branding) \u0A96\u0ACB\u0AB2\u0ACB.'
+      ].join("\n")
+    }
+  },
+  {
+    id: "hospital_logo_and_qr",
+    route: "/admin/branding",
+    menuLabel: "Branding & Integrations",
+    keywords: [
+      "hospital logo",
+      "upload logo",
+      "branding",
+      "payment qr",
+      "hospital qr",
+      "upi qr",
+      "logo",
+      "\u0932\u094B\u0917\u094B",
+      "\u092C\u094D\u0930\u093E\u0902\u0921\u093F\u0902\u0917",
+      "\u0915\u094D\u092F\u0942\u0906\u0930",
+      "\u0AB2\u0ACB\u0A97\u0ACB",
+      "\u0AAC\u0ACD\u0AB0\u0ABE\u0AA8\u0ACD\u0AA1\u0ABF\u0A82\u0A97"
+    ],
+    answer: {
+      en: [
+        "Verified Hospital Logo & Payment QR Setup (Menu: Branding & Integrations \u2192 /admin/branding):",
+        '\u2022 Hospital Logo: Open "Branding & Integrations" (/admin/branding) \u2192 "Logo & Branding" tab to upload and save your hospital logo (applies hospital-wise to headers, bills, and PDFs).',
+        '\u2022 Billing & Payment QR: In the same screen (/admin/branding), switch to the "Billing & Payment QR" tab to configure the hospital UPI/payment QR used during billing.',
+        "\u2022 WhatsApp Cloud API and Google Meet modes are also isolated per hospital on this page."
+      ].join("\n"),
+      hi: [
+        "\u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u0905\u0938\u094D\u092A\u0924\u093E\u0932 \u0932\u094B\u0917\u094B \u0914\u0930 \u092A\u0947\u092E\u0947\u0902\u091F QR \u0938\u0947\u091F\u0905\u092A (\u092E\u0947\u0928\u0942: \u092C\u094D\u0930\u093E\u0902\u0921\u093F\u0902\u0917 \u0935 \u0907\u0902\u091F\u0940\u0917\u094D\u0930\u0947\u0936\u0928 \u2192 /admin/branding):",
+        '\u2022 \u0905\u0938\u094D\u092A\u0924\u093E\u0932 \u0932\u094B\u0917\u094B: "\u092C\u094D\u0930\u093E\u0902\u0921\u093F\u0902\u0917 \u0935 \u0907\u0902\u091F\u0940\u0917\u094D\u0930\u0947\u0936\u0928" (/admin/branding) \u092E\u0947\u0902 "Logo & Branding" \u091F\u0948\u092C \u0938\u0947 \u0932\u094B\u0917\u094B \u0905\u092A\u0932\u094B\u0921 \u0915\u0930\u0915\u0947 \u0938\u0947\u0935 \u0915\u0930\u0947\u0902\u0964',
+        '\u2022 \u092A\u0947\u092E\u0947\u0902\u091F QR: \u0909\u0938\u0940 \u092A\u0947\u091C \u092A\u0930 "Billing & Payment QR" \u091F\u0948\u092C \u0938\u0947 \u0905\u0938\u094D\u092A\u0924\u093E\u0932 \u0915\u093E UPI/\u092A\u0947\u092E\u0947\u0902\u091F QR \u0938\u0947\u091F \u0915\u0930\u0947\u0902\u0964'
+      ].join("\n"),
+      gu: [
+        "\u0A9A\u0A95\u0ABE\u0AB8\u0ABE\u0AAF\u0AC7\u0AB2 \u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2 \u0AB2\u0ACB\u0A97\u0ACB \u0A85\u0AA8\u0AC7 \u0AAA\u0AC7\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F QR \u0AB8\u0AC7\u0A9F\u0A85\u0AAA (\u0AAE\u0AC7\u0AA8\u0AC2: \u0AAC\u0ACD\u0AB0\u0ABE\u0AA8\u0ACD\u0AA1\u0ABF\u0A82\u0A97 \u0A85\u0AA8\u0AC7 \u0A87\u0AA8\u0ACD\u0A9F\u0ABF\u0A97\u0ACD\u0AB0\u0AC7\u0AB6\u0AA8 \u2192 /admin/branding):",
+        '\u2022 \u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2 \u0AB2\u0ACB\u0A97\u0ACB: "\u0AAC\u0ACD\u0AB0\u0ABE\u0AA8\u0ACD\u0AA1\u0ABF\u0A82\u0A97 \u0A85\u0AA8\u0AC7 \u0A87\u0AA8\u0ACD\u0A9F\u0ABF\u0A97\u0ACD\u0AB0\u0AC7\u0AB6\u0AA8" (/admin/branding) \u0AAE\u0ABE\u0A82 "Logo & Branding" \u0A9F\u0AC7\u0AAC\u0AA5\u0AC0 \u0AB2\u0ACB\u0A97\u0ACB \u0A85\u0AAA\u0AB2\u0ACB\u0AA1 \u0A95\u0AB0\u0AC0 \u0AB8\u0AC7\u0AB5 \u0A95\u0AB0\u0ACB.',
+        '\u2022 \u0AAA\u0AC7\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F QR: \u0AA4\u0AC7 \u0A9C \u0AAA\u0AC7\u0A9C \u0AAA\u0AB0 "Billing & Payment QR" \u0A9F\u0AC7\u0AAC\u0AA5\u0AC0 \u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2\u0AA8\u0ACB UPI/\u0AAA\u0AC7\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F QR \u0AB8\u0AC7\u0A9F \u0A95\u0AB0\u0ACB.'
+      ].join("\n")
+    }
+  },
+  {
+    id: "doctor_creation_and_visibility",
+    route: "/admin/users-roles",
+    menuLabel: "Users & Role Matrix + Doctor Schedules",
+    keywords: [
+      "create doctor",
+      "add doctor",
+      "doctor visibility",
+      "doctor not showing",
+      "doctor missing",
+      "doctor schedule",
+      "role permissions",
+      "role matrix",
+      "permissions",
+      "\u0921\u0949\u0915\u094D\u091F\u0930 \u0915\u0948\u0938\u0947 \u091C\u094B\u0921\u093C\u0947\u0902",
+      "\u0921\u0949\u0915\u094D\u091F\u0930 \u0936\u0947\u0921\u094D\u092F\u0942\u0932",
+      "\u092D\u0942\u092E\u093F\u0915\u093E\u090F\u0902",
+      "\u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0 \u0A95\u0AC7\u0AB5\u0AC0 \u0AB0\u0AC0\u0AA4\u0AC7 \u0A89\u0AAE\u0AC7\u0AB0\u0AB5\u0ABE",
+      "\u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0 \u0AB6\u0AC7\u0AA1\u0ACD\u0AAF\u0AC2\u0AB2",
+      "\u0AAD\u0AC2\u0AAE\u0ABF\u0A95\u0ABE\u0A93"
+    ],
+    answer: {
+      en: [
+        "Verified Doctor Setup, Visibility & Role Permissions:",
+        '1. Create Doctor User & Permissions: Open "Users & Role Matrix" (/admin/users-roles) and assign the Doctor role, active status, hospital/branch membership, and required permissions.',
+        '2. Configure OPD / Teleconsult Visibility: Open "Doctor Schedules" (/opd/schedules) and configure active schedules/slots for the selected hospital/branch.',
+        "3. If a doctor is missing from appointment selection, verify: (a) active user status, (b) matching hospital/branch assignment, (c) active OPD or teleconsult schedule on the selected date.",
+        '4. For Telemedicine Google Meet bookings, also configure the doctor\u2019s personal Google Meet URL under "Branding & Integrations" (/admin/branding) or Telemedicine doctor links.'
+      ].join("\n"),
+      hi: [
+        "\u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u0921\u0949\u0915\u094D\u091F\u0930 \u0938\u0947\u091F\u0905\u092A, \u0926\u0943\u0936\u094D\u092F\u0924\u093E \u0914\u0930 \u092D\u0942\u092E\u093F\u0915\u093E \u0905\u0928\u0941\u092E\u0924\u093F\u092F\u093E\u0902:",
+        '1. "\u0909\u092A\u092F\u094B\u0917\u0915\u0930\u094D\u0924\u093E \u0914\u0930 \u092D\u0942\u092E\u093F\u0915\u093E\u090F\u0902" (/admin/users-roles) \u092E\u0947\u0902 \u0921\u0949\u0915\u094D\u091F\u0930 \u0916\u093E\u0924\u093E \u092C\u0928\u093E\u090F\u0902, \u0938\u0915\u094D\u0930\u093F\u092F \u0905\u0938\u094D\u092A\u0924\u093E\u0932/\u0936\u093E\u0916\u093E \u091C\u094B\u0921\u093C\u0947\u0902 \u0914\u0930 \u092D\u0942\u092E\u093F\u0915\u093E \u0905\u0928\u0941\u092E\u0924\u093F\u092F\u093E\u0902 \u0938\u0947\u091F \u0915\u0930\u0947\u0902\u0964',
+        '2. "\u0921\u0949\u0915\u094D\u091F\u0930 \u0936\u0947\u0921\u094D\u092F\u0942\u0932" (/opd/schedules) \u092E\u0947\u0902 OPD/\u091F\u0947\u0932\u0940\u0915\u0902\u0938\u0932\u094D\u091F \u0938\u094D\u0932\u0949\u091F \u0938\u0915\u094D\u0930\u093F\u092F \u0915\u0930\u0947\u0902\u0964',
+        "3. \u092F\u0926\u093F \u0921\u0949\u0915\u094D\u091F\u0930 \u0905\u092A\u0949\u0907\u0902\u091F\u092E\u0947\u0902\u091F \u0938\u0942\u091A\u0940 \u092E\u0947\u0902 \u0928 \u0926\u093F\u0916\u0947\u0902 \u0924\u094B \u091C\u093E\u0902\u091A\u0947\u0902: \u0938\u0915\u094D\u0930\u093F\u092F \u0938\u094D\u0925\u093F\u0924\u093F, \u0938\u0939\u0940 \u0905\u0938\u094D\u092A\u0924\u093E\u0932/\u0936\u093E\u0916\u093E, \u0914\u0930 \u091A\u0941\u0928\u0940 \u0917\u0908 \u0924\u093E\u0930\u0940\u0916 \u0915\u093E \u0938\u0915\u094D\u0930\u093F\u092F \u0936\u0947\u0921\u094D\u092F\u0942\u0932\u0964"
+      ].join("\n"),
+      gu: [
+        "\u0A9A\u0A95\u0ABE\u0AB8\u0ABE\u0AAF\u0AC7\u0AB2 \u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0 \u0AB8\u0AC7\u0A9F\u0A85\u0AAA, \u0AA6\u0AC3\u0AB6\u0ACD\u0AAF\u0AA4\u0ABE \u0A85\u0AA8\u0AC7 \u0AAD\u0AC2\u0AAE\u0ABF\u0A95\u0ABE \u0AAA\u0AB0\u0AB5\u0ABE\u0AA8\u0A97\u0AC0\u0A93:",
+        '1. "\u0AB5\u0AAA\u0AB0\u0ABE\u0AB6\u0A95\u0AB0\u0ACD\u0AA4\u0ABE\u0A93 \u0A85\u0AA8\u0AC7 \u0AAD\u0AC2\u0AAE\u0ABF\u0A95\u0ABE\u0A93" (/admin/users-roles) \u0AAE\u0ABE\u0A82 \u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0 \u0A8F\u0A95\u0ABE\u0A89\u0AA8\u0ACD\u0A9F \u0AAC\u0AA8\u0ABE\u0AB5\u0ACB, \u0AB8\u0A95\u0ACD\u0AB0\u0ABF\u0AAF \u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2/\u0AAC\u0ACD\u0AB0\u0ABE\u0AA8\u0ACD\u0A9A \u0A85\u0AA8\u0AC7 \u0AAA\u0AB0\u0AB5\u0ABE\u0AA8\u0A97\u0AC0\u0A93 \u0AB8\u0AC7\u0A9F \u0A95\u0AB0\u0ACB.',
+        '2. "\u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0 \u0AB6\u0AC7\u0AA1\u0ACD\u0AAF\u0AC2\u0AB2" (/opd/schedules) \u0AAE\u0ABE\u0A82 OPD/\u0A9F\u0AC7\u0AB2\u0ABF\u0AAE\u0AC7\u0AA1\u0ABF\u0AB8\u0ABF\u0AA8 \u0AB8\u0ACD\u0AB2\u0ACB\u0A9F \u0AB8\u0A95\u0ACD\u0AB0\u0ABF\u0AAF \u0A95\u0AB0\u0ACB.',
+        "3. \u0A9C\u0ACB \u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0 \u0A8F\u0AAA\u0ACB\u0A87\u0AA8\u0ACD\u0A9F\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F \u0AAF\u0ABE\u0AA6\u0AC0\u0AAE\u0ABE\u0A82 \u0AA8 \u0AA6\u0AC7\u0A96\u0ABE\u0AAF \u0AA4\u0ACB \u0AA4\u0AAA\u0ABE\u0AB8\u0ACB: \u0AB8\u0A95\u0ACD\u0AB0\u0ABF\u0AAF \u0AB8\u0ACD\u0AA5\u0ABF\u0AA4\u0ABF, \u0AB8\u0ABE\u0A9A\u0AC0 \u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2/\u0AAC\u0ACD\u0AB0\u0ABE\u0AA8\u0ACD\u0A9A \u0A85\u0AA8\u0AC7 \u0AAA\u0AB8\u0A82\u0AA6 \u0A95\u0AB0\u0AC7\u0AB2 \u0AA4\u0ABE\u0AB0\u0AC0\u0A96\u0AA8\u0AC1\u0A82 \u0AB8\u0A95\u0ACD\u0AB0\u0ABF\u0AAF \u0AB6\u0AC7\u0AA1\u0ACD\u0AAF\u0AC2\u0AB2."
+      ].join("\n")
+    }
+  },
+  {
+    id: "opd_appointment",
+    route: "/opd/appointments",
+    menuLabel: "OPD & Appointments",
+    keywords: [
+      "opd appointment",
+      "book appointment",
+      "appointment slot",
+      "check-in",
+      "token",
+      "queue",
+      "\u0905\u092A\u0949\u0907\u0902\u091F\u092E\u0947\u0902\u091F",
+      "\u0913\u092A\u0940\u0921\u0940",
+      "\u0A8F\u0AAA\u0ACB\u0A87\u0AA8\u0ACD\u0A9F\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F",
+      "\u0A93\u0AAA\u0AC0\u0AA1\u0AC0"
+    ],
+    answer: {
+      en: [
+        "Verified OPD Appointment Workflow (Menu: OPD & Appointments \u2192 /opd/appointments):",
+        '1. Confirm the active hospital/branch and open "OPD & Appointments" (/opd/appointments).',
+        '2. Select the registered patient (or register first via "Patient Directory" \u2192 /patients).',
+        '3. Choose an active doctor and available slot from "Doctor Schedules" (/opd/schedules).',
+        "4. Confirm visit type, payment mode, and token/queue check-in. No appointment was booked by this assistant."
+      ].join("\n"),
+      hi: [
+        "\u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 OPD \u0905\u092A\u0949\u0907\u0902\u091F\u092E\u0947\u0902\u091F \u092A\u094D\u0930\u0915\u094D\u0930\u093F\u092F\u093E (\u092E\u0947\u0928\u0942: \u0913\u092A\u0940\u0921\u0940 \u0914\u0930 \u0905\u092A\u0949\u0907\u0902\u091F\u092E\u0947\u0902\u091F \u2192 /opd/appointments):",
+        '1. \u0938\u0915\u094D\u0930\u093F\u092F \u0905\u0938\u094D\u092A\u0924\u093E\u0932/\u0936\u093E\u0916\u093E \u0915\u0940 \u092A\u0941\u0937\u094D\u091F\u093F \u0915\u0930 "\u0913\u092A\u0940\u0921\u0940 \u0914\u0930 \u0905\u092A\u0949\u0907\u0902\u091F\u092E\u0947\u0902\u091F" (/opd/appointments) \u0916\u094B\u0932\u0947\u0902\u0964',
+        "2. \u092A\u0902\u091C\u0940\u0915\u0943\u0924 \u0930\u094B\u0917\u0940 \u091A\u0941\u0928\u0947\u0902 (\u092F\u093E \u092A\u0939\u0932\u0947 /patients \u092E\u0947\u0902 \u092A\u0902\u091C\u0940\u0915\u0930\u0923 \u0915\u0930\u0947\u0902)\u0964",
+        "3. \u0938\u0915\u094D\u0930\u093F\u092F \u0921\u0949\u0915\u094D\u091F\u0930 \u0935 \u0909\u092A\u0932\u092C\u094D\u0927 \u0938\u094D\u0932\u0949\u091F \u091A\u0941\u0928\u0915\u0930 \u091F\u094B\u0915\u0928/\u091A\u0947\u0915-\u0907\u0928 \u092A\u0942\u0930\u093E \u0915\u0930\u0947\u0902\u0964"
+      ].join("\n"),
+      gu: [
+        "\u0A9A\u0A95\u0ABE\u0AB8\u0ABE\u0AAF\u0AC7\u0AB2 OPD \u0A8F\u0AAA\u0ACB\u0A87\u0AA8\u0ACD\u0A9F\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F \u0AAA\u0ACD\u0AB0\u0A95\u0ACD\u0AB0\u0ABF\u0AAF\u0ABE (\u0AAE\u0AC7\u0AA8\u0AC2: \u0A93\u0AAA\u0AC0\u0AA1\u0AC0 \u0A85\u0AA8\u0AC7 \u0A8F\u0AAA\u0ACB\u0A87\u0AA8\u0ACD\u0A9F\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F \u2192 /opd/appointments):",
+        '1. \u0AB8\u0A95\u0ACD\u0AB0\u0ABF\u0AAF \u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2/\u0AAC\u0ACD\u0AB0\u0ABE\u0AA8\u0ACD\u0A9A \u0A9A\u0A95\u0ABE\u0AB8\u0AC0\u0AA8\u0AC7 "\u0A93\u0AAA\u0AC0\u0AA1\u0AC0 \u0A85\u0AA8\u0AC7 \u0A8F\u0AAA\u0ACB\u0A87\u0AA8\u0ACD\u0A9F\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F" (/opd/appointments) \u0A96\u0ACB\u0AB2\u0ACB.',
+        "2. \u0AB0\u0A9C\u0ABF\u0AB8\u0ACD\u0A9F\u0AB0\u0ACD\u0AA1 \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0 \u0AAA\u0AB8\u0A82\u0AA6 \u0A95\u0AB0\u0ACB (\u0A85\u0AA5\u0AB5\u0ABE \u0AAA\u0AB9\u0AC7\u0AB2\u0ABE /patients \u0AAE\u0ABE\u0A82 \u0AB0\u0A9C\u0ABF\u0AB8\u0ACD\u0A9F\u0ACD\u0AB0\u0AC7\u0AB6\u0AA8 \u0A95\u0AB0\u0ACB).",
+        "3. \u0AB8\u0A95\u0ACD\u0AB0\u0ABF\u0AAF \u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0 \u0A85\u0AA8\u0AC7 \u0A89\u0AAA\u0AB2\u0AAC\u0ACD\u0AA7 \u0AB8\u0ACD\u0AB2\u0ACB\u0A9F \u0AAA\u0AB8\u0A82\u0AA6 \u0A95\u0AB0\u0AC0 \u0A9F\u0ACB\u0A95\u0AA8/\u0A9A\u0AC7\u0A95-\u0A87\u0AA8 \u0AAA\u0AC2\u0AB0\u0ACD\u0AA3 \u0A95\u0AB0\u0ACB."
+      ].join("\n")
+    }
+  },
+  {
+    id: "teleconsultation_google_meet",
+    route: "/telemedicine",
+    menuLabel: "Telemedicine (Video)",
+    keywords: [
+      "teleconsult",
+      "telemedicine",
+      "video consultation",
+      "google meet",
+      "meeting link",
+      "doctor meeting",
+      "\u091F\u0947\u0932\u0940\u092E\u0947\u0921\u093F\u0938\u093F\u0928",
+      "\u091F\u0947\u0932\u0940\u0915\u0902\u0938\u0932\u094D\u091F",
+      "\u0917\u0942\u0917\u0932 \u092E\u0940\u091F",
+      "\u0A9F\u0AC7\u0AB2\u0ABF\u0AAE\u0AC7\u0AA1\u0ABF\u0AB8\u0ABF\u0AA8",
+      "\u0A97\u0AC2\u0A97\u0AB2 \u0AAE\u0AC0\u0A9F",
+      "\u0AB5\u0ABF\u0AA1\u0ABF\u0AAF\u0ACB"
+    ],
+    answer: {
+      en: [
+        "Verified Teleconsultation & Doctor-Wise Google Meet Workflow (Menu: Telemedicine (Video) \u2192 /telemedicine):",
+        '1. Open "Telemedicine (Video)" (/telemedicine) to book, manage, or start video consultations scoped by hospital.',
+        '2. Doctor-Wise Google Meet Mode: Configure "Google Meet \u2014 Doctor-Wise Manual Links (No API)" inside "Branding & Integrations" (/admin/branding). Each doctor gets their own saved Google Meet URL so parallel consultations do not collide.',
+        "3. When starting a teleconsultation, the system resolves only the assigned doctor\u2019s configured link and never leaks meeting URLs before booking.",
+        "4. Doctors can also launch consultations from their scheduled teleconsult link (/teleconsult/doctor/:appointmentId) or from /telemedicine."
+      ].join("\n"),
+      hi: [
+        "\u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u091F\u0947\u0932\u0940\u0915\u0902\u0938\u0932\u094D\u091F\u0947\u0936\u0928 \u0914\u0930 \u0921\u0949\u0915\u094D\u091F\u0930-\u0935\u093E\u0930 \u0917\u0942\u0917\u0932 \u092E\u0940\u091F \u092A\u094D\u0930\u0915\u094D\u0930\u093F\u092F\u093E (\u092E\u0947\u0928\u0942: \u091F\u0947\u0932\u0940\u092E\u0947\u0921\u093F\u0938\u093F\u0928 (\u0935\u0940\u0921\u093F\u092F\u094B) \u2192 /telemedicine):",
+        '1. \u0935\u0940\u0921\u093F\u092F\u094B \u092A\u0930\u093E\u092E\u0930\u094D\u0936 \u092C\u0941\u0915 \u092F\u093E \u0936\u0941\u0930\u0942 \u0915\u0930\u0928\u0947 \u0915\u0947 \u0932\u093F\u090F "\u091F\u0947\u0932\u0940\u092E\u0947\u0921\u093F\u0938\u093F\u0928 (\u0935\u0940\u0921\u093F\u092F\u094B)" (/telemedicine) \u0916\u094B\u0932\u0947\u0902\u0964',
+        '2. "\u092C\u094D\u0930\u093E\u0902\u0921\u093F\u0902\u0917 \u0935 \u0907\u0902\u091F\u0940\u0917\u094D\u0930\u0947\u0936\u0928" (/admin/branding) \u092E\u0947\u0902 "Google Meet \u2014 Doctor-Wise Manual Links (No API)" \u091A\u0941\u0928\u0915\u0930 \u092A\u094D\u0930\u0924\u094D\u092F\u0947\u0915 \u0921\u0949\u0915\u094D\u091F\u0930 \u0915\u093E \u0905\u0932\u0917 \u0917\u0942\u0917\u0932 \u092E\u0940\u091F \u0932\u093F\u0902\u0915 \u0938\u0947\u0935 \u0915\u0930\u0947\u0902\u0964',
+        "3. \u092A\u0930\u093E\u092E\u0930\u094D\u0936 \u0936\u0941\u0930\u0942 \u0915\u0930\u0924\u0947 \u0938\u092E\u092F \u0938\u093F\u0938\u094D\u091F\u092E \u0915\u0947\u0935\u0932 \u0928\u093F\u0930\u094D\u0927\u093E\u0930\u093F\u0924 \u0921\u0949\u0915\u094D\u091F\u0930 \u0915\u093E \u0938\u0941\u0930\u0915\u094D\u0937\u093F\u0924 \u0932\u093F\u0902\u0915 \u0916\u094B\u0932\u0924\u093E \u0939\u0948\u0964"
+      ].join("\n"),
+      gu: [
+        "\u0A9A\u0A95\u0ABE\u0AB8\u0ABE\u0AAF\u0AC7\u0AB2 \u0A9F\u0AC7\u0AB2\u0ABF\u0AAE\u0AC7\u0AA1\u0ABF\u0AB8\u0ABF\u0AA8 \u0A85\u0AA8\u0AC7 \u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0-\u0AB5\u0ABE\u0AB0 \u0A97\u0AC2\u0A97\u0AB2 \u0AAE\u0AC0\u0A9F \u0AAA\u0ACD\u0AB0\u0A95\u0ACD\u0AB0\u0ABF\u0AAF\u0ABE (\u0AAE\u0AC7\u0AA8\u0AC2: \u0A9F\u0AC7\u0AB2\u0ABF\u0AAE\u0AC7\u0AA1\u0ABF\u0AB8\u0ABF\u0AA8 (\u0AB5\u0ABF\u0AA1\u0ABF\u0AAF\u0ACB) \u2192 /telemedicine):",
+        '1. \u0AB5\u0ABF\u0AA1\u0ABF\u0AAF\u0ACB \u0AAA\u0AB0\u0ABE\u0AAE\u0AB0\u0ACD\u0AB6 \u0AAC\u0AC1\u0A95 \u0A85\u0AA5\u0AB5\u0ABE \u0AB6\u0AB0\u0AC2 \u0A95\u0AB0\u0AB5\u0ABE \u0AAE\u0ABE\u0A9F\u0AC7 "\u0A9F\u0AC7\u0AB2\u0ABF\u0AAE\u0AC7\u0AA1\u0ABF\u0AB8\u0ABF\u0AA8 (\u0AB5\u0ABF\u0AA1\u0ABF\u0AAF\u0ACB)" (/telemedicine) \u0A96\u0ACB\u0AB2\u0ACB.',
+        '2. "\u0AAC\u0ACD\u0AB0\u0ABE\u0AA8\u0ACD\u0AA1\u0ABF\u0A82\u0A97 \u0A85\u0AA8\u0AC7 \u0A87\u0AA8\u0ACD\u0A9F\u0ABF\u0A97\u0ACD\u0AB0\u0AC7\u0AB6\u0AA8" (/admin/branding) \u0AAE\u0ABE\u0A82 "Google Meet \u2014 Doctor-Wise Manual Links (No API)" \u0AAA\u0AB8\u0A82\u0AA6 \u0A95\u0AB0\u0AC0 \u0AA6\u0AB0\u0AC7\u0A95 \u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0\u0AA8\u0AC0 \u0A85\u0AB2\u0A97 \u0A97\u0AC2\u0A97\u0AB2 \u0AAE\u0AC0\u0A9F \u0AB2\u0ABF\u0A82\u0A95 \u0AB8\u0AC7\u0AB5 \u0A95\u0AB0\u0ACB.',
+        "3. \u0AAA\u0AB0\u0ABE\u0AAE\u0AB0\u0ACD\u0AB6 \u0AB6\u0AB0\u0AC2 \u0A95\u0AB0\u0AA4\u0AC0 \u0AB5\u0A96\u0AA4\u0AC7 \u0AB8\u0ABF\u0AB8\u0ACD\u0A9F\u0AAE \u0AAE\u0ABE\u0AA4\u0ACD\u0AB0 \u0AA8\u0ABF\u0AAF\u0AC1\u0A95\u0ACD\u0AA4 \u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0\u0AA8\u0AC0 \u0AB8\u0AC1\u0AB0\u0A95\u0ACD\u0AB7\u0ABF\u0AA4 \u0AB2\u0ABF\u0A82\u0A95 \u0A96\u0ACB\u0AB2\u0AC7 \u0A9B\u0AC7."
+      ].join("\n")
+    }
+  },
+  {
+    id: "lab_pdf_and_portal_visibility",
+    route: "/lis",
+    menuLabel: "Laboratory (LIS)",
+    keywords: [
+      "lab report",
+      "lab pdf",
+      "print pdf",
+      "lab catalog",
+      "multiple lab",
+      "released",
+      "verified",
+      "validated",
+      "patient portal report",
+      "lis",
+      "\u0932\u0948\u092C \u0930\u093F\u092A\u094B\u0930\u094D\u091F",
+      "\u0932\u0948\u092C \u092A\u0940\u0921\u0940\u090F\u092B",
+      "\u092A\u094D\u0930\u092F\u094B\u0917\u0936\u093E\u0932\u093E",
+      "\u0AB2\u0AC7\u0AAC \u0AB0\u0ABF\u0AAA\u0ACB\u0AB0\u0ACD\u0A9F",
+      "\u0AB2\u0AC7\u0AAC \u0AAA\u0AC0\u0AA1\u0AC0\u0A8F\u0AAB",
+      "\u0AB2\u0AC7\u0AAC\u0ACB\u0AB0\u0AC7\u0A9F\u0AB0\u0AC0"
+    ],
+    answer: {
+      en: [
+        "Verified Laboratory (LIS), Report PDF & Patient Portal Visibility (Menu: Laboratory (LIS) \u2192 /lis):",
+        "1. Independent Lifecycle per Investigation: ORDERED \u2192 COLLECTED \u2192 RECEIVED \u2192 IN PROCESS \u2192 RESULTED \u2192 VERIFIED \u2192 VALIDATED \u2192 RELEASED.",
+        "2. Multiple investigations on the same order progress independently \u2014 one pending test does not block another released report PDF.",
+        '3. Draft / Verified previews are watermarked "DRAFT - NOT RELEASED" for staff review only and stay hidden from the Patient Portal.',
+        "4. After authorized pathologist validation and release (status = RELEASED), the final PDF becomes visible inside Patient Portal (/portal \u2192 Records & Rx \u2192 Lab) strictly scoped to that patient.",
+        "5. Lab catalog/test definitions are managed inside Laboratory (LIS) (/lis) and Services & Pricing (/admin/services)."
+      ].join("\n"),
+      hi: [
+        "\u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u092A\u094D\u0930\u092F\u094B\u0917\u0936\u093E\u0932\u093E (LIS), \u0930\u093F\u092A\u094B\u0930\u094D\u091F PDF \u0914\u0930 \u0930\u094B\u0917\u0940 \u092A\u094B\u0930\u094D\u091F\u0932 \u0926\u0943\u0936\u094D\u092F\u0924\u093E (\u092E\u0947\u0928\u0942: \u092A\u094D\u0930\u092F\u094B\u0917\u0936\u093E\u0932\u093E (LIS) \u2192 /lis):",
+        "1. \u092A\u094D\u0930\u0924\u094D\u092F\u0947\u0915 \u091C\u093E\u0902\u091A \u0915\u0940 \u0938\u094D\u0935\u0924\u0902\u0924\u094D\u0930 \u092A\u094D\u0930\u0915\u094D\u0930\u093F\u092F\u093E \u0939\u0948: ORDERED \u2192 COLLECTED \u2192 RECEIVED \u2192 IN PROCESS \u2192 RESULTED \u2192 VERIFIED \u2192 VALIDATED \u2192 RELEASED\u0964",
+        '2. \u0921\u094D\u0930\u093E\u092B\u094D\u091F/\u0935\u0947\u0930\u093F\u092B\u093E\u0907\u0921 \u092A\u094D\u0930\u0940\u0935\u094D\u092F\u0942 \u092A\u0930 "DRAFT - NOT RELEASED" \u0935\u0949\u091F\u0930\u092E\u093E\u0930\u094D\u0915 \u0930\u0939\u0924\u093E \u0939\u0948 \u0914\u0930 \u0935\u0947 \u0930\u094B\u0917\u0940 \u092A\u094B\u0930\u094D\u091F\u0932 \u092A\u0930 \u0928\u0939\u0940\u0902 \u0926\u093F\u0916\u0924\u0947\u0964',
+        "3. \u0905\u0927\u093F\u0915\u0943\u0924 \u092A\u0948\u0925\u094B\u0932\u0949\u091C\u093F\u0938\u094D\u091F \u0926\u094D\u0935\u093E\u0930\u093E VALIDATED \u0914\u0930 RELEASED \u0939\u094B\u0928\u0947 \u092A\u0930 \u0905\u0902\u0924\u093F\u092E PDF \u0930\u094B\u0917\u0940 \u092A\u094B\u0930\u094D\u091F\u0932 (/portal \u2192 Records & Rx \u2192 Lab) \u092E\u0947\u0902 \u0915\u0947\u0935\u0932 \u0938\u0902\u092C\u0902\u0927\u093F\u0924 \u0930\u094B\u0917\u0940 \u0915\u094B \u0926\u093F\u0916\u0924\u0940 \u0939\u0948\u0964"
+      ].join("\n"),
+      gu: [
+        "\u0A9A\u0A95\u0ABE\u0AB8\u0ABE\u0AAF\u0AC7\u0AB2 \u0AB2\u0AC7\u0AAC\u0ACB\u0AB0\u0AC7\u0A9F\u0AB0\u0AC0 (LIS), \u0AB0\u0ABF\u0AAA\u0ACB\u0AB0\u0ACD\u0A9F PDF \u0A85\u0AA8\u0AC7 \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0 \u0AAA\u0ACB\u0AB0\u0ACD\u0A9F\u0AB2 \u0AA6\u0AC3\u0AB6\u0ACD\u0AAF\u0AA4\u0ABE (\u0AAE\u0AC7\u0AA8\u0AC2: \u0AB2\u0AC7\u0AAC\u0ACB\u0AB0\u0AC7\u0A9F\u0AB0\u0AC0 (LIS) \u2192 /lis):",
+        "1. \u0AA6\u0AB0\u0AC7\u0A95 \u0A9F\u0AC7\u0AB8\u0ACD\u0A9F\u0AA8\u0AC0 \u0AB8\u0ACD\u0AB5\u0AA4\u0A82\u0AA4\u0ACD\u0AB0 \u0AAA\u0ACD\u0AB0\u0A95\u0ACD\u0AB0\u0ABF\u0AAF\u0ABE \u0A9B\u0AC7: ORDERED \u2192 COLLECTED \u2192 RECEIVED \u2192 IN PROCESS \u2192 RESULTED \u2192 VERIFIED \u2192 VALIDATED \u2192 RELEASED.",
+        '2. \u0AA1\u0ACD\u0AB0\u0ABE\u0AAB\u0ACD\u0A9F/\u0AB5\u0AC7\u0AB0\u0ABF\u0AAB\u0ABE\u0A87\u0AA1 \u0AAA\u0ACD\u0AB0\u0ABF\u0AB5\u0ACD\u0AAF\u0AC2 \u0AAA\u0AB0 "DRAFT - NOT RELEASED" \u0AB5\u0ACB\u0A9F\u0AB0\u0AAE\u0ABE\u0AB0\u0ACD\u0A95 \u0AB0\u0AB9\u0AC7 \u0A9B\u0AC7 \u0A85\u0AA8\u0AC7 \u0AA4\u0AC7 \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0 \u0AAA\u0ACB\u0AB0\u0ACD\u0A9F\u0AB2\u0AAE\u0ABE\u0A82 \u0AA6\u0AC7\u0A96\u0ABE\u0AA4\u0ABE \u0AA8\u0AA5\u0AC0.',
+        "3. \u0A85\u0AA7\u0ABF\u0A95\u0AC3\u0AA4 \u0AAA\u0AC7\u0AA5\u0ACB\u0AB2\u0ACB\u0A9C\u0ABF\u0AB8\u0ACD\u0A9F \u0AA6\u0ACD\u0AB5\u0ABE\u0AB0\u0ABE VALIDATED \u0A85\u0AA8\u0AC7 RELEASED \u0AA5\u0AAF\u0ABE \u0AAA\u0A9B\u0AC0 \u0A85\u0A82\u0AA4\u0ABF\u0AAE PDF \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0 \u0AAA\u0ACB\u0AB0\u0ACD\u0A9F\u0AB2 (/portal \u2192 Records & Rx \u2192 Lab) \u0AAE\u0ABE\u0A82 \u0AAE\u0ABE\u0AA4\u0ACD\u0AB0 \u0AA4\u0AC7 \u0A9C \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0\u0AA8\u0AC7 \u0AA6\u0AC7\u0A96\u0ABE\u0AAF \u0A9B\u0AC7."
+      ].join("\n")
+    }
+  },
+  {
+    id: "pharmacy_fefo",
+    route: "/pharmacy",
+    menuLabel: "Pharmacy & Narcotics",
+    keywords: [
+      "pharmacy",
+      "fefo",
+      "expiry",
+      "dispense",
+      "narcotics",
+      "schedule h",
+      "\u092B\u093E\u0930\u094D\u092E\u0947\u0938\u0940",
+      "\u090F\u0915\u094D\u0938\u092A\u093E\u092F\u0930\u0940",
+      "\u0AAB\u0ABE\u0AB0\u0ACD\u0AAE\u0AB8\u0AC0",
+      "\u0A8F\u0A95\u0ACD\u0AB8\u0AAA\u0ABE\u0AAF\u0AB0\u0AC0"
+    ],
+    answer: {
+      en: [
+        "Verified Pharmacy & FEFO Workflow (Menu: Pharmacy & Narcotics \u2192 /pharmacy):",
+        "1. Follow FEFO (First-Expiry-First-Out) batch selection when dispensing medicines.",
+        "2. Review 30/60/90-day expiry alerts inside Pharmacy (/pharmacy) to prevent expired stock dispensing.",
+        "3. Verify active signed prescription and Schedule H/H1/X narcotics register entries before completing dispense."
+      ].join("\n"),
+      hi: [
+        "\u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u092B\u093E\u0930\u094D\u092E\u0947\u0938\u0940 \u0914\u0930 FEFO \u092A\u094D\u0930\u0915\u094D\u0930\u093F\u092F\u093E (\u092E\u0947\u0928\u0942: \u092B\u093E\u0930\u094D\u092E\u0947\u0938\u0940 \u0914\u0930 \u0928\u093E\u0930\u0915\u094B\u091F\u093F\u0915\u094D\u0938 \u2192 /pharmacy):",
+        "1. \u0926\u0935\u093E \u0926\u0947\u0924\u0947 \u0938\u092E\u092F FEFO (\u092A\u0939\u0932\u0947 \u090F\u0915\u094D\u0938\u092A\u093E\u092F\u0930 \u0939\u094B\u0928\u0947 \u0935\u093E\u0932\u093E \u092C\u0948\u091A \u092A\u0939\u0932\u0947) \u0928\u093F\u092F\u092E \u0915\u093E \u092A\u093E\u0932\u0928 \u0915\u0930\u0947\u0902\u0964",
+        "2. 30/60/90 \u0926\u093F\u0928 \u0915\u0947 \u090F\u0915\u094D\u0938\u092A\u093E\u092F\u0930\u0940 \u0905\u0932\u0930\u094D\u091F \u0928\u093F\u092F\u092E\u093F\u0924 \u091C\u093E\u0902\u091A\u0947\u0902 \u0914\u0930 \u0936\u0947\u0921\u094D\u092F\u0942\u0932 H/H1/X \u0930\u091C\u093F\u0938\u094D\u091F\u0930 \u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u0915\u0930\u0947\u0902\u0964"
+      ].join("\n"),
+      gu: [
+        "\u0A9A\u0A95\u0ABE\u0AB8\u0ABE\u0AAF\u0AC7\u0AB2 \u0AAB\u0ABE\u0AB0\u0ACD\u0AAE\u0AB8\u0AC0 \u0A85\u0AA8\u0AC7 FEFO \u0AAA\u0ACD\u0AB0\u0A95\u0ACD\u0AB0\u0ABF\u0AAF\u0ABE (\u0AAE\u0AC7\u0AA8\u0AC2: \u0AAB\u0ABE\u0AB0\u0ACD\u0AAE\u0AB8\u0AC0 \u0A85\u0AA8\u0AC7 \u0AA8\u0ABE\u0AB0\u0ACD\u0A95\u0ACB\u0A9F\u0ABF\u0A95\u0ACD\u0AB8 \u2192 /pharmacy):",
+        "1. \u0AA6\u0AB5\u0ABE \u0A86\u0AAA\u0AA4\u0AC0 \u0AB5\u0A96\u0AA4\u0AC7 FEFO (\u0AAA\u0AB9\u0AC7\u0AB2\u0ABE \u0A8F\u0A95\u0ACD\u0AB8\u0AAA\u0ABE\u0AAF\u0AB0 \u0AA5\u0AA4\u0ACB \u0AAC\u0AC7\u0A9A \u0AAA\u0AB9\u0AC7\u0AB2\u0ABE) \u0AA8\u0ABF\u0AAF\u0AAE\u0AA8\u0AC1\u0A82 \u0AAA\u0ABE\u0AB2\u0AA8 \u0A95\u0AB0\u0ACB.",
+        "2. 30/60/90 \u0AA6\u0ABF\u0AB5\u0AB8\u0AA8\u0ABE \u0A8F\u0A95\u0ACD\u0AB8\u0AAA\u0ABE\u0AAF\u0AB0\u0AC0 \u0A8F\u0AB2\u0AB0\u0ACD\u0A9F \u0AA8\u0ABF\u0AAF\u0AAE\u0ABF\u0AA4 \u0AA4\u0AAA\u0ABE\u0AB8\u0ACB \u0A85\u0AA8\u0AC7 \u0AB6\u0AC7\u0AA1\u0ACD\u0AAF\u0AC2\u0AB2 H/H1/X \u0AB0\u0A9C\u0ABF\u0AB8\u0ACD\u0A9F\u0AB0 \u0A9A\u0A95\u0ABE\u0AB8\u0ACB."
+      ].join("\n")
+    }
+  },
+  {
+    id: "billing_workflow",
+    route: "/billing",
+    menuLabel: "Billing & Accounts",
+    keywords: [
+      "billing",
+      "invoice",
+      "receipt",
+      "refund",
+      "tpa",
+      "claim",
+      "unbilled",
+      "\u092C\u093F\u0932\u093F\u0902\u0917",
+      "\u092C\u093F\u0932",
+      "\u0AAC\u0ABF\u0AB2\u0ABF\u0A82\u0A97",
+      "\u0AAC\u0ABF\u0AB2"
+    ],
+    answer: {
+      en: [
+        "Verified Billing & Accounts Workflow (Menu: Billing & Accounts \u2192 /billing):",
+        '1. Open "Billing & Accounts" (/billing) to prepare invoices, collect payments (Cash/Card/UPI/Hospital QR), and issue receipts.',
+        "2. Run pre-discharge checks for unbilled bed days, MAR charges, or stale unbilled charges (>7 days).",
+        '3. For insurance/TPA claims, open "Insurance / TPA" (/insurance). Hospital Payment QR is configured under "Branding & Integrations" (/admin/branding).'
+      ].join("\n"),
+      hi: [
+        "\u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u092C\u093F\u0932\u093F\u0902\u0917 \u0914\u0930 \u0932\u0947\u0916\u093E \u092A\u094D\u0930\u0915\u094D\u0930\u093F\u092F\u093E (\u092E\u0947\u0928\u0942: \u092C\u093F\u0932\u093F\u0902\u0917 \u0914\u0930 \u0932\u0947\u0916\u093E \u2192 /billing):",
+        '1. \u0907\u0928\u0935\u0949\u0907\u0938 \u092C\u0928\u093E\u0928\u0947 \u0914\u0930 \u092D\u0941\u0917\u0924\u093E\u0928 \u0932\u0947\u0928\u0947 \u0915\u0947 \u0932\u093F\u090F "\u092C\u093F\u0932\u093F\u0902\u0917 \u0914\u0930 \u0932\u0947\u0916\u093E" (/billing) \u0916\u094B\u0932\u0947\u0902\u0964',
+        "2. \u0921\u093F\u0938\u094D\u091A\u093E\u0930\u094D\u091C \u0938\u0947 \u092A\u0939\u0932\u0947 \u0905\u0928\u092C\u093F\u0932\u094D\u0921 \u091A\u093E\u0930\u094D\u091C \u0914\u0930 TPA \u0926\u093E\u0935\u094B\u0902 (/insurance) \u0915\u0940 \u091C\u093E\u0902\u091A \u0915\u0930\u0947\u0902\u0964"
+      ].join("\n"),
+      gu: [
+        "\u0A9A\u0A95\u0ABE\u0AB8\u0ABE\u0AAF\u0AC7\u0AB2 \u0AAC\u0ABF\u0AB2\u0ABF\u0A82\u0A97 \u0A85\u0AA8\u0AC7 \u0A8F\u0A95\u0ABE\u0A89\u0AA8\u0ACD\u0A9F\u0ACD\u0AB8 \u0AAA\u0ACD\u0AB0\u0A95\u0ACD\u0AB0\u0ABF\u0AAF\u0ABE (\u0AAE\u0AC7\u0AA8\u0AC2: \u0AAC\u0ABF\u0AB2\u0ABF\u0A82\u0A97 \u0A85\u0AA8\u0AC7 \u0A8F\u0A95\u0ABE\u0A89\u0AA8\u0ACD\u0A9F\u0ACD\u0AB8 \u2192 /billing):",
+        '1. \u0A87\u0AA8\u0ACD\u0AB5\u0ACB\u0A87\u0AB8 \u0AAC\u0AA8\u0ABE\u0AB5\u0AB5\u0ABE \u0A85\u0AA8\u0AC7 \u0A9A\u0AC1\u0A95\u0AB5\u0AA3\u0AC0 \u0AAE\u0AC7\u0AB3\u0AB5\u0AB5\u0ABE \u0AAE\u0ABE\u0A9F\u0AC7 "\u0AAC\u0ABF\u0AB2\u0ABF\u0A82\u0A97 \u0A85\u0AA8\u0AC7 \u0A8F\u0A95\u0ABE\u0A89\u0AA8\u0ACD\u0A9F\u0ACD\u0AB8" (/billing) \u0A96\u0ACB\u0AB2\u0ACB.',
+        "2. \u0AA1\u0ABF\u0AB8\u0ACD\u0A9A\u0ABE\u0AB0\u0ACD\u0A9C \u0AAA\u0AB9\u0AC7\u0AB2\u0ABE \u0A85\u0AA8\u0AAC\u0ABF\u0AB2\u0ACD\u0AA1 \u0A9A\u0ABE\u0AB0\u0ACD\u0A9C \u0A85\u0AA8\u0AC7 TPA \u0AA6\u0ABE\u0AB5\u0ABE\u0A93 (/insurance) \u0A9A\u0A95\u0ABE\u0AB8\u0ACB."
+      ].join("\n")
+    }
+  },
+  {
+    id: "dietary_kitchen",
+    route: "/support/dietary",
+    menuLabel: "Dietary & Kitchen",
+    keywords: [
+      "diet",
+      "dietary",
+      "kitchen",
+      "meal",
+      "\u0906\u0939\u093E\u0930",
+      "\u0930\u0938\u094B\u0908",
+      "\u0A86\u0AB9\u0ABE\u0AB0",
+      "\u0AB0\u0AB8\u0ACB\u0AA1\u0AC1\u0A82"
+    ],
+    answer: {
+      en: [
+        "Verified Dietary & Kitchen Workflow (Menu: Dietary & Kitchen \u2192 /support/dietary):",
+        '1. Open "Dietary & Kitchen" (/support/dietary) to review inpatient diet orders, meal prep schedules, and dietary restrictions.',
+        "2. Coordinate updates with ward nursing staff in IPD & Nursing (/ipd) before marking meals delivered."
+      ].join("\n"),
+      hi: [
+        "\u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u0906\u0939\u093E\u0930 \u090F\u0935\u0902 \u0930\u0938\u094B\u0908 \u092A\u094D\u0930\u0915\u094D\u0930\u093F\u092F\u093E (\u092E\u0947\u0928\u0942: \u0906\u0939\u093E\u0930 \u090F\u0935\u0902 \u0930\u0938\u094B\u0908 \u2192 /support/dietary):",
+        '1. \u092D\u0930\u094D\u0924\u0940 \u092E\u0930\u0940\u091C\u094B\u0902 \u0915\u0947 \u0921\u093E\u0907\u091F \u0911\u0930\u094D\u0921\u0930 \u0914\u0930 \u092D\u094B\u091C\u0928 \u0936\u0947\u0921\u094D\u092F\u0942\u0932 \u0926\u0947\u0916\u0928\u0947 \u0915\u0947 \u0932\u093F\u090F "\u0906\u0939\u093E\u0930 \u090F\u0935\u0902 \u0930\u0938\u094B\u0908" (/support/dietary) \u0916\u094B\u0932\u0947\u0902\u0964'
+      ].join("\n"),
+      gu: [
+        "\u0A9A\u0A95\u0ABE\u0AB8\u0ABE\u0AAF\u0AC7\u0AB2 \u0A86\u0AB9\u0ABE\u0AB0 \u0A85\u0AA8\u0AC7 \u0AB0\u0AB8\u0ACB\u0AA1\u0AC1\u0A82 \u0AAA\u0ACD\u0AB0\u0A95\u0ACD\u0AB0\u0ABF\u0AAF\u0ABE (\u0AAE\u0AC7\u0AA8\u0AC2: \u0A86\u0AB9\u0ABE\u0AB0 \u0A85\u0AA8\u0AC7 \u0AB0\u0AB8\u0ACB\u0AA1\u0AC1\u0A82 \u2192 /support/dietary):",
+        '1. \u0AA6\u0ABE\u0A96\u0AB2 \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0\u0A93\u0AA8\u0ABE \u0AA1\u0ABE\u0AAF\u0AC7\u0A9F \u0A93\u0AB0\u0ACD\u0AA1\u0AB0 \u0A85\u0AA8\u0AC7 \u0AAD\u0ACB\u0A9C\u0AA8 \u0AB6\u0AC7\u0AA1\u0ACD\u0AAF\u0AC2\u0AB2 \u0A9C\u0ACB\u0AB5\u0ABE \u0AAE\u0ABE\u0A9F\u0AC7 "\u0A86\u0AB9\u0ABE\u0AB0 \u0A85\u0AA8\u0AC7 \u0AB0\u0AB8\u0ACB\u0AA1\u0AC1\u0A82" (/support/dietary) \u0A96\u0ACB\u0AB2\u0ACB.'
+      ].join("\n")
+    }
+  },
+  {
+    id: "operation_theatre",
+    route: "/ot",
+    menuLabel: "Operation Theatre",
+    keywords: [
+      "operation theatre",
+      "ot schedule",
+      "surgery",
+      "ot",
+      "\u0911\u092A\u0930\u0947\u0936\u0928 \u0925\u093F\u090F\u091F\u0930",
+      "\u0938\u0930\u094D\u091C\u0930\u0940",
+      "\u0A93\u0AAA\u0AB0\u0AC7\u0AB6\u0AA8 \u0AA5\u0ABF\u0AAF\u0AC7\u0A9F\u0AB0",
+      "\u0AB8\u0AB0\u0ACD\u0A9C\u0AB0\u0AC0"
+    ],
+    answer: {
+      en: [
+        "Verified Operation Theatre Workflow (Menu: Operation Theatre \u2192 /ot):",
+        '1. Open "Operation Theatre" (/ot) to view OT bookings, pre-op checklists, theatre readiness, and post-op handoff notes.',
+        "2. Confirm surgeon/anesthetist assignment and patient consent before proceeding."
+      ].join("\n"),
+      hi: [
+        "\u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u0911\u092A\u0930\u0947\u0936\u0928 \u0925\u093F\u090F\u091F\u0930 \u092A\u094D\u0930\u0915\u094D\u0930\u093F\u092F\u093E (\u092E\u0947\u0928\u0942: \u0911\u092A\u0930\u0947\u0936\u0928 \u0925\u093F\u090F\u091F\u0930 (OT) \u2192 /ot):",
+        '1. OT \u092C\u0941\u0915\u093F\u0902\u0917, \u092A\u094D\u0930\u0940-\u0911\u092A \u091A\u0947\u0915\u0932\u093F\u0938\u094D\u091F \u0914\u0930 \u092A\u094B\u0938\u094D\u091F-\u0911\u092A \u0928\u094B\u091F\u094D\u0938 \u0915\u0947 \u0932\u093F\u090F "\u0911\u092A\u0930\u0947\u0936\u0928 \u0925\u093F\u090F\u091F\u0930 (OT)" (/ot) \u0916\u094B\u0932\u0947\u0902\u0964'
+      ].join("\n"),
+      gu: [
+        "\u0A9A\u0A95\u0ABE\u0AB8\u0ABE\u0AAF\u0AC7\u0AB2 \u0A93\u0AAA\u0AB0\u0AC7\u0AB6\u0AA8 \u0AA5\u0ABF\u0AAF\u0AC7\u0A9F\u0AB0 \u0AAA\u0ACD\u0AB0\u0A95\u0ACD\u0AB0\u0ABF\u0AAF\u0ABE (\u0AAE\u0AC7\u0AA8\u0AC2: \u0A93\u0AAA\u0AB0\u0AC7\u0AB6\u0AA8 \u0AA5\u0ABF\u0AAF\u0AC7\u0A9F\u0AB0 (OT) \u2192 /ot):",
+        '1. OT \u0AAC\u0AC1\u0A95\u0ABF\u0A82\u0A97, \u0AAA\u0ACD\u0AB0\u0AC0-\u0A93\u0AAA \u0A9A\u0AC7\u0A95\u0AB2\u0ABF\u0AB8\u0ACD\u0A9F \u0A85\u0AA8\u0AC7 \u0AAA\u0ACB\u0AB8\u0ACD\u0A9F-\u0A93\u0AAA \u0AA8\u0ACB\u0A9F\u0ACD\u0AB8 \u0AAE\u0ABE\u0A9F\u0AC7 "\u0A93\u0AAA\u0AB0\u0AC7\u0AB6\u0AA8 \u0AA5\u0ABF\u0AAF\u0AC7\u0A9F\u0AB0 (OT)" (/ot) \u0A96\u0ACB\u0AB2\u0ACB.'
+      ].join("\n")
+    }
+  },
+  {
+    id: "patient_portal",
+    route: "/portal",
+    menuLabel: "Patient Portal (PWA)",
+    keywords: [
+      "patient portal",
+      "portal",
+      "pwa",
+      "\u0930\u094B\u0917\u0940 \u092A\u094B\u0930\u094D\u091F\u0932",
+      "\u0AA6\u0AB0\u0ACD\u0AA6\u0AC0 \u0AAA\u0ACB\u0AB0\u0ACD\u0A9F\u0AB2"
+    ],
+    answer: {
+      en: [
+        "Verified Patient Portal (Menu: Patient Portal (PWA) \u2192 /portal):",
+        "\u2022 Registered patients sign in to view only their own appointments, released lab reports (RELEASED status only), prescriptions, and hospital feedback/grievance submissions.",
+        "\u2022 Staff-only Assistive AI endpoints are strictly isolated and blocked from patient portal sessions."
+      ].join("\n"),
+      hi: [
+        "\u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u0930\u094B\u0917\u0940 \u092A\u094B\u0930\u094D\u091F\u0932 (\u092E\u0947\u0928\u0942: \u0930\u094B\u0917\u0940 \u092A\u094B\u0930\u094D\u091F\u0932 (PWA) \u2192 /portal):",
+        "\u2022 \u092A\u0902\u091C\u0940\u0915\u0943\u0924 \u0930\u094B\u0917\u0940 \u0915\u0947\u0935\u0932 \u0905\u092A\u0928\u0947 \u0905\u092A\u0949\u0907\u0902\u091F\u092E\u0947\u0902\u091F, RELEASED \u0932\u0948\u092C \u0930\u093F\u092A\u094B\u0930\u094D\u091F, \u092A\u094D\u0930\u093F\u0938\u094D\u0915\u094D\u0930\u093F\u092A\u094D\u0936\u0928 \u0914\u0930 \u092B\u0940\u0921\u092C\u0948\u0915 \u0926\u0947\u0916 \u0938\u0915\u0924\u0947 \u0939\u0948\u0902\u0964",
+        "\u2022 \u0938\u094D\u091F\u093E\u092B AI \u0938\u0947\u0935\u093E\u090F\u0902 \u0930\u094B\u0917\u0940 \u092A\u094B\u0930\u094D\u091F\u0932 \u0938\u0947 \u092A\u0942\u0930\u0940 \u0924\u0930\u0939 \u092A\u0943\u0925\u0915 \u0914\u0930 \u092A\u094D\u0930\u0924\u093F\u092C\u0902\u0927\u093F\u0924 \u0939\u0948\u0902\u0964"
+      ].join("\n"),
+      gu: [
+        "\u0A9A\u0A95\u0ABE\u0AB8\u0ABE\u0AAF\u0AC7\u0AB2 \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0 \u0AAA\u0ACB\u0AB0\u0ACD\u0A9F\u0AB2 (\u0AAE\u0AC7\u0AA8\u0AC2: \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0 \u0AAA\u0ACB\u0AB0\u0ACD\u0A9F\u0AB2 (PWA) \u2192 /portal):",
+        "\u2022 \u0AB0\u0A9C\u0ABF\u0AB8\u0ACD\u0A9F\u0AB0\u0ACD\u0AA1 \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0\u0A93 \u0AAE\u0ABE\u0AA4\u0ACD\u0AB0 \u0AAA\u0ACB\u0AA4\u0ABE\u0AA8\u0AC0 \u0A8F\u0AAA\u0ACB\u0A87\u0AA8\u0ACD\u0A9F\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F, RELEASED \u0AB2\u0AC7\u0AAC \u0AB0\u0ABF\u0AAA\u0ACB\u0AB0\u0ACD\u0A9F, \u0AAA\u0ACD\u0AB0\u0ABF\u0AB8\u0ACD\u0A95\u0ACD\u0AB0\u0ABF\u0AAA\u0ACD\u0AB6\u0AA8 \u0A85\u0AA8\u0AC7 \u0AAA\u0ACD\u0AB0\u0AA4\u0ABF\u0AB8\u0ABE\u0AA6 \u0A9C\u0ACB\u0A88 \u0AB6\u0A95\u0AC7 \u0A9B\u0AC7.",
+        "\u2022 \u0AB8\u0ACD\u0A9F\u0ABE\u0AAB AI \u0AB8\u0AC7\u0AB5\u0ABE\u0A93 \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0 \u0AAA\u0ACB\u0AB0\u0ACD\u0A9F\u0AB2\u0AA5\u0AC0 \u0AB8\u0A82\u0AAA\u0AC2\u0AB0\u0ACD\u0AA3\u0AAA\u0AA3\u0AC7 \u0A85\u0AB2\u0A97 \u0A85\u0AA8\u0AC7 \u0AAA\u0ACD\u0AB0\u0AA4\u0ABF\u0AAC\u0A82\u0AA7\u0ABF\u0AA4 \u0A9B\u0AC7."
+      ].join("\n")
+    }
+  }
+];
+function matchVerifiedHmsKnowledge(query, language) {
+  const q = query.toLowerCase().trim();
+  if (!q) return null;
+  let best = null;
+  for (const topic of VERIFIED_HMS_TOPICS) {
+    let score = 0;
+    for (const kw of topic.keywords) {
+      if (q.includes(kw.toLowerCase())) {
+        score += kw.length >= 6 ? 3 : 2;
+      }
+    }
+    if (score > 0 && (!best || score > best.score)) {
+      best = { topic, score };
+    }
+  }
+  if (!best) return null;
+  return {
+    topic: best.topic,
+    text: best.topic.answer[language] || best.topic.answer.en
+  };
+}
+function buildVerifiedRouteSummaryForSystemPrompt() {
+  return [
+    "VERIFIED TAQVION HMS ROUTES & MENU NAMES (use ONLY these real routes, never invent menus):",
+    "\u2022 Patient Directory & Registration: /patients",
+    "\u2022 OPD & Appointments: /opd/appointments",
+    "\u2022 Doctor Schedules: /opd/schedules",
+    "\u2022 Telemedicine (Video): /telemedicine (doctor launch: /teleconsult/doctor/:appointmentId)",
+    "\u2022 Doctor Home / EMR Encounter / Results Inbox: /emr/home, /emr/encounter/:appointmentId, /emr/results",
+    "\u2022 Laboratory (LIS) & Catalog / PDFs: /lis (independent lifecycle: ORDERED \u2192 COLLECTED \u2192 RECEIVED \u2192 IN PROCESS \u2192 RESULTED \u2192 VERIFIED \u2192 VALIDATED \u2192 RELEASED)",
+    "\u2022 Pharmacy & Narcotics (FEFO): /pharmacy",
+    "\u2022 Central Store (tab: Item Master): /store",
+    "\u2022 Billing & Accounts: /billing | Insurance / TPA: /insurance",
+    "\u2022 IPD & Nursing: /ipd | Emergency: /er | ICU: /icu | Operation Theatre: /ot | Radiology: /radiology",
+    "\u2022 Dietary & Kitchen: /support/dietary | Grievance & Feedback: /support/grievance",
+    "\u2022 Patient Portal (PWA): /portal (shows RELEASED lab reports only; blocked from staff AI)",
+    "\u2022 Owner KPI Analytics: /analytics/owner | Assistive AI Workbench: /ai-assistant",
+    "\u2022 Hospitals, Depts & Beds (profile): /admin/organization",
+    "\u2022 Users & Role Matrix (doctors & permissions): /admin/users-roles",
+    "\u2022 Services & Pricing: /admin/services",
+    "\u2022 Branding & Integrations (Logo & Branding, Billing & Payment QR, Doctor-Wise Manual Google Meet links, WhatsApp Cloud API): /admin/branding",
+    "\u2022 Compliance & Audit: /governance/compliance, /governance/audit"
+  ].join("\n");
+}
+
+// server/aiService.ts
+var DEFAULT_GEMINI_MODEL_ID = "gemini-helium";
 var GEMINI_PROVIDER_LABEL = "Google Gemini (Server-Side Interactions API)";
 var DEMO_PROVIDER_LABEL = "MockAssistiveAiProvider (Explicit Demo Fallback)";
 var DEMO_MODEL_ID = "taqvion-mock-assist-v1";
+var DEPRECATED_MODEL_PATTERN = /^(?:gemini-1\.|gemini-2\.0|gemini-pro$|gemini-1\.5)/i;
+function resolveGeminiModel() {
+  const raw = String(process.env.GEMINI_MODEL || "").trim();
+  if (!raw) return DEFAULT_GEMINI_MODEL_ID;
+  if (DEPRECATED_MODEL_PATTERN.test(raw)) {
+    throw new Error(
+      `DEPRECATED_MODEL: Configured GEMINI_MODEL "${raw}" is deprecated. Use "${DEFAULT_GEMINI_MODEL_ID}" or a supported current model.`
+    );
+  }
+  return raw;
+}
 var PANEL_ROLE_ALLOWLIST = {
   reception: ["super_admin", "hospital_owner", "hospital_admin", "tenant_admin", "reception", "receptionist", "front_desk", "opd_coordinator"],
   doctor: ["super_admin", "hospital_owner", "hospital_admin", "tenant_admin", "doctor", "resident", "consultant", "physician", "surgeon"],
+  nursing: ["super_admin", "hospital_owner", "hospital_admin", "tenant_admin", "nurse", "nursing_supervisor", "ward_nurse", "doctor", "medical_director"],
   lab: ["super_admin", "hospital_owner", "hospital_admin", "tenant_admin", "lab_tech", "lab_technician", "pathologist", "lab_admin"],
   pharmacy: ["super_admin", "hospital_owner", "hospital_admin", "tenant_admin", "pharmacist", "pharmacy", "store_keeper", "inventory"],
+  store: ["super_admin", "hospital_owner", "hospital_admin", "tenant_admin", "store_keeper", "store_manager", "inventory", "pharmacist", "owner", "medical_director"],
   billing: ["super_admin", "hospital_owner", "hospital_admin", "tenant_admin", "billing", "accountant", "billing_clerk", "cashier", "insurance"],
   owner: ["super_admin", "hospital_owner", "hospital_admin", "tenant_admin", "owner", "medical_director"],
   general: [
@@ -212,27 +818,32 @@ function isStaffAuthorizedForAi(roleCodes) {
 function redactPhiForAudit(text) {
   return String(text || "").replace(/\b\d{2}-\d{4}-\d{4}-\d{4}\b/g, "[ABHA-REDACTED]").replace(/\b[a-zA-Z0-9._-]+@(?:abdm|sbx)\b/gi, "[ABHA-ADDR-REDACTED]").replace(/\b[6-9]\d{9}\b/g, "[MOBILE-REDACTED]").replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[EMAIL-REDACTED]").replace(/\s+/g, " ").trim().slice(0, 120);
 }
-function buildPanelSystemInstruction(panelContext, hospitalName) {
+function buildPanelSystemInstruction(panelContext, hospitalName, language = "en") {
   const scopeDesc = {
     reception: "Reception & Front-Desk context: Assist ONLY with appointments, OPD check-in, registration checklists, queue flow, and patient communication templates.",
     doctor: "Doctor & Clinician context: Assist ONLY with structuring clinician-provided dictation into AI DRAFT SOAP notes, visit checklists, or discharge summary drafts.",
+    nursing: "IPD & Nursing context: Assist ONLY with nursing handoff checklists, MAR verification steps, ward readiness, and dietary coordination guidance.",
     lab: "Laboratory (LIS) context: Assist ONLY with sample workflow steps, turnaround optimization, SOP checklists, and drafting review notes.",
     pharmacy: "Pharmacy & Inventory context: Assist ONLY with stock rotation, expiry review checklists, FEFO dispensing workflows, and purchase planning guidance.",
+    store: "Central Store & Inventory context: Assist ONLY with Item Master setup, indent workflows, purchase orders, stock receipts, and reorder checklists.",
     billing: "Billing & RCM context: Assist ONLY with invoice reconciliation checklists, pre-discharge audit guidance, TPA claim documentation steps, and payment workflow help.",
     owner: "Hospital Owner Executive context: Assist ONLY using aggregated non-PHI operational KPIs provided in the request (revenue, collections, occupancy, ALOS, OPD volume, lab TAT, claim rejection, expiry value, satisfaction, attendance).",
     general: "Hospital Operations context: Provide concise workflow assistance scoped to the authorized staff member."
   };
+  const langRule = language === "gu" ? "Respond in clear, natural Gujarati (\u0A97\u0AC1\u0A9C\u0AB0\u0ABE\u0AA4\u0AC0) while keeping exact HMS route paths (like /patients, /store, /lis) in English." : language === "hi" ? "Respond in clear, natural Hindi (\u0939\u093F\u0928\u094D\u0926\u0940) while keeping exact HMS route paths (like /patients, /store, /lis) in English." : "Respond in clear, concise English.";
   const hospLine = hospitalName ? `Active Hospital: ${hospitalName}.` : "";
   return [
     `You are the TAQVION HMS Assistive Workflow Copilot. ${hospLine}`,
     scopeDesc[panelContext] || scopeDesc.general,
+    langRule,
+    buildVerifiedRouteSummaryForSystemPrompt(),
     "STRICT SAFETY & HONESTY RULES:",
     '1. Every clinical or documentation response is strictly an "AI DRAFT" requiring human clinician review and sign-off.',
     "2. NEVER diagnose a patient, prescribe medications, place clinical orders, release lab reports, modify bills, or alter patient records.",
     "3. NEVER fabricate patient records, lab values, UHIDs, invoice numbers, or statistics not explicitly provided in the user prompt/context.",
     "4. NEVER claim that you completed an action inside the HMS database or sent any message/order.",
     "5. Keep responses concise, structured, and actionable for Indian hospital staff workflows.",
-    "6. If patient-specific data is missing from the prompt, explicitly state that you cannot see or verify it and ask the staff member to verify in the HMS screen."
+    "6. If patient-specific data or live DB status is missing from the prompt, explicitly state that you cannot see or verify it and ask the staff member to verify in the HMS screen."
   ].join("\n");
 }
 function sanitizeContextSummary(panelContext, raw) {
@@ -304,6 +915,13 @@ function createGeminiClient() {
     }
   });
 }
+function isTransientUpstreamError(err) {
+  const msg = err instanceof Error ? err.message : String(err || "");
+  if (/API_KEY_INVALID|401|403|PERMISSION_DENIED|400|INVALID_ARGUMENT|DEPRECATED_MODEL/i.test(msg)) {
+    return false;
+  }
+  return /503|502|500|UNAVAILABLE|ECONNRESET|ETIMEDOUT|fetch failed/i.test(msg);
+}
 async function checkGeminiHealth(options) {
   const configured = getGeminiApiKeyPresence();
   if (!configured) {
@@ -319,12 +937,29 @@ async function checkGeminiHealth(options) {
       reason: "GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets (server-side only) to enable live Gemini AI. Explicit demo fallback remains available."
     };
   }
+  let activeModel = DEFAULT_GEMINI_MODEL_ID;
+  try {
+    activeModel = resolveGeminiModel();
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : "Invalid GEMINI_MODEL configured.";
+    lastVerifiedHealth = { ok: false, verifiedAt: (/* @__PURE__ */ new Date()).toISOString(), reason };
+    return {
+      status: "AI UNAVAILABLE",
+      provider: GEMINI_PROVIDER_LABEL,
+      model: String(process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL_ID),
+      configured: true,
+      connected: false,
+      isDemoFallback: false,
+      verifiedAt: lastVerifiedHealth.verifiedAt,
+      reason
+    };
+  }
   if (!options?.liveVerify) {
     if (lastVerifiedHealth) {
       return {
         status: lastVerifiedHealth.ok ? "AI CONNECTED" : "AI UNAVAILABLE",
         provider: GEMINI_PROVIDER_LABEL,
-        model: GEMINI_MODEL_ID,
+        model: activeModel,
         configured: true,
         connected: lastVerifiedHealth.ok,
         isDemoFallback: false,
@@ -335,7 +970,7 @@ async function checkGeminiHealth(options) {
     return {
       status: "AI UNAVAILABLE",
       provider: GEMINI_PROVIDER_LABEL,
-      model: GEMINI_MODEL_ID,
+      model: activeModel,
       configured: true,
       connected: false,
       isDemoFallback: false,
@@ -349,7 +984,7 @@ async function checkGeminiHealth(options) {
     const ai = createGeminiClient();
     const interaction = await Promise.race([
       ai.interactions.create({
-        model: GEMINI_MODEL_ID,
+        model: activeModel,
         input: "Reply with the single word READY.",
         store: false
       }),
@@ -369,7 +1004,7 @@ async function checkGeminiHealth(options) {
       return {
         status: "AI UNAVAILABLE",
         provider: GEMINI_PROVIDER_LABEL,
-        model: GEMINI_MODEL_ID,
+        model: activeModel,
         configured: true,
         connected: false,
         isDemoFallback: false,
@@ -380,12 +1015,12 @@ async function checkGeminiHealth(options) {
     lastVerifiedHealth = {
       ok: true,
       verifiedAt,
-      reason: `Authenticated server-side health check succeeded using ${GEMINI_MODEL_ID}.`
+      reason: `Authenticated server-side health check succeeded using ${activeModel}.`
     };
     return {
       status: "AI CONNECTED",
       provider: GEMINI_PROVIDER_LABEL,
-      model: GEMINI_MODEL_ID,
+      model: activeModel,
       configured: true,
       connected: true,
       isDemoFallback: false,
@@ -400,7 +1035,7 @@ async function checkGeminiHealth(options) {
     return {
       status: "AI UNAVAILABLE",
       provider: GEMINI_PROVIDER_LABEL,
-      model: GEMINI_MODEL_ID,
+      model: activeModel,
       configured: true,
       connected: false,
       isDemoFallback: false,
@@ -411,14 +1046,25 @@ async function checkGeminiHealth(options) {
 }
 function buildDemoFallbackReply(input) {
   const cleanMsg = input.message.trim();
+  const lang = input.language ?? detectLanguage(cleanMsg);
   const q = cleanMsg.toLowerCase();
-  const header = `[DEMO MODE \xB7 AI DRAFT \u2014 Not generated by live Gemini AI. Verify all details manually.]`;
+  const headerByLang = {
+    en: "[DEMO MODE \xB7 AI DRAFT \u2014 Not generated by live Gemini AI. Verify all details manually.]",
+    hi: "[DEMO MODE \xB7 AI DRAFT \u2014 \u092F\u0939 \u0932\u093E\u0907\u0935 Gemini AI \u0909\u0924\u094D\u0924\u0930 \u0928\u0939\u0940\u0902 \u0939\u0948\u0964 \u0938\u092D\u0940 \u091C\u093E\u0928\u0915\u093E\u0930\u0940 \u092E\u0948\u0928\u094D\u092F\u0941\u0905\u0932 \u0930\u0942\u092A \u0938\u0947 \u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u0915\u0930\u0947\u0902\u0964]",
+    gu: "[DEMO MODE \xB7 AI DRAFT \u2014 \u0A86 \u0AB2\u0ABE\u0A87\u0AB5 Gemini AI \u0A9C\u0AB5\u0ABE\u0AAC \u0AA8\u0AA5\u0AC0. \u0AAC\u0AA7\u0AC0 \u0AB5\u0ABF\u0A97\u0AA4\u0ACB \u0AAE\u0AC7\u0AA8\u0ACD\u0AAF\u0AC1\u0A85\u0AB2\u0AC0 \u0A9A\u0A95\u0ABE\u0AB8\u0ACB.]"
+  };
+  const header = headerByLang[lang];
+  const knowledgeHit = matchVerifiedHmsKnowledge(cleanMsg, lang);
+  if (knowledgeHit) {
+    return `${header}
+${knowledgeHit.text}`;
+  }
   if (input.panelContext === "reception") {
     return [
       header,
       `Front-desk checklist for: "${cleanMsg.slice(0, 120)}"`,
-      "\u2022 Confirm active hospital/branch and verify patient UHID or mobile before booking.",
-      "\u2022 Check live doctor slot availability in OPD Appointments or Telemedicine before quoting a time.",
+      "\u2022 Confirm active hospital/branch and verify patient UHID or mobile in Patient Directory (/patients).",
+      "\u2022 Check live doctor slot availability in OPD & Appointments (/opd/appointments) or Telemedicine (/telemedicine).",
       "\u2022 Verify consent status for new registrations and confirm payment mode at desk.",
       "Note: No appointment or registration was modified by this assistant."
     ].join("\n");
@@ -434,12 +1080,21 @@ function buildDemoFallbackReply(input) {
       "Plan Checklist: [AI DRAFT \u2014 NO ORDERS OR RX ISSUED] Review investigations, medication plan, allergies, and follow-up precautions before signing."
     ].join("\n");
   }
+  if (input.panelContext === "nursing") {
+    return [
+      header,
+      `IPD & Nursing workflow checklist for: "${cleanMsg.slice(0, 120)}"`,
+      "\u2022 Verify bed assignment, active vitals, and MAR medication timings inside IPD & Nursing (/ipd).",
+      "\u2022 Coordinate patient meal restrictions with Dietary & Kitchen (/support/dietary).",
+      "\u2022 Escalate abnormal vitals immediately to the assigned physician. No clinical order was modified."
+    ].join("\n");
+  }
   if (input.panelContext === "lab") {
     return [
       header,
       `LIS workflow checklist for: "${cleanMsg.slice(0, 120)}"`,
-      "\u2022 Each investigation follows its own independent lifecycle: ORDERED \u2192 COLLECTED \u2192 RECEIVED \u2192 IN PROCESS \u2192 RESULTED \u2192 VERIFIED \u2192 VALIDATED \u2192 RELEASED.",
-      "\u2022 Draft/Verified previews stay watermarked DRAFT - NOT RELEASED and hidden from the Patient Portal.",
+      "\u2022 Each investigation follows its own independent lifecycle: ORDERED \u2192 COLLECTED \u2192 RECEIVED \u2192 IN PROCESS \u2192 RESULTED \u2192 VERIFIED \u2192 VALIDATED \u2192 RELEASED (/lis).",
+      "\u2022 Draft/Verified previews stay watermarked DRAFT - NOT RELEASED and hidden from the Patient Portal (/portal).",
       "\u2022 Authorized pathologist validation and release are required before final patient PDF access.",
       "Note: No lab status or result was modified by this assistant."
     ].join("\n");
@@ -448,19 +1103,28 @@ function buildDemoFallbackReply(input) {
     return [
       header,
       `Pharmacy workflow guidance for: "${cleanMsg.slice(0, 120)}"`,
-      "\u2022 Follow FEFO (First-Expiry-First-Out) batch selection during dispensing.",
+      "\u2022 Follow FEFO (First-Expiry-First-Out) batch selection inside Pharmacy & Narcotics (/pharmacy).",
       "\u2022 Flag batches expiring within 30/60/90 days for stock rotation or return review.",
       "\u2022 Verify active prescription signature and Schedule H/H1/X register requirements before dispensing.",
       "Note: No stock or dispensing record was changed by this assistant."
+    ].join("\n");
+  }
+  if (input.panelContext === "store") {
+    return [
+      header,
+      `Central Store workflow guidance for: "${cleanMsg.slice(0, 120)}"`,
+      '\u2022 Manage items inside Central Store (/store) \u2192 tab "Item Master".',
+      "\u2022 Ensure items are marked active before raising indents or purchase orders.",
+      "\u2022 I cannot verify live stock counts without attached DB context; check /store directly."
     ].join("\n");
   }
   if (input.panelContext === "billing") {
     return [
       header,
       `Billing & RCM checklist for: "${cleanMsg.slice(0, 120)}"`,
-      "\u2022 Run pre-discharge audit to spot unbilled bed days, MAR charges, or consumables.",
+      "\u2022 Run pre-discharge audit in Billing & Accounts (/billing) to spot unbilled bed days, MAR charges, or consumables.",
       "\u2022 Check stale unbilled charges (>7 days) and verify cancelled order reversals.",
-      "\u2022 Confirm UTR/receipt reconciliation and TPA pre-auth attachments before final settlement.",
+      "\u2022 Confirm UTR/receipt reconciliation and TPA pre-auth attachments in Insurance / TPA (/insurance).",
       "Note: No invoice, payment, or claim was modified by this assistant."
     ].join("\n");
   }
@@ -470,14 +1134,30 @@ function buildDemoFallbackReply(input) {
     return [
       header,
       `Aggregate KPI review (Zero PHI sent) for: "${cleanMsg.slice(0, 120)}"`,
-      ...stats.length > 0 ? stats : ["\u2022 No live aggregate KPI numbers were attached. Open Owner Executive Dashboard for reconciled figures."],
-      q.includes("trend") ? "\u2022 Tip: Compare 7d vs 30d billed-to-collected ratio, bed occupancy, and lab TAT inside Owner Analytics." : "\u2022 Review underlying drill-down rows inside Owner Analytics (subject to RBAC permissions)."
+      ...stats.length > 0 ? stats : ["\u2022 No live aggregate KPI numbers were attached. Open Owner KPI Analytics (/analytics/owner) for reconciled figures."],
+      q.includes("trend") ? "\u2022 Tip: Compare 7d vs 30d billed-to-collected ratio, bed occupancy, and lab TAT inside Owner Analytics." : "\u2022 Review underlying drill-down rows inside Owner KPI Analytics (/analytics/owner)."
+    ].join("\n");
+  }
+  if (lang === "gu") {
+    return [
+      header,
+      `\u0AA4\u0AAE\u0ABE\u0AB0\u0ABE \u0AAA\u0ACD\u0AB0\u0AB6\u0ACD\u0AA8 \u0AAE\u0ABE\u0A9F\u0AC7 \u0AAE\u0ABE\u0AB0\u0ACD\u0A97\u0AA6\u0AB0\u0ACD\u0AB6\u0AA8: "${cleanMsg.slice(0, 120)}"`,
+      "\u2022 \u0AB9\u0AC1\u0A82 \u0A86 \u0AB2\u0ABE\u0A87\u0AB5 \u0AA1\u0AC7\u0A9F\u0ABE \u0A85\u0AA5\u0AB5\u0ABE \u0A85\u0A9A\u0A95\u0ABE\u0AB8\u0ABE\u0AAF\u0AC7\u0AB2 \u0AB5\u0ABF\u0A97\u0AA4\u0AA8\u0AC0 \u0AAA\u0AC1\u0AB7\u0ACD\u0A9F\u0ABF \u0A95\u0AB0\u0AC0 \u0AB6\u0A95\u0AA4\u0ACB \u0AA8\u0AA5\u0AC0. \u0A95\u0AC3\u0AAA\u0ABE \u0A95\u0AB0\u0AC0\u0AA8\u0AC7 \u0AB8\u0A82\u0AAC\u0A82\u0AA7\u0ABF\u0AA4 HMS \u0AAE\u0AC7\u0AA8\u0AC2\u0AAE\u0ABE\u0A82 \u0A9A\u0A95\u0ABE\u0AB8\u0ACB.",
+      "\u2022 \u0AB8\u0A9A\u0ACB\u0A9F \u0AB2\u0ABE\u0A87\u0AB5 AI \u0A9C\u0AB5\u0ABE\u0AAC\u0ACB \u0AAE\u0ABE\u0A9F\u0AC7 \u0AB8\u0AB0\u0ACD\u0AB5\u0AB0 \u0AAA\u0AB0 GEMINI_API_KEY \u0AB8\u0AC7\u0A9F \u0A95\u0AB0\u0ACB."
+    ].join("\n");
+  }
+  if (lang === "hi") {
+    return [
+      header,
+      `\u0906\u092A\u0915\u0947 \u092A\u094D\u0930\u0936\u094D\u0928 \u0915\u0947 \u0932\u093F\u090F \u092E\u093E\u0930\u094D\u0917\u0926\u0930\u094D\u0936\u0928: "${cleanMsg.slice(0, 120)}"`,
+      "\u2022 \u092E\u0948\u0902 \u0932\u093E\u0907\u0935 \u0921\u0947\u091F\u093E \u092F\u093E \u0905\u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u091C\u093E\u0928\u0915\u093E\u0930\u0940 \u0915\u0940 \u092A\u0941\u0937\u094D\u091F\u093F \u0928\u0939\u0940\u0902 \u0915\u0930 \u0938\u0915\u0924\u093E\u0964 \u0915\u0943\u092A\u092F\u093E \u0938\u0902\u092C\u0902\u0927\u093F\u0924 HMS \u0938\u094D\u0915\u094D\u0930\u0940\u0928 \u092A\u0930 \u091C\u093E\u0902\u091A\u0947\u0902\u0964",
+      "\u2022 \u0932\u093E\u0907\u0935 Gemini AI \u0909\u0924\u094D\u0924\u0930 \u0915\u0947 \u0932\u093F\u090F \u0938\u0930\u094D\u0935\u0930 \u092A\u0930 GEMINI_API_KEY \u0915\u0949\u0928\u094D\u092B\u093C\u093F\u0917\u0930 \u0915\u0930\u0947\u0902\u0964"
     ].join("\n");
   }
   return [
     header,
     `Workflow guidance for: "${cleanMsg.slice(0, 120)}"`,
-    "\u2022 Live Gemini AI is not active in Demo Mode. Enable GEMINI_API_KEY on the server to receive live AI drafts.",
+    "\u2022 I cannot verify live patient/database values or unverified workflows in Demo Mode. Enable GEMINI_API_KEY on the server for live AI drafts.",
     "\u2022 Verify all clinical, laboratory, billing, and operational facts directly in the authoritative HMS screen."
   ].join("\n");
 }
@@ -490,6 +1170,7 @@ async function runAiChat(input) {
   if (cleanMessage.length > 4e3) {
     throw new Error("INVALID_MESSAGE: Message exceeds maximum length of 4,000 characters.");
   }
+  const language = detectLanguage(cleanMessage, input.language);
   const safeContext = sanitizeContextSummary(input.panelContext, input.contextSummary);
   const warnings = [
     "AI DRAFT \u2014 Requires human review. Does not diagnose, prescribe, place orders, release results, or alter HMS records."
@@ -501,13 +1182,15 @@ async function runAiChat(input) {
       status: "DEMO MODE",
       isDemoFallback: true,
       isAiDraft: true,
-      requiresClinicianReview: input.panelContext === "doctor" || input.panelContext === "lab" || input.panelContext === "pharmacy",
+      requiresClinicianReview: input.panelContext === "doctor" || input.panelContext === "nursing" || input.panelContext === "lab" || input.panelContext === "pharmacy",
       provider: DEMO_PROVIDER_LABEL,
       model: DEMO_MODEL_ID,
       panelContext: input.panelContext,
+      language,
       reply: buildDemoFallbackReply({
         panelContext: input.panelContext,
         message: cleanMessage,
+        language,
         contextSummary: safeContext
       }),
       warnings,
@@ -519,6 +1202,7 @@ async function runAiChat(input) {
       "GEMINI_NOT_CONFIGURED: Live Gemini AI is unavailable because GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets, or explicitly switch to Demo Mode."
     );
   }
+  const activeModel = resolveGeminiModel();
   const historyLines = Array.isArray(input.history) ? input.history.slice(-6).filter((h) => h && (h.role === "user" || h.role === "assistant") && typeof h.text === "string").map((h) => `${h.role === "user" ? "Staff" : "Assistant"}: ${h.text.slice(0, 600)}`) : [];
   const contextBlock = Object.keys(safeContext).length > 0 ? `Authorized Panel Context (aggregate/non-secret only):
 ${JSON.stringify(safeContext, null, 2)}` : "";
@@ -529,22 +1213,37 @@ ${historyLines.join("\n")}` : "",
     `Current Staff Request:
 ${cleanMessage}`
   ].filter(Boolean);
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 25e3);
+  const systemInstruction = buildPanelSystemInstruction(input.panelContext, input.hospitalName, language);
+  const fullInput = promptParts.join("\n\n");
+  const callOnce = async () => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 25e3);
+    try {
+      const ai = createGeminiClient();
+      return await Promise.race([
+        ai.interactions.create({
+          model: activeModel,
+          system_instruction: systemInstruction,
+          input: fullInput,
+          store: false
+        }),
+        new Promise((_, reject) => {
+          controller.signal.addEventListener("abort", () => reject(new Error("timeout")));
+        })
+      ]);
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
   try {
-    const ai = createGeminiClient();
-    const interaction = await Promise.race([
-      ai.interactions.create({
-        model: GEMINI_MODEL_ID,
-        system_instruction: buildPanelSystemInstruction(input.panelContext, input.hospitalName),
-        input: promptParts.join("\n\n"),
-        store: false
-      }),
-      new Promise((_, reject) => {
-        controller.signal.addEventListener("abort", () => reject(new Error("timeout")));
-      })
-    ]);
-    clearTimeout(timeout);
+    let interaction;
+    try {
+      interaction = await callOnce();
+    } catch (firstErr) {
+      if (!isTransientUpstreamError(firstErr)) throw firstErr;
+      await new Promise((r) => setTimeout(r, 600));
+      interaction = await callOnce();
+    }
     const outputText = String(interaction?.output_text || "").trim();
     if (!outputText) {
       throw new Error("Empty response returned from Gemini API.");
@@ -553,7 +1252,7 @@ ${cleanMessage}`
     lastVerifiedHealth = {
       ok: true,
       verifiedAt: now,
-      reason: `Live Gemini response verified via ${GEMINI_MODEL_ID}.`
+      reason: `Live Gemini response verified via ${activeModel}.`
     };
     const reply = /^\[?AI DRAFT/i.test(outputText) ? outputText : `[AI DRAFT]
 ${outputText}`;
@@ -562,16 +1261,16 @@ ${outputText}`;
       status: "AI CONNECTED",
       isDemoFallback: false,
       isAiDraft: true,
-      requiresClinicianReview: input.panelContext === "doctor" || input.panelContext === "lab" || input.panelContext === "pharmacy",
+      requiresClinicianReview: input.panelContext === "doctor" || input.panelContext === "nursing" || input.panelContext === "lab" || input.panelContext === "pharmacy",
       provider: GEMINI_PROVIDER_LABEL,
-      model: GEMINI_MODEL_ID,
+      model: activeModel,
       panelContext: input.panelContext,
+      language,
       reply,
       warnings,
       generatedAt: now
     };
   } catch (err) {
-    clearTimeout(timeout);
     const reason = formatUpstreamError(err);
     lastVerifiedHealth = {
       ok: false,
@@ -2287,6 +2986,11 @@ var ROLE_TEMPLATES = {
       "ot.view",
       "ot.approve",
       "radiology.view",
+      "store.view",
+      "store.create",
+      "store.update",
+      "store.approve",
+      "store.export",
       "blood_bank.view",
       "blood_bank.approve",
       "cssd.view",
@@ -10922,6 +11626,16 @@ async function createApiApp() {
       }
     });
   } else {
+    let isServerAiFeatureEnabled2 = function(tenantId, featureKey) {
+      if (!ALLOWED_AI_FEATURE_KEYS.has(featureKey)) return true;
+      const cfg = (serverDb.aiFeatureConfigs || []).find(
+        (c) => c.tenantId === tenantId && c.deletedAt === null
+      );
+      if (!cfg) return true;
+      const flag = cfg.features?.[featureKey];
+      return flag !== false;
+    };
+    var isServerAiFeatureEnabled = isServerAiFeatureEnabled2;
     app.get("/api/v1/health", (_req, res) => {
       const backup = getBackupStatusSummary();
       res.json({
@@ -18218,11 +18932,20 @@ async function createApiApp() {
     const ALLOWED_AI_PANELS = /* @__PURE__ */ new Set([
       "reception",
       "doctor",
+      "nursing",
       "lab",
       "pharmacy",
+      "store",
       "billing",
       "owner",
       "general"
+    ]);
+    const ALLOWED_AI_FEATURE_KEYS = /* @__PURE__ */ new Set([
+      "visit_note_draft",
+      "chart_summary",
+      "billing_anomaly",
+      "no_show_risk",
+      "owner_kpi_qa"
     ]);
     app.get("/api/v1/ai/health", async (req, res) => {
       const claims = requireAuth(req, res);
@@ -18246,6 +18969,106 @@ async function createApiApp() {
       const health = await checkGeminiHealth({ liveVerify });
       res.setHeader("Cache-Control", "no-store");
       res.json({ ok: true, ...health, hospitalId });
+    });
+    app.get("/api/v1/ai/features", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (claims.isPatientPortal) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Staff session required." });
+        return;
+      }
+      const hospitalId = String(req.query.hospitalId || claims.hospitalId || "").trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Access denied to this hospital tenant." });
+        return;
+      }
+      const roles = resolvePaymentActorRoles(claims, access.tenantId);
+      if (!isStaffAuthorizedForAi(roles)) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Unauthorized role." });
+        return;
+      }
+      const cfg = (serverDb.aiFeatureConfigs || []).find(
+        (c) => c.tenantId === access.tenantId && c.deletedAt === null
+      );
+      const features = {
+        visit_note_draft: true,
+        chart_summary: true,
+        billing_anomaly: true,
+        no_show_risk: true,
+        owner_kpi_qa: true,
+        ...cfg?.features || {}
+      };
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ ok: true, tenantId: access.tenantId, hospitalId, features });
+    });
+    app.post("/api/v1/ai/feature-toggle", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (claims.isPatientPortal) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Staff session required." });
+        return;
+      }
+      const hospitalId = String(req.body?.hospitalId || claims.hospitalId || "").trim();
+      const access = canAccessHospital(claims, hospitalId);
+      if (!access.ok || !access.tenantId) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Access denied to this hospital tenant." });
+        return;
+      }
+      const roles = resolvePaymentActorRoles(claims, access.tenantId);
+      if (!isAuthorizedForAiPanel(roles, "owner")) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Owner or Admin role required to toggle AI features." });
+        return;
+      }
+      const feature = String(req.body?.feature || "").trim();
+      if (!ALLOWED_AI_FEATURE_KEYS.has(feature)) {
+        res.status(400).json({ code: "INVALID_FEATURE", message: `Unknown AI feature "${feature}".` });
+        return;
+      }
+      const enabled = Boolean(req.body?.enabled);
+      if (!Array.isArray(serverDb.aiFeatureConfigs)) {
+        serverDb.aiFeatureConfigs = [];
+      }
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      let cfg = serverDb.aiFeatureConfigs.find(
+        (c) => c.tenantId === access.tenantId && c.deletedAt === null
+      );
+      if (!cfg) {
+        cfg = {
+          id: `aiconf-${Date.now()}`,
+          tenantId: access.tenantId,
+          features: {
+            visit_note_draft: true,
+            chart_summary: true,
+            billing_anomaly: true,
+            no_show_risk: true,
+            owner_kpi_qa: true
+          },
+          providerName: "Server AI Policy",
+          modelId: "policy",
+          isMockProvider: false,
+          createdAt: now,
+          createdBy: claims.sub,
+          updatedAt: now,
+          updatedBy: claims.sub,
+          version: 1,
+          deletedAt: null
+        };
+        serverDb.aiFeatureConfigs.push(cfg);
+      }
+      cfg.features[feature] = enabled;
+      cfg.updatedAt = now;
+      cfg.updatedBy = claims.sub;
+      cfg.version = (cfg.version || 1) + 1;
+      appendServerAudit(
+        { userId: claims.sub, userName: getActorName(claims), actorRole: roles[0] || "admin", tenantId: access.tenantId, hospitalId },
+        "update",
+        "ai_assistant",
+        cfg.id,
+        `${enabled ? "Enabled" : "Disabled"} AI feature "${feature}" for tenant`
+      );
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ ok: true, tenantId: access.tenantId, feature, enabled, features: cfg.features });
     });
     app.post("/api/v1/ai/chat", async (req, res) => {
       const claims = requireAuth(req, res);
@@ -18277,7 +19100,15 @@ async function createApiApp() {
         });
         return;
       }
+      if (panelContext === "owner" && !isServerAiFeatureEnabled2(access.tenantId, "owner_kpi_qa")) {
+        res.status(403).json({
+          code: "FEATURE_DISABLED",
+          message: 'AI feature "owner_kpi_qa" is disabled for this hospital tenant.'
+        });
+        return;
+      }
       const mode = req.body?.mode === "demo" ? "demo" : "live";
+      const language = typeof req.body?.language === "string" ? req.body.language : void 0;
       const message = String(req.body?.message || "");
       const history = Array.isArray(req.body?.history) ? req.body.history : [];
       const contextSummary = req.body?.contextSummary && typeof req.body.contextSummary === "object" ? req.body.contextSummary : void 0;
@@ -18313,6 +19144,7 @@ async function createApiApp() {
           panelContext,
           message,
           mode,
+          language,
           history,
           contextSummary: enrichedContext,
           hospitalName: hosp?.name,
@@ -18323,14 +19155,14 @@ async function createApiApp() {
           "create",
           "ai_assistant",
           hospitalId,
-          `AI chat (${panelContext}, mode=${out.isDemoFallback ? "demo" : "live"}, model=${out.model}, promptLen=${message.trim().length}, topic="${redactPhiForAudit(message).slice(0, 48)}")`
+          `AI chat (${panelContext}, lang=${out.language}, mode=${out.isDemoFallback ? "demo" : "live"}, model=${out.model}, promptLen=${message.trim().length}, topic="${redactPhiForAudit(message).slice(0, 48)}")`
         );
         res.setHeader("Cache-Control", "no-store");
         res.json(out);
       } catch (err) {
         const rawMsg = err instanceof Error ? err.message : "AI request failed.";
-        const status = rawMsg.startsWith("INVALID_MESSAGE:") ? 400 : rawMsg.startsWith("GEMINI_NOT_CONFIGURED:") ? 503 : 502;
-        const code = rawMsg.startsWith("INVALID_MESSAGE:") ? "INVALID_MESSAGE" : rawMsg.startsWith("GEMINI_NOT_CONFIGURED:") ? "GEMINI_NOT_CONFIGURED" : "GEMINI_UNAVAILABLE";
+        const status = rawMsg.startsWith("INVALID_MESSAGE:") ? 400 : rawMsg.startsWith("GEMINI_NOT_CONFIGURED:") ? 503 : rawMsg.startsWith("DEPRECATED_MODEL:") ? 503 : 502;
+        const code = rawMsg.startsWith("INVALID_MESSAGE:") ? "INVALID_MESSAGE" : rawMsg.startsWith("GEMINI_NOT_CONFIGURED:") ? "GEMINI_NOT_CONFIGURED" : rawMsg.startsWith("DEPRECATED_MODEL:") ? "DEPRECATED_MODEL" : "GEMINI_UNAVAILABLE";
         const messageClean = rawMsg.replace(/^[A-Z_]+:\s*/, "");
         res.status(status).json({
           ok: false,
@@ -18367,7 +19199,22 @@ async function createApiApp() {
         res.status(403).json({ code: "FORBIDDEN", message: `Role not authorized for AI draft feature "${feature}".` });
         return;
       }
+      if (ALLOWED_AI_FEATURE_KEYS.has(feature) && !isServerAiFeatureEnabled2(access.tenantId, feature)) {
+        appendServerAudit(
+          { userId: claims.sub, userName: getActorName(claims), actorRole: roles[0] || "staff", tenantId: access.tenantId, hospitalId },
+          "access_denied",
+          "ai_assistant",
+          hospitalId,
+          `Blocked disabled AI feature "${feature}"`
+        );
+        res.status(403).json({
+          code: "FEATURE_DISABLED",
+          message: `AI feature "${feature.replace(/_/g, " ")}" is turned off for this hospital tenant.`
+        });
+        return;
+      }
       const mode = req.body?.mode === "demo" ? "demo" : "live";
+      const language = typeof req.body?.language === "string" ? req.body.language : void 0;
       const prompt = String(req.body?.prompt || "").trim();
       const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId && h.tenantId === access.tenantId);
       try {
@@ -18375,6 +19222,7 @@ async function createApiApp() {
           panelContext,
           message: prompt,
           mode,
+          language,
           contextSummary: req.body?.contextSummary && typeof req.body.contextSummary === "object" ? req.body.contextSummary : void 0,
           hospitalName: hosp?.name,
           roleCode: roles[0]
@@ -18384,14 +19232,14 @@ async function createApiApp() {
           "create",
           "ai_assistant",
           hospitalId,
-          `AI draft (${feature}, mode=${out.isDemoFallback ? "demo" : "live"}, model=${out.model}, promptLen=${prompt.length})`
+          `AI draft (${feature}, lang=${out.language}, mode=${out.isDemoFallback ? "demo" : "live"}, model=${out.model}, promptLen=${prompt.length})`
         );
         res.setHeader("Cache-Control", "no-store");
         res.json({ ...out, feature });
       } catch (err) {
         const rawMsg = err instanceof Error ? err.message : "AI draft failed.";
-        const status = rawMsg.startsWith("INVALID_MESSAGE:") ? 400 : rawMsg.startsWith("GEMINI_NOT_CONFIGURED:") ? 503 : 502;
-        const code = rawMsg.startsWith("INVALID_MESSAGE:") ? "INVALID_MESSAGE" : rawMsg.startsWith("GEMINI_NOT_CONFIGURED:") ? "GEMINI_NOT_CONFIGURED" : "GEMINI_UNAVAILABLE";
+        const status = rawMsg.startsWith("INVALID_MESSAGE:") ? 400 : rawMsg.startsWith("GEMINI_NOT_CONFIGURED:") ? 503 : rawMsg.startsWith("DEPRECATED_MODEL:") ? 503 : 502;
+        const code = rawMsg.startsWith("INVALID_MESSAGE:") ? "INVALID_MESSAGE" : rawMsg.startsWith("GEMINI_NOT_CONFIGURED:") ? "GEMINI_NOT_CONFIGURED" : rawMsg.startsWith("DEPRECATED_MODEL:") ? "DEPRECATED_MODEL" : "GEMINI_UNAVAILABLE";
         res.status(status).json({
           ok: false,
           code,
@@ -18535,9 +19383,8 @@ async function createApiApp() {
       );
       res.setHeader("Cache-Control", "no-store");
       res.status(verifyRes.ok ? 200 : 503).json({
-        ok: verifyRes.ok,
-        status: verifyRes.ok ? "SANDBOX CONNECTED" : "NOT CONNECTED",
-        ...verifyRes
+        ...verifyRes,
+        status: verifyRes.ok ? "SANDBOX CONNECTED" : "NOT CONNECTED"
       });
     });
     app.post("/api/v1/abdm/validate-fhir", (req, res) => {

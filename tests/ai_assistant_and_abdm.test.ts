@@ -5,9 +5,11 @@ import {
   checkGeminiHealth,
   isAuthorizedForAiPanel,
   redactPhiForAudit,
+  resolveGeminiModel,
   runAiChat,
   sanitizeContextSummary,
 } from '../server/aiService';
+import { VERIFIED_HMS_TOPICS } from '../server/hmsKnowledge';
 import {
   buildAbdmStatusResponse,
   validateCallbackBaseUrl,
@@ -276,8 +278,175 @@ test('HTTP Integration: /api/v1/ai/* and /api/v1/abdm/* enforce auth, RBAC, tena
       }),
     });
     assert.equal(badCfg.status, 400);
+
+    // 8. Scenario 11: Disable AI feature switch -> direct HTTP endpoint returns 403 FEATURE_DISABLED -> re-enable succeeds
+    const disableRes = await fetch(`${baseUrl}/api/v1/ai/feature-toggle`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hospitalId: 'hosp-arogya-1', feature: 'owner_kpi_qa', enabled: false }),
+    });
+    assert.equal(disableRes.status, 200);
+
+    const blockedDraft = await fetch(`${baseUrl}/api/v1/ai/draft`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        hospitalId: 'hosp-arogya-1',
+        feature: 'owner_kpi_qa',
+        prompt: 'Summarize billed revenue',
+        mode: 'demo',
+      }),
+    });
+    assert.equal(blockedDraft.status, 403);
+    const blockedDraftJson = (await blockedDraft.json()) as { code: string };
+    assert.equal(blockedDraftJson.code, 'FEATURE_DISABLED');
+
+    const blockedOwnerChat = await fetch(`${baseUrl}/api/v1/ai/chat`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        hospitalId: 'hosp-arogya-1',
+        panelContext: 'owner',
+        message: 'Summarize revenue KPIs',
+        mode: 'demo',
+      }),
+    });
+    assert.equal(blockedOwnerChat.status, 403);
+
+    // Re-enable feature switch through authorized workflow
+    const enableRes = await fetch(`${baseUrl}/api/v1/ai/feature-toggle`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hospitalId: 'hosp-arogya-1', feature: 'owner_kpi_qa', enabled: true }),
+    });
+    assert.equal(enableRes.status, 200);
+
+    const reenabledDraft = await fetch(`${baseUrl}/api/v1/ai/draft`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        hospitalId: 'hosp-arogya-1',
+        feature: 'owner_kpi_qa',
+        prompt: 'Summarize billed revenue',
+        mode: 'demo',
+      }),
+    });
+    assert.equal(reenabledDraft.status, 200);
+
+    // 9. Scenario 5 over HTTP: Gujarati query returns Gujarati guidance with /patients
+    const guRes = await fetch(`${baseUrl}/api/v1/ai/chat`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        hospitalId: 'hosp-arogya-1',
+        panelContext: 'reception',
+        message: 'પેશન્ટનું રજિસ્ટ્રેશન કેવી રીતે કરવું?',
+        mode: 'demo',
+        language: 'gu',
+      }),
+    });
+    assert.equal(guRes.status, 200);
+    const guJson = (await guRes.json()) as { language: string; reply: string };
+    assert.equal(guJson.language, 'gu');
+    assert.ok(guJson.reply.includes('/patients'));
+    assert.ok(/[\u0A80-\u0AFF]/.test(guJson.reply));
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
+  }
+});
+
+test('Verified HMS Knowledge (Scenarios 1-5), Hindi/Gujarati replies, nursing/store RBAC & deprecated model guard', async () => {
+  const prevModel = process.env.GEMINI_MODEL;
+  try {
+    // Configurable model guard rejects deprecated models
+    process.env.GEMINI_MODEL = 'gemini-1.5-flash';
+    assert.throws(() => resolveGeminiModel(), /DEPRECATED_MODEL/);
+    process.env.GEMINI_MODEL = 'gemini-2.0-flash';
+    assert.throws(() => resolveGeminiModel(), /DEPRECATED_MODEL/);
+    process.env.GEMINI_MODEL = 'gemini-pro';
+    assert.throws(() => resolveGeminiModel(), /DEPRECATED_MODEL/);
+    process.env.GEMINI_MODEL = 'gemini-helium';
+    assert.equal(resolveGeminiModel(), 'gemini-helium');
+    delete process.env.GEMINI_MODEL;
+    assert.equal(resolveGeminiModel(), 'gemini-helium');
+
+    // Scenario 1: Owner asks how to add store item
+    const s1 = await runAiChat({
+      panelContext: 'owner',
+      message: 'How do I add a new store item?',
+      mode: 'demo',
+    });
+    assert.ok(s1.reply.includes('/store'));
+    assert.ok(s1.reply.includes('Item Master'));
+
+    // Scenario 2: Reception asks how to register patient
+    const s2 = await runAiChat({
+      panelContext: 'reception',
+      message: 'How do I register a new patient?',
+      mode: 'demo',
+    });
+    assert.ok(s2.reply.includes('/patients'));
+    assert.ok(s2.reply.toLowerCase().includes('consent'));
+
+    // Scenario 3: Doctor asks how to start teleconsultation
+    const s3 = await runAiChat({
+      panelContext: 'doctor',
+      message: 'How do I start a teleconsultation using Google Meet?',
+      mode: 'demo',
+    });
+    assert.ok(s3.reply.includes('/telemedicine'));
+    assert.ok(s3.reply.includes('Google Meet'));
+
+    // Scenario 4: Lab asks how to generate lab report PDF
+    const s4 = await runAiChat({
+      panelContext: 'lab',
+      message: 'How do I generate a lab report PDF?',
+      mode: 'demo',
+    });
+    assert.ok(s4.reply.includes('/lis'));
+    assert.ok(s4.reply.includes('RELEASED'));
+    assert.ok(s4.reply.includes('DRAFT - NOT RELEASED'));
+
+    // Scenario 5: Gujarati query
+    const s5 = await runAiChat({
+      panelContext: 'reception',
+      message: 'પેશન્ટનું રજિસ્ટ્રેશન કેવી રીતે કરવું?',
+      mode: 'demo',
+    });
+    assert.equal(s5.language, 'gu');
+    assert.ok(s5.reply.includes('/patients'));
+    assert.ok(/[\u0A80-\u0AFF]/.test(s5.reply));
+
+    // Hindi query
+    const sHi = await runAiChat({
+      panelContext: 'reception',
+      message: 'नया मरीज रजिस्ट्रेशन कैसे करें?',
+      mode: 'demo',
+    });
+    assert.equal(sHi.language, 'hi');
+    assert.ok(sHi.reply.includes('/patients'));
+    assert.ok(/[\u0900-\u097F]/.test(sHi.reply));
+
+    // Verify all catalog topics have non-empty EN, HI, and GU entries
+    assert.ok(VERIFIED_HMS_TOPICS.length >= 12);
+    for (const topic of VERIFIED_HMS_TOPICS) {
+      assert.ok(topic.route.startsWith('/'));
+      assert.ok(topic.answer.en.length > 20);
+      assert.ok(topic.answer.hi.length > 20);
+      assert.ok(topic.answer.gu.length > 20);
+    }
+
+    // Nursing & Store RBAC + Patient Portal block across all contexts
+    assert.equal(isAuthorizedForAiPanel(['nurse'], 'nursing'), true);
+    assert.equal(isAuthorizedForAiPanel(['nurse'], 'owner'), false);
+    assert.equal(isAuthorizedForAiPanel(['store_keeper'], 'store'), true);
+    assert.equal(isAuthorizedForAiPanel(['store_keeper'], 'doctor'), false);
+    for (const panel of ['reception', 'doctor', 'nursing', 'lab', 'pharmacy', 'store', 'billing', 'owner', 'general'] as const) {
+      assert.equal(isAuthorizedForAiPanel(['patient_portal'], panel), false);
+    }
+  } finally {
+    if (prevModel === undefined) delete process.env.GEMINI_MODEL;
+    else process.env.GEMINI_MODEL = prevModel;
   }
 });

@@ -5,11 +5,15 @@ export type AiHealthStatus = 'AI CONNECTED' | 'DEMO MODE' | 'AI UNAVAILABLE';
 export type AiPanelContext =
   | 'reception'
   | 'doctor'
+  | 'nursing'
   | 'lab'
   | 'pharmacy'
+  | 'store'
   | 'billing'
   | 'owner'
   | 'general';
+
+export type AiLanguage = 'en' | 'hi' | 'gu';
 
 export interface AiHealthResponse {
   ok: boolean;
@@ -38,6 +42,7 @@ export interface AiChatResponse {
   provider: string;
   model: string;
   panelContext: AiPanelContext;
+  language?: AiLanguage;
   reply: string;
   warnings: string[];
   generatedAt: string;
@@ -83,6 +88,7 @@ export const aiClient = {
     panelContext: AiPanelContext;
     message: string;
     mode?: 'live' | 'demo';
+    language?: AiLanguage;
     history?: AiChatHistoryItem[];
     contextSummary?: Record<string, unknown>;
   }): Promise<AiChatResponse> {
@@ -99,6 +105,7 @@ export const aiClient = {
     feature: 'visit_note_draft' | 'chart_summary' | 'billing_anomaly' | 'no_show_risk' | 'owner_kpi_qa';
     prompt: string;
     mode?: 'live' | 'demo';
+    language?: AiLanguage;
     contextSummary?: Record<string, unknown>;
   }): Promise<AiChatResponse & { feature: string }> {
     const res = await fetch('/api/v1/ai/draft', {
@@ -107,5 +114,18 @@ export const aiClient = {
       body: JSON.stringify(input),
     });
     return readJsonOrThrow<AiChatResponse & { feature: string }>(res);
+  },
+
+  async setFeatureToggle(input: {
+    hospitalId?: string;
+    feature: 'visit_note_draft' | 'chart_summary' | 'billing_anomaly' | 'no_show_risk' | 'owner_kpi_qa';
+    enabled: boolean;
+  }): Promise<{ ok: boolean; feature: string; enabled: boolean; features: Record<string, boolean> }> {
+    const res = await fetch('/api/v1/ai/feature-toggle', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify(input),
+    });
+    return readJsonOrThrow<{ ok: boolean; feature: string; enabled: boolean; features: Record<string, boolean> }>(res);
   },
 };

@@ -1,12 +1,20 @@
 import { GoogleGenAI } from '@google/genai';
+import {
+  buildVerifiedRouteSummaryForSystemPrompt,
+  detectLanguage,
+  matchVerifiedHmsKnowledge,
+  type SupportedAiLanguage,
+} from './hmsKnowledge';
 
 export type AiHealthStatus = 'AI CONNECTED' | 'DEMO MODE' | 'AI UNAVAILABLE';
 
 export type AiPanelContext =
   | 'reception'
   | 'doctor'
+  | 'nursing'
   | 'lab'
   | 'pharmacy'
+  | 'store'
   | 'billing'
   | 'owner'
   | 'general';
@@ -26,6 +34,7 @@ export interface AiChatRequestInput {
   panelContext: AiPanelContext;
   message: string;
   mode?: 'live' | 'demo';
+  language?: SupportedAiLanguage | string;
   history?: Array<{ role: 'user' | 'assistant'; text: string }>;
   contextSummary?: Record<string, unknown>;
   hospitalName?: string;
@@ -41,21 +50,38 @@ export interface AiChatResponsePayload {
   provider: string;
   model: string;
   panelContext: AiPanelContext;
+  language: SupportedAiLanguage;
   reply: string;
   warnings: string[];
   generatedAt: string;
 }
 
-export const GEMINI_MODEL_ID = 'gemini-helium';
+export const DEFAULT_GEMINI_MODEL_ID = 'gemini-helium';
+export const GEMINI_MODEL_ID = DEFAULT_GEMINI_MODEL_ID;
 export const GEMINI_PROVIDER_LABEL = 'Google Gemini (Server-Side Interactions API)';
 export const DEMO_PROVIDER_LABEL = 'MockAssistiveAiProvider (Explicit Demo Fallback)';
 export const DEMO_MODEL_ID = 'taqvion-mock-assist-v1';
 
+const DEPRECATED_MODEL_PATTERN = /^(?:gemini-1\.|gemini-2\.0|gemini-pro$|gemini-1\.5)/i;
+
+export function resolveGeminiModel(): string {
+  const raw = String(process.env.GEMINI_MODEL || '').trim();
+  if (!raw) return DEFAULT_GEMINI_MODEL_ID;
+  if (DEPRECATED_MODEL_PATTERN.test(raw)) {
+    throw new Error(
+      `DEPRECATED_MODEL: Configured GEMINI_MODEL "${raw}" is deprecated. Use "${DEFAULT_GEMINI_MODEL_ID}" or a supported current model.`
+    );
+  }
+  return raw;
+}
+
 const PANEL_ROLE_ALLOWLIST: Record<AiPanelContext, string[]> = {
   reception: ['super_admin', 'hospital_owner', 'hospital_admin', 'tenant_admin', 'reception', 'receptionist', 'front_desk', 'opd_coordinator'],
   doctor: ['super_admin', 'hospital_owner', 'hospital_admin', 'tenant_admin', 'doctor', 'resident', 'consultant', 'physician', 'surgeon'],
+  nursing: ['super_admin', 'hospital_owner', 'hospital_admin', 'tenant_admin', 'nurse', 'nursing_supervisor', 'ward_nurse', 'doctor', 'medical_director'],
   lab: ['super_admin', 'hospital_owner', 'hospital_admin', 'tenant_admin', 'lab_tech', 'lab_technician', 'pathologist', 'lab_admin'],
   pharmacy: ['super_admin', 'hospital_owner', 'hospital_admin', 'tenant_admin', 'pharmacist', 'pharmacy', 'store_keeper', 'inventory'],
+  store: ['super_admin', 'hospital_owner', 'hospital_admin', 'tenant_admin', 'store_keeper', 'store_manager', 'inventory', 'pharmacist', 'owner', 'medical_director'],
   billing: ['super_admin', 'hospital_owner', 'hospital_admin', 'tenant_admin', 'billing', 'accountant', 'billing_clerk', 'cashier', 'insurance'],
   owner: ['super_admin', 'hospital_owner', 'hospital_admin', 'tenant_admin', 'owner', 'medical_director'],
   general: [
@@ -121,16 +147,24 @@ export function redactPhiForAudit(text: string): string {
     .slice(0, 120);
 }
 
-export function buildPanelSystemInstruction(panelContext: AiPanelContext, hospitalName?: string): string {
+export function buildPanelSystemInstruction(
+  panelContext: AiPanelContext,
+  hospitalName?: string,
+  language: SupportedAiLanguage = 'en'
+): string {
   const scopeDesc: Record<AiPanelContext, string> = {
     reception:
       'Reception & Front-Desk context: Assist ONLY with appointments, OPD check-in, registration checklists, queue flow, and patient communication templates.',
     doctor:
       'Doctor & Clinician context: Assist ONLY with structuring clinician-provided dictation into AI DRAFT SOAP notes, visit checklists, or discharge summary drafts.',
+    nursing:
+      'IPD & Nursing context: Assist ONLY with nursing handoff checklists, MAR verification steps, ward readiness, and dietary coordination guidance.',
     lab:
       'Laboratory (LIS) context: Assist ONLY with sample workflow steps, turnaround optimization, SOP checklists, and drafting review notes.',
     pharmacy:
       'Pharmacy & Inventory context: Assist ONLY with stock rotation, expiry review checklists, FEFO dispensing workflows, and purchase planning guidance.',
+    store:
+      'Central Store & Inventory context: Assist ONLY with Item Master setup, indent workflows, purchase orders, stock receipts, and reorder checklists.',
     billing:
       'Billing & RCM context: Assist ONLY with invoice reconciliation checklists, pre-discharge audit guidance, TPA claim documentation steps, and payment workflow help.',
     owner:
@@ -139,18 +173,27 @@ export function buildPanelSystemInstruction(panelContext: AiPanelContext, hospit
       'Hospital Operations context: Provide concise workflow assistance scoped to the authorized staff member.',
   };
 
+  const langRule =
+    language === 'gu'
+      ? 'Respond in clear, natural Gujarati (ગુજરાતી) while keeping exact HMS route paths (like /patients, /store, /lis) in English.'
+      : language === 'hi'
+        ? 'Respond in clear, natural Hindi (हिन्दी) while keeping exact HMS route paths (like /patients, /store, /lis) in English.'
+        : 'Respond in clear, concise English.';
+
   const hospLine = hospitalName ? `Active Hospital: ${hospitalName}.` : '';
 
   return [
     `You are the TAQVION HMS Assistive Workflow Copilot. ${hospLine}`,
     scopeDesc[panelContext] || scopeDesc.general,
+    langRule,
+    buildVerifiedRouteSummaryForSystemPrompt(),
     'STRICT SAFETY & HONESTY RULES:',
     '1. Every clinical or documentation response is strictly an "AI DRAFT" requiring human clinician review and sign-off.',
     '2. NEVER diagnose a patient, prescribe medications, place clinical orders, release lab reports, modify bills, or alter patient records.',
     '3. NEVER fabricate patient records, lab values, UHIDs, invoice numbers, or statistics not explicitly provided in the user prompt/context.',
     '4. NEVER claim that you completed an action inside the HMS database or sent any message/order.',
     '5. Keep responses concise, structured, and actionable for Indian hospital staff workflows.',
-    '6. If patient-specific data is missing from the prompt, explicitly state that you cannot see or verify it and ask the staff member to verify in the HMS screen.',
+    '6. If patient-specific data or live DB status is missing from the prompt, explicitly state that you cannot see or verify it and ask the staff member to verify in the HMS screen.',
   ].join('\n');
 }
 
@@ -236,6 +279,14 @@ function createGeminiClient(): GoogleGenAI {
   });
 }
 
+function isTransientUpstreamError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  if (/API_KEY_INVALID|401|403|PERMISSION_DENIED|400|INVALID_ARGUMENT|DEPRECATED_MODEL/i.test(msg)) {
+    return false;
+  }
+  return /503|502|500|UNAVAILABLE|ECONNRESET|ETIMEDOUT|fetch failed/i.test(msg);
+}
+
 export async function checkGeminiHealth(options?: { liveVerify?: boolean }): Promise<AiHealthResult> {
   const configured = getGeminiApiKeyPresence();
   if (!configured) {
@@ -253,12 +304,30 @@ export async function checkGeminiHealth(options?: { liveVerify?: boolean }): Pro
     };
   }
 
+  let activeModel = DEFAULT_GEMINI_MODEL_ID;
+  try {
+    activeModel = resolveGeminiModel();
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : 'Invalid GEMINI_MODEL configured.';
+    lastVerifiedHealth = { ok: false, verifiedAt: new Date().toISOString(), reason };
+    return {
+      status: 'AI UNAVAILABLE',
+      provider: GEMINI_PROVIDER_LABEL,
+      model: String(process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL_ID),
+      configured: true,
+      connected: false,
+      isDemoFallback: false,
+      verifiedAt: lastVerifiedHealth.verifiedAt,
+      reason,
+    };
+  }
+
   if (!options?.liveVerify) {
     if (lastVerifiedHealth) {
       return {
         status: lastVerifiedHealth.ok ? 'AI CONNECTED' : 'AI UNAVAILABLE',
         provider: GEMINI_PROVIDER_LABEL,
-        model: GEMINI_MODEL_ID,
+        model: activeModel,
         configured: true,
         connected: lastVerifiedHealth.ok,
         isDemoFallback: false,
@@ -269,7 +338,7 @@ export async function checkGeminiHealth(options?: { liveVerify?: boolean }): Pro
     return {
       status: 'AI UNAVAILABLE',
       provider: GEMINI_PROVIDER_LABEL,
-      model: GEMINI_MODEL_ID,
+      model: activeModel,
       configured: true,
       connected: false,
       isDemoFallback: false,
@@ -285,7 +354,7 @@ export async function checkGeminiHealth(options?: { liveVerify?: boolean }): Pro
     const ai = createGeminiClient();
     const interaction = await Promise.race([
       ai.interactions.create({
-        model: GEMINI_MODEL_ID,
+        model: activeModel,
         input: 'Reply with the single word READY.',
         store: false,
       }),
@@ -305,7 +374,7 @@ export async function checkGeminiHealth(options?: { liveVerify?: boolean }): Pro
       return {
         status: 'AI UNAVAILABLE',
         provider: GEMINI_PROVIDER_LABEL,
-        model: GEMINI_MODEL_ID,
+        model: activeModel,
         configured: true,
         connected: false,
         isDemoFallback: false,
@@ -316,12 +385,12 @@ export async function checkGeminiHealth(options?: { liveVerify?: boolean }): Pro
     lastVerifiedHealth = {
       ok: true,
       verifiedAt,
-      reason: `Authenticated server-side health check succeeded using ${GEMINI_MODEL_ID}.`,
+      reason: `Authenticated server-side health check succeeded using ${activeModel}.`,
     };
     return {
       status: 'AI CONNECTED',
       provider: GEMINI_PROVIDER_LABEL,
-      model: GEMINI_MODEL_ID,
+      model: activeModel,
       configured: true,
       connected: true,
       isDemoFallback: false,
@@ -336,7 +405,7 @@ export async function checkGeminiHealth(options?: { liveVerify?: boolean }): Pro
     return {
       status: 'AI UNAVAILABLE',
       provider: GEMINI_PROVIDER_LABEL,
-      model: GEMINI_MODEL_ID,
+      model: activeModel,
       configured: true,
       connected: false,
       isDemoFallback: false,
@@ -349,18 +418,33 @@ export async function checkGeminiHealth(options?: { liveVerify?: boolean }): Pro
 export function buildDemoFallbackReply(input: {
   panelContext: AiPanelContext;
   message: string;
+  language?: SupportedAiLanguage;
   contextSummary?: Record<string, unknown>;
 }): string {
   const cleanMsg = input.message.trim();
+  const lang = input.language ?? detectLanguage(cleanMsg);
   const q = cleanMsg.toLowerCase();
-  const header = `[DEMO MODE · AI DRAFT — Not generated by live Gemini AI. Verify all details manually.]`;
 
+  const headerByLang: Record<SupportedAiLanguage, string> = {
+    en: '[DEMO MODE · AI DRAFT — Not generated by live Gemini AI. Verify all details manually.]',
+    hi: '[DEMO MODE · AI DRAFT — यह लाइव Gemini AI उत्तर नहीं है। सभी जानकारी मैन्युअल रूप से सत्यापित करें।]',
+    gu: '[DEMO MODE · AI DRAFT — આ લાઇવ Gemini AI જવાબ નથી. બધી વિગતો મેન્યુઅલી ચકાસો.]',
+  };
+  const header = headerByLang[lang];
+
+  // 1. Check verified HMS workflow knowledge across English, Hindi, and Gujarati first
+  const knowledgeHit = matchVerifiedHmsKnowledge(cleanMsg, lang);
+  if (knowledgeHit) {
+    return `${header}\n${knowledgeHit.text}`;
+  }
+
+  // 2. Context-specific fallback when no specific HMS workflow matched
   if (input.panelContext === 'reception') {
     return [
       header,
       `Front-desk checklist for: "${cleanMsg.slice(0, 120)}"`,
-      '• Confirm active hospital/branch and verify patient UHID or mobile before booking.',
-      '• Check live doctor slot availability in OPD Appointments or Telemedicine before quoting a time.',
+      '• Confirm active hospital/branch and verify patient UHID or mobile in Patient Directory (/patients).',
+      '• Check live doctor slot availability in OPD & Appointments (/opd/appointments) or Telemedicine (/telemedicine).',
       '• Verify consent status for new registrations and confirm payment mode at desk.',
       'Note: No appointment or registration was modified by this assistant.',
     ].join('\n');
@@ -381,12 +465,22 @@ export function buildDemoFallbackReply(input: {
     ].join('\n');
   }
 
+  if (input.panelContext === 'nursing') {
+    return [
+      header,
+      `IPD & Nursing workflow checklist for: "${cleanMsg.slice(0, 120)}"`,
+      '• Verify bed assignment, active vitals, and MAR medication timings inside IPD & Nursing (/ipd).',
+      '• Coordinate patient meal restrictions with Dietary & Kitchen (/support/dietary).',
+      '• Escalate abnormal vitals immediately to the assigned physician. No clinical order was modified.',
+    ].join('\n');
+  }
+
   if (input.panelContext === 'lab') {
     return [
       header,
       `LIS workflow checklist for: "${cleanMsg.slice(0, 120)}"`,
-      '• Each investigation follows its own independent lifecycle: ORDERED → COLLECTED → RECEIVED → IN PROCESS → RESULTED → VERIFIED → VALIDATED → RELEASED.',
-      '• Draft/Verified previews stay watermarked DRAFT - NOT RELEASED and hidden from the Patient Portal.',
+      '• Each investigation follows its own independent lifecycle: ORDERED → COLLECTED → RECEIVED → IN PROCESS → RESULTED → VERIFIED → VALIDATED → RELEASED (/lis).',
+      '• Draft/Verified previews stay watermarked DRAFT - NOT RELEASED and hidden from the Patient Portal (/portal).',
       '• Authorized pathologist validation and release are required before final patient PDF access.',
       'Note: No lab status or result was modified by this assistant.',
     ].join('\n');
@@ -396,10 +490,20 @@ export function buildDemoFallbackReply(input: {
     return [
       header,
       `Pharmacy workflow guidance for: "${cleanMsg.slice(0, 120)}"`,
-      '• Follow FEFO (First-Expiry-First-Out) batch selection during dispensing.',
+      '• Follow FEFO (First-Expiry-First-Out) batch selection inside Pharmacy & Narcotics (/pharmacy).',
       '• Flag batches expiring within 30/60/90 days for stock rotation or return review.',
       '• Verify active prescription signature and Schedule H/H1/X register requirements before dispensing.',
       'Note: No stock or dispensing record was changed by this assistant.',
+    ].join('\n');
+  }
+
+  if (input.panelContext === 'store') {
+    return [
+      header,
+      `Central Store workflow guidance for: "${cleanMsg.slice(0, 120)}"`,
+      '• Manage items inside Central Store (/store) → tab "Item Master".',
+      '• Ensure items are marked active before raising indents or purchase orders.',
+      '• I cannot verify live stock counts without attached DB context; check /store directly.',
     ].join('\n');
   }
 
@@ -407,9 +511,9 @@ export function buildDemoFallbackReply(input: {
     return [
       header,
       `Billing & RCM checklist for: "${cleanMsg.slice(0, 120)}"`,
-      '• Run pre-discharge audit to spot unbilled bed days, MAR charges, or consumables.',
+      '• Run pre-discharge audit in Billing & Accounts (/billing) to spot unbilled bed days, MAR charges, or consumables.',
       '• Check stale unbilled charges (>7 days) and verify cancelled order reversals.',
-      '• Confirm UTR/receipt reconciliation and TPA pre-auth attachments before final settlement.',
+      '• Confirm UTR/receipt reconciliation and TPA pre-auth attachments in Insurance / TPA (/insurance).',
       'Note: No invoice, payment, or claim was modified by this assistant.',
     ].join('\n');
   }
@@ -424,17 +528,35 @@ export function buildDemoFallbackReply(input: {
       `Aggregate KPI review (Zero PHI sent) for: "${cleanMsg.slice(0, 120)}"`,
       ...(stats.length > 0
         ? stats
-        : ['• No live aggregate KPI numbers were attached. Open Owner Executive Dashboard for reconciled figures.']),
+        : ['• No live aggregate KPI numbers were attached. Open Owner KPI Analytics (/analytics/owner) for reconciled figures.']),
       q.includes('trend')
         ? '• Tip: Compare 7d vs 30d billed-to-collected ratio, bed occupancy, and lab TAT inside Owner Analytics.'
-        : '• Review underlying drill-down rows inside Owner Analytics (subject to RBAC permissions).',
+        : '• Review underlying drill-down rows inside Owner KPI Analytics (/analytics/owner).',
+    ].join('\n');
+  }
+
+  if (lang === 'gu') {
+    return [
+      header,
+      `તમારા પ્રશ્ન માટે માર્ગદર્શન: "${cleanMsg.slice(0, 120)}"`,
+      '• હું આ લાઇવ ડેટા અથવા અચકાસાયેલ વિગતની પુષ્ટિ કરી શકતો નથી. કૃપા કરીને સંબંધિત HMS મેનૂમાં ચકાસો.',
+      '• સચોટ લાઇવ AI જવાબો માટે સર્વર પર GEMINI_API_KEY સેટ કરો.',
+    ].join('\n');
+  }
+
+  if (lang === 'hi') {
+    return [
+      header,
+      `आपके प्रश्न के लिए मार्गदर्शन: "${cleanMsg.slice(0, 120)}"`,
+      '• मैं लाइव डेटा या असत्यापित जानकारी की पुष्टि नहीं कर सकता। कृपया संबंधित HMS स्क्रीन पर जांचें।',
+      '• लाइव Gemini AI उत्तर के लिए सर्वर पर GEMINI_API_KEY कॉन्फ़िगर करें।',
     ].join('\n');
   }
 
   return [
     header,
     `Workflow guidance for: "${cleanMsg.slice(0, 120)}"`,
-    '• Live Gemini AI is not active in Demo Mode. Enable GEMINI_API_KEY on the server to receive live AI drafts.',
+    '• I cannot verify live patient/database values or unverified workflows in Demo Mode. Enable GEMINI_API_KEY on the server for live AI drafts.',
     '• Verify all clinical, laboratory, billing, and operational facts directly in the authoritative HMS screen.',
   ].join('\n');
 }
@@ -449,6 +571,7 @@ export async function runAiChat(input: AiChatRequestInput): Promise<AiChatRespon
     throw new Error('INVALID_MESSAGE: Message exceeds maximum length of 4,000 characters.');
   }
 
+  const language = detectLanguage(cleanMessage, input.language);
   const safeContext = sanitizeContextSummary(input.panelContext, input.contextSummary);
   const warnings: string[] = [
     'AI DRAFT — Requires human review. Does not diagnose, prescribe, place orders, release results, or alter HMS records.',
@@ -461,13 +584,19 @@ export async function runAiChat(input: AiChatRequestInput): Promise<AiChatRespon
       status: 'DEMO MODE',
       isDemoFallback: true,
       isAiDraft: true,
-      requiresClinicianReview: input.panelContext === 'doctor' || input.panelContext === 'lab' || input.panelContext === 'pharmacy',
+      requiresClinicianReview:
+        input.panelContext === 'doctor' ||
+        input.panelContext === 'nursing' ||
+        input.panelContext === 'lab' ||
+        input.panelContext === 'pharmacy',
       provider: DEMO_PROVIDER_LABEL,
       model: DEMO_MODEL_ID,
       panelContext: input.panelContext,
+      language,
       reply: buildDemoFallbackReply({
         panelContext: input.panelContext,
         message: cleanMessage,
+        language,
         contextSummary: safeContext,
       }),
       warnings,
@@ -480,6 +609,8 @@ export async function runAiChat(input: AiChatRequestInput): Promise<AiChatRespon
       'GEMINI_NOT_CONFIGURED: Live Gemini AI is unavailable because GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets, or explicitly switch to Demo Mode.'
     );
   }
+
+  const activeModel = resolveGeminiModel();
 
   const historyLines = Array.isArray(input.history)
     ? input.history
@@ -499,23 +630,39 @@ export async function runAiChat(input: AiChatRequestInput): Promise<AiChatRespon
     `Current Staff Request:\n${cleanMessage}`,
   ].filter(Boolean);
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 25_000);
+  const systemInstruction = buildPanelSystemInstruction(input.panelContext, input.hospitalName, language);
+  const fullInput = promptParts.join('\n\n');
+
+  const callOnce = async () => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 25_000);
+    try {
+      const ai = createGeminiClient();
+      return await Promise.race([
+        ai.interactions.create({
+          model: activeModel,
+          system_instruction: systemInstruction,
+          input: fullInput,
+          store: false,
+        }),
+        new Promise<never>((_, reject) => {
+          controller.signal.addEventListener('abort', () => reject(new Error('timeout')));
+        }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
 
   try {
-    const ai = createGeminiClient();
-    const interaction = await Promise.race([
-      ai.interactions.create({
-        model: GEMINI_MODEL_ID,
-        system_instruction: buildPanelSystemInstruction(input.panelContext, input.hospitalName),
-        input: promptParts.join('\n\n'),
-        store: false,
-      }),
-      new Promise<never>((_, reject) => {
-        controller.signal.addEventListener('abort', () => reject(new Error('timeout')));
-      }),
-    ]);
-    clearTimeout(timeout);
+    let interaction;
+    try {
+      interaction = await callOnce();
+    } catch (firstErr) {
+      if (!isTransientUpstreamError(firstErr)) throw firstErr;
+      await new Promise((r) => setTimeout(r, 600));
+      interaction = await callOnce();
+    }
 
     const outputText = String(interaction?.output_text || '').trim();
     if (!outputText) {
@@ -526,7 +673,7 @@ export async function runAiChat(input: AiChatRequestInput): Promise<AiChatRespon
     lastVerifiedHealth = {
       ok: true,
       verifiedAt: now,
-      reason: `Live Gemini response verified via ${GEMINI_MODEL_ID}.`,
+      reason: `Live Gemini response verified via ${activeModel}.`,
     };
 
     const reply = /^\[?AI DRAFT/i.test(outputText) ? outputText : `[AI DRAFT]\n${outputText}`;
@@ -535,16 +682,20 @@ export async function runAiChat(input: AiChatRequestInput): Promise<AiChatRespon
       status: 'AI CONNECTED',
       isDemoFallback: false,
       isAiDraft: true,
-      requiresClinicianReview: input.panelContext === 'doctor' || input.panelContext === 'lab' || input.panelContext === 'pharmacy',
+      requiresClinicianReview:
+        input.panelContext === 'doctor' ||
+        input.panelContext === 'nursing' ||
+        input.panelContext === 'lab' ||
+        input.panelContext === 'pharmacy',
       provider: GEMINI_PROVIDER_LABEL,
-      model: GEMINI_MODEL_ID,
+      model: activeModel,
       panelContext: input.panelContext,
+      language,
       reply,
       warnings,
       generatedAt: now,
     };
   } catch (err) {
-    clearTimeout(timeout);
     const reason = formatUpstreamError(err);
     lastVerifiedHealth = {
       ok: false,
