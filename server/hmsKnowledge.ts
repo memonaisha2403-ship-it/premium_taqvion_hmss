@@ -4,6 +4,7 @@ export interface HmsKnowledgeTopic {
   id: string;
   route: string;
   menuLabel: string;
+  kind?: 'workflow_guidance' | 'clinical_draft';
   keywords: string[];
   answer: Record<SupportedAiLanguage, string>;
 }
@@ -78,14 +79,19 @@ export const VERIFIED_HMS_TOPICS: HmsKnowledgeTopic[] = [
       'central store',
       'add item',
       'create item',
+      'medicine item',
+      'new medicine',
       'manufacturer',
       'brand',
+      'inventory',
       'स्टोर आइटम',
       'आइटम मास्टर',
       'सेंट्रल स्टोर',
       'સ્ટોર આઇટમ',
       'આઇટમ માસ્ટર',
       'સેન્ટ્રલ સ્ટોર',
+      'નવી medicine item',
+      'item કેવી રીતે add',
     ],
     answer: {
       en: [
@@ -532,17 +538,94 @@ export const VERIFIED_HMS_TOPICS: HmsKnowledgeTopic[] = [
       en: [
         'Verified Patient Portal (Menu: Patient Portal (PWA) → /portal):',
         '• Registered patients sign in to view only their own appointments, released lab reports (RELEASED status only), prescriptions, and hospital feedback/grievance submissions.',
-        '• Staff-only Assistive AI endpoints are strictly isolated and blocked from patient portal sessions.',
+        '• Staff-only Assistive AI endpoints are strictly isolated and blocked from patient portal sessions; the portal uses its own patient-safe assistant.',
       ].join('\n'),
       hi: [
         'सत्यापित रोगी पोर्टल (मेनू: रोगी पोर्टल (PWA) → /portal):',
         '• पंजीकृत रोगी केवल अपने अपॉइंटमेंट, RELEASED लैब रिपोर्ट, प्रिस्क्रिप्शन और फीडबैक देख सकते हैं।',
-        '• स्टाफ AI सेवाएं रोगी पोर्टल से पूरी तरह पृथक और प्रतिबंधित हैं।',
+        '• स्टाफ AI सेवाएं रोगी पोर्टल से पूरी तरह पृथक हैं; पोर्टल के लिए अलग रोगी-सुरक्षित सहायक उपलब्ध है।',
       ].join('\n'),
       gu: [
         'ચકાસાયેલ દર્દી પોર્ટલ (મેનૂ: દર્દી પોર્ટલ (PWA) → /portal):',
         '• રજિસ્ટર્ડ દર્દીઓ માત્ર પોતાની એપોઇન્ટમેન્ટ, RELEASED લેબ રિપોર્ટ, પ્રિસ્ક્રિપ્શન અને પ્રતિસાદ જોઈ શકે છે.',
-        '• સ્ટાફ AI સેવાઓ દર્દી પોર્ટલથી સંપૂર્ણપણે અલગ અને પ્રતિબંધિત છે.',
+        '• સ્ટાફ AI સેવાઓ દર્દી પોર્ટલથી સંપૂર્ણપણે અલગ છે; પોર્ટલ માટે અલગ દર્દી-સુરક્ષિત સહાયક ઉપલબ્ધ છે.',
+      ].join('\n'),
+    },
+  },
+  {
+    id: 'discharge_summary_checklist',
+    route: '/ipd',
+    menuLabel: 'IPD & Nursing / EMR Encounter',
+    kind: 'clinical_draft',
+    keywords: [
+      'discharge summary',
+      'discharge checklist',
+      'routine stay',
+      'discharge note',
+      'डिस्चार्ज समरी',
+      'डिस्चार्ज चेकलिस्ट',
+      'ડિસ્ચાર્જ સમરી',
+      'ડિસ્ચાર્જ ચેકલિસ્ટ',
+    ],
+    answer: {
+      en: [
+        'CLINICAL DOCUMENTATION DRAFT — Requires treating clinician review & sign-off:',
+        'Discharge Summary Checklist for a Routine Stay:',
+        '• Patient identification, admission/discharge dates, and attending consultant.',
+        '• Presenting complaints, brief hospital course, and confirmed final diagnosis (entered by clinician).',
+        '• Key investigations (link only verified/released lab or radiology reports).',
+        '• Discharge medications with duration/instructions (clinician-reviewed & signed — never auto-prescribed).',
+        '• Warning signs, diet/activity advice, and follow-up date/department.',
+        'Note: Actual clinical decisions, prescriptions, and final signing require a licensed clinician.',
+      ].join('\n'),
+      hi: [
+        'CLINICAL DOCUMENTATION DRAFT — चिकित्सक समीक्षा और हस्ताक्षर आवश्यक:',
+        'सामान्य भर्ती के लिए डिस्चार्ज समरी चेकलिस्ट:',
+        '• रोगी पहचान, भर्ती/डिस्चार्ज तिथि और परामर्शदाता चिकित्सक।',
+        '• मुख्य लक्षण, अस्पताल उपचार विवरण और चिकित्सक द्वारा पुष्ट अंतिम निदान।',
+        '• प्रमुख जांच (केवल RELEASED रिपोर्ट शामिल करें)।',
+        '• डिस्चार्ज दवाएं, सावधानियां, आहार सलाह और फॉलो-अप तिथि।',
+      ].join('\n'),
+      gu: [
+        'CLINICAL DOCUMENTATION DRAFT — ડૉક્ટરની સમીક્ષા અને સહી ફરજિયાત:',
+        'સામાન્ય દાખલા માટે ડિસ્ચાર્જ સમરી ચેકલિસ્ટ:',
+        '• દર્દીની ઓળખ, દાખલ/ડિસ્ચાર્જ તારીખ અને નિયુક્ત ડૉક્ટર.',
+        '• મુખ્ય લક્ષણો, હોસ્પિટલ સારવારનો સારાંશ અને ડૉક્ટર દ્વારા નિશ્ચિત અંતિમ નિદાન.',
+        '• મુખ્ય તપાસ (માત્ર RELEASED રિપોર્ટ જોડો).',
+        '• ડિસ્ચાર્જ દવાઓ, ચેતવણી ચિહ્નો, આહાર સલાહ અને ફોલો-અપ તારીખ.',
+      ].join('\n'),
+    },
+  },
+  {
+    id: 'doctor_schedule_slots',
+    route: '/opd/schedules',
+    menuLabel: 'Doctor Schedules',
+    keywords: [
+      'time slot',
+      'doctor slot',
+      'schedule slot',
+      'opd schedule',
+      'patient booking visibility',
+      'टाइम स्लॉट',
+      'શૅડ્યૂલ',
+      'ટાઇમ સ્લોટ',
+    ],
+    answer: {
+      en: [
+        'Verified Doctor Schedules & Slot Visibility (Menu: Doctor Schedules → /opd/schedules):',
+        '1. Configure clinic days, start/end times, slot duration, and teleconsult eligibility per hospital/branch.',
+        '2. Reception OPD bookings (/opd/appointments) and authorized Patient Portal bookings (/portal) read active schedules hospital-wise.',
+        '3. Verify active user status and matching hospital/branch membership if slots do not appear.',
+      ].join('\n'),
+      hi: [
+        'सत्यापित डॉक्टर शेड्यूल और स्लॉट (मेनू: डॉक्टर शेड्यूल → /opd/schedules):',
+        '1. प्रत्येक अस्पताल/शाखा के लिए दिन, समय, स्लॉट अवधि और टेलीकंसल्ट योग्यता सेट करें।',
+        '2. रिसेप्शन (/opd/appointments) और रोगी पोर्टल (/portal) दोनों सक्रिय शेड्यूल का उपयोग करते हैं।',
+      ].join('\n'),
+      gu: [
+        'ચકાસાયેલ ડૉક્ટર શેડ્યૂલ અને સ્લોટ (મેનૂ: ડૉક્ટર શેડ્યૂલ → /opd/schedules):',
+        '1. દરેક હોસ્પિટલ/બ્રાન્ચ માટે દિવસ, સમય, સ્લોટ અવધિ અને ટેલિમેડિસિન પાત્રતા સેટ કરો.',
+        '2. રિસેપ્શન (/opd/appointments) અને દર્દી પોર્ટલ (/portal) બંને સક્રિય શેડ્યૂલનો ઉપયોગ કરે છે.',
       ].join('\n'),
     },
   },
@@ -560,7 +643,8 @@ export function matchVerifiedHmsKnowledge(
     let score = 0;
     for (const kw of topic.keywords) {
       if (q.includes(kw.toLowerCase())) {
-        score += kw.length >= 6 ? 3 : 2;
+        // Prefer longer/more specific phrases (explicit user intent overrides broad module matches)
+        score += kw.length >= 12 ? 6 : kw.length >= 6 ? 3 : 2;
       }
     }
     if (score > 0 && (!best || score > best.score)) {

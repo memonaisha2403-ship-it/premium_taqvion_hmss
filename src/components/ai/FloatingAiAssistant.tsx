@@ -20,9 +20,11 @@ import {
   type AiHealthResponse,
   type AiLanguage,
   type AiPanelContext,
+  type AiResponseKind,
 } from '../../api/aiClient';
 import { useAuthStore } from '../../store/useAuthStore';
 import { Button, StatusChip } from '../ui';
+import { PatientPortalAiAssistant } from './PatientPortalAiAssistant';
 
 const LANGUAGE_OPTIONS: Array<{ value: AiLanguage; speechLang: string; label: string }> = [
   { value: 'en', speechLang: 'en-IN', label: 'English (en-IN)' },
@@ -62,6 +64,8 @@ interface ChatMessage {
   role: 'user' | 'assistant';
   text: string;
   isDemoFallback?: boolean;
+  responseKind?: AiResponseKind;
+  requiresClinicianReview?: boolean;
   model?: string;
   createdAt: string;
 }
@@ -104,8 +108,8 @@ const PANEL_META: Record<
   { label: string; subtitle: string; prompts: string[] }
 > = {
   reception: {
-    label: 'Reception Workflow',
-    subtitle: 'Appointments, registration & check-in guidance',
+    label: 'Reception Assistance',
+    subtitle: 'Reception Assistance',
     prompts: [
       'Checklist for new OPD patient registration',
       'How to handle teleconsult slot conflicts',
@@ -113,8 +117,8 @@ const PANEL_META: Record<
     ],
   },
   doctor: {
-    label: 'Clinician Drafts',
-    subtitle: 'AI DRAFT documentation — clinician review required',
+    label: 'Doctor Assistance',
+    subtitle: 'Doctor Assistance',
     prompts: [
       'Structure a SOAP draft from brief fever & cough notes',
       'How to start a doctor-wise Google Meet teleconsultation',
@@ -122,8 +126,8 @@ const PANEL_META: Record<
     ],
   },
   nursing: {
-    label: 'IPD & Nursing',
-    subtitle: 'Ward checklists, MAR review & dietary coordination',
+    label: 'Nursing Assistance',
+    subtitle: 'Nursing Assistance',
     prompts: [
       'Shift handoff checklist for inpatient ward',
       'How to coordinate inpatient meal orders with Dietary & Kitchen',
@@ -131,8 +135,8 @@ const PANEL_META: Record<
     ],
   },
   lab: {
-    label: 'Laboratory Workflow',
-    subtitle: 'LIS lifecycle, QC & report release checklist',
+    label: 'Laboratory Assistance',
+    subtitle: 'Laboratory Assistance',
     prompts: [
       'Summarize the independent lab report release lifecycle',
       'Why do draft reports stay hidden from the Patient Portal?',
@@ -140,8 +144,8 @@ const PANEL_META: Record<
     ],
   },
   pharmacy: {
-    label: 'Pharmacy & Inventory',
-    subtitle: 'FEFO rotation, expiry & dispensing checklist',
+    label: 'Pharmacy Assistance',
+    subtitle: 'Pharmacy Assistance',
     prompts: [
       'FEFO batch rotation checklist for 30-day expiry alerts',
       'Schedule H/H1 verification steps before dispensing',
@@ -149,8 +153,8 @@ const PANEL_META: Record<
     ],
   },
   store: {
-    label: 'Central Store',
-    subtitle: 'Item Master, indents & purchase workflow help',
+    label: 'Central Store Assistance',
+    subtitle: 'Central Store Assistance',
     prompts: [
       'How to add a new store item in Item Master',
       'Checklist before submitting a stock indent',
@@ -158,8 +162,8 @@ const PANEL_META: Record<
     ],
   },
   billing: {
-    label: 'Billing & RCM',
-    subtitle: 'Invoice audit, TPA & payment workflow assistance',
+    label: 'Billing Assistance',
+    subtitle: 'Billing Assistance',
     prompts: [
       'Pre-discharge billing leak audit checklist',
       'Where do I configure the hospital UPI/Payment QR?',
@@ -167,8 +171,8 @@ const PANEL_META: Record<
     ],
   },
   owner: {
-    label: 'Owner Executive KPIs',
-    subtitle: 'Aggregated hospital KPIs only — ZERO PHI sent',
+    label: 'Hospital Owner Assistance',
+    subtitle: 'Hospital Owner Assistance',
     prompts: [
       'Summarize billed revenue, collections, and bed occupancy',
       'How to add a new store item in Central Store',
@@ -176,14 +180,20 @@ const PANEL_META: Record<
     ],
   },
   general: {
-    label: 'HMS Copilot',
-    subtitle: 'Role-scoped assistive workflow help',
+    label: 'HMS Assistance',
+    subtitle: 'HMS Assistance',
     prompts: [
       'How should I verify active hospital context?',
       'What actions are restricted for this AI assistant?',
     ],
   },
 };
+
+function responseKindBadgeLabel(kind?: AiResponseKind): string {
+  if (kind === 'clinical_draft') return 'Clinical Documentation Draft';
+  if (kind === 'operational_assistance') return 'Operational Assistance';
+  return 'HMS Workflow Guidance';
+}
 
 function detectPanelContext(pathname: string, roleCode?: string): AiPanelContext {
   const p = pathname.toLowerCase();
@@ -226,12 +236,20 @@ export function FloatingAiAssistant() {
   const session = useAuthStore((s) => s.session);
   const roleCode = session?.activeRoleCode?.toLowerCase() || '';
 
-  const isVisible = useMemo(() => {
-    if (!session) return false;
-    if (roleCode === 'patient_portal') return false;
-    if (location.pathname.startsWith('/portal')) return false;
-    return AUTHORIZED_ROLES.has(roleCode);
-  }, [session, roleCode, location.pathname]);
+  if (!session) return null;
+  if (roleCode === 'patient_portal' || location.pathname.startsWith('/portal')) {
+    return <PatientPortalAiAssistant />;
+  }
+  if (!AUTHORIZED_ROLES.has(roleCode)) return null;
+
+  return <StaffFloatingAiAssistant />;
+}
+
+function StaffFloatingAiAssistant() {
+  const location = useLocation();
+  const session = useAuthStore((s) => s.session);
+  const roleCode = session?.activeRoleCode?.toLowerCase() || '';
+  const isVisible = Boolean(session && AUTHORIZED_ROLES.has(roleCode));
 
   const panelContext = useMemo(
     () => detectPanelContext(location.pathname, roleCode),
@@ -459,6 +477,8 @@ export function FloatingAiAssistant() {
           role: 'assistant',
           text: res.reply,
           isDemoFallback: res.isDemoFallback,
+          responseKind: res.responseKind,
+          requiresClinicianReview: res.requiresClinicianReview,
           model: res.model,
           createdAt: res.generatedAt,
         },
@@ -514,10 +534,10 @@ export function FloatingAiAssistant() {
         >
           {/* Header */}
           <div className="bg-[#020B2D] px-4 py-3 text-white flex items-start justify-between gap-2">
-            <div className="space-y-1 min-w-0">
+            <div className="space-y-0.5 min-w-0">
               <div className="flex items-center gap-2 font-bold text-sm">
                 <Bot className="h-4 w-4 text-[#12D9FF] shrink-0" />
-                <span className="truncate">TAQVION AI · {meta.label}</span>
+                <span className="truncate">TAQVION AI Assistant</span>
               </div>
               <p className="text-[11px] text-slate-300 truncate">{meta.subtitle}</p>
             </div>
@@ -596,9 +616,9 @@ export function FloatingAiAssistant() {
             {health?.reason && (
               <p className="text-[11px] text-slate-600 leading-snug">{health.reason}</p>
             )}
-            <div className="flex items-center gap-1.5 text-[10px] font-semibold text-amber-800">
-              <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-              <span>AI DRAFT ONLY — Never diagnoses, prescribes, places orders, or releases lab reports.</span>
+            <div className="flex items-center gap-1.5 text-[10px] font-medium text-slate-600">
+              <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-[#020B2D]" />
+              <span>Never diagnoses, prescribes, places orders, or releases lab reports. Clinical notes require clinician sign-off.</span>
             </div>
           </div>
 
@@ -624,54 +644,78 @@ export function FloatingAiAssistant() {
               </div>
             )}
 
-            {messages.map((m) => (
-              <div
-                key={m.id}
-                className={`rounded-xl px-3 py-2.5 text-xs whitespace-pre-wrap leading-relaxed ${
-                  m.role === 'user'
-                    ? 'ml-8 bg-[#020B2D] text-white'
-                    : m.isDemoFallback
-                      ? 'mr-4 bg-amber-50 border border-amber-300 text-amber-950'
-                      : 'mr-4 bg-white border border-slate-200 text-[#020B2D]'
-                }`}
-              >
-                {m.role === 'assistant' && (
-                  <div className="mb-1 flex items-center justify-between gap-2 text-[10px] font-bold">
-                    <span className={m.isDemoFallback ? 'text-amber-800' : 'text-emerald-700'}>
-                      {m.isDemoFallback ? 'DEMO MODE · AI DRAFT' : 'AI DRAFT · GEMINI'}
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      {m.model && <span className="font-mono text-slate-500">{m.model}</span>}
-                      {ttsSupported && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            speakingMessageId === m.id
-                              ? stopSpeaking()
-                              : speakText(m.id, m.text)
+            {messages.map((m) => {
+              const isClinical = m.responseKind === 'clinical_draft';
+              return (
+                <div
+                  key={m.id}
+                  className={`rounded-xl px-3 py-2.5 text-xs whitespace-pre-wrap leading-relaxed ${
+                    m.role === 'user'
+                      ? 'ml-8 bg-[#020B2D] text-white'
+                      : isClinical
+                        ? 'mr-4 bg-amber-50 border border-amber-300 text-amber-950'
+                        : 'mr-4 bg-white border border-slate-200 text-[#020B2D]'
+                  }`}
+                >
+                  {m.role === 'assistant' && (
+                    <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[10px] font-bold">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={
+                            isClinical
+                              ? 'rounded bg-amber-200/80 px-1.5 py-0.5 text-amber-950'
+                              : m.responseKind === 'operational_assistance'
+                                ? 'rounded bg-sky-100 px-1.5 py-0.5 text-sky-900'
+                                : 'rounded bg-[#020B2D]/10 px-1.5 py-0.5 text-[#020B2D]'
                           }
-                          aria-label={speakingMessageId === m.id ? 'Stop speaking' : 'Speak reply'}
-                          className="inline-flex items-center gap-0.5 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 hover:border-[#020B2D] cursor-pointer"
                         >
-                          {speakingMessageId === m.id ? (
-                            <>
-                              <Square className="h-2.5 w-2.5" />
-                              Stop
-                            </>
-                          ) : (
-                            <>
-                              <Volume2 className="h-2.5 w-2.5" />
-                              Speak
-                            </>
-                          )}
-                        </button>
-                      )}
+                          {responseKindBadgeLabel(m.responseKind)}
+                        </span>
+                        {m.isDemoFallback && (
+                          <span className="rounded bg-amber-100 border border-amber-300 px-1.5 py-0.5 text-amber-900">
+                            Demo Mode
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {m.model && <span className="font-mono text-slate-500">{m.model}</span>}
+                        {ttsSupported && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              speakingMessageId === m.id
+                                ? stopSpeaking()
+                                : speakText(m.id, m.text)
+                            }
+                            aria-label={speakingMessageId === m.id ? 'Stop speaking' : 'Speak reply'}
+                            className="inline-flex items-center gap-0.5 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 hover:border-[#020B2D] cursor-pointer"
+                          >
+                            {speakingMessageId === m.id ? (
+                              <>
+                                <Square className="h-2.5 w-2.5" />
+                                Stop
+                              </>
+                            ) : (
+                              <>
+                                <Volume2 className="h-2.5 w-2.5" />
+                                Speak
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                )}
-                {m.text}
-              </div>
-            ))}
+                  )}
+                  {m.text}
+                  {m.role === 'assistant' && isClinical && (
+                    <div className="mt-2 pt-1.5 border-t border-amber-300/70 flex items-center gap-1 text-[10px] font-semibold text-amber-900">
+                      <ShieldAlert className="h-3 w-3 shrink-0" />
+                      <span>Clinician review and sign-off required before clinical use.</span>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
 
             {sending && (
               <div className="mr-4 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-500">

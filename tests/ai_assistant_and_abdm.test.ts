@@ -59,7 +59,13 @@ test('AI Service: honest DEMO MODE when GEMINI_API_KEY missing, explicit live fa
       });
       assert.equal(res.status, 'DEMO MODE');
       assert.equal(res.isDemoFallback, true);
-      assert.equal(res.isAiDraft, true);
+      if (panel === 'doctor') {
+        assert.equal(res.isAiDraft, true);
+        assert.equal(res.responseKind, 'clinical_draft');
+        assert.equal(res.requiresClinicianReview, true);
+      } else {
+        assert.equal(res.isAiDraft, false);
+      }
       assert.ok(res.reply.includes('DEMO MODE'));
       assert.ok(!res.reply.includes('SECRET'));
     }
@@ -235,10 +241,16 @@ test('HTTP Integration: /api/v1/ai/* and /api/v1/abdm/* enforce auth, RBAC, tena
       body: JSON.stringify({ hospitalId: 'hosp-arogya-1', panelContext: 'reception', message: 'Check OPD checklist', mode: 'demo' }),
     });
     assert.equal(demoOkRes.status, 200);
-    const demoOkJson = (await demoOkRes.json()) as { status: string; isDemoFallback: boolean; isAiDraft: boolean };
+    const demoOkJson = (await demoOkRes.json()) as {
+      status: string;
+      isDemoFallback: boolean;
+      isAiDraft: boolean;
+      responseKind: string;
+    };
     assert.equal(demoOkJson.status, 'DEMO MODE');
     assert.equal(demoOkJson.isDemoFallback, true);
-    assert.equal(demoOkJson.isAiDraft, true);
+    assert.equal(demoOkJson.responseKind, 'workflow_guidance');
+    assert.equal(demoOkJson.isAiDraft, false);
 
     // 6. ABDM status & verify-sandbox honestly report NOT CONNECTED
     const abdmRes = await fetch(`${baseUrl}/api/v1/abdm/status?hospitalId=hosp-arogya-1`, {

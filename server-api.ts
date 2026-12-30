@@ -18,6 +18,14 @@ import {
   verifyAbdmSandboxSession,
   type AbdmHospitalConfig,
 } from './server/abdmService';
+import { createDemoAccessController } from './server/demoAccess';
+import {
+  bumpGrievanceSequenceFromTicketNumber,
+  createPatientFeedbackTicket,
+  listPatientFeedbackTickets,
+} from './server/patientFeedback';
+import { provisionTenantAtomic } from './server/tenantProvision';
+import { buildPatientSafeSummary, runPatientAiChat } from './server/patientAiAssistant';
 import { validateFhirR4Bundle } from './src/utils/fhirR4';
 import type { FhirR4Bundle } from './src/types/compliance';
 import {
@@ -120,6 +128,8 @@ interface ServerMeta {
   lastBackupBytes?: number;
   lastBackupChecksum?: string | null;
   backupCount?: number;
+  grievanceSequences?: Record<string, number>;
+  provisionedIdempotency?: Record<string, { tenantId: string; hospitalId: string; branchId: string; ownerId: string; createdAt: string }>;
 }
 
 interface AuthClaims {
@@ -128,6 +138,7 @@ interface AuthClaims {
   tenantId: string;
   hospitalId: string;
   isSuperAdmin: boolean;
+  isDemoAccess?: boolean;
   isPatientPortal?: boolean;
   patientId?: string;
   patientMobile?: string;
@@ -1227,6 +1238,20 @@ function extractAuthClaims(req: Request, allowQueryToken = false): AuthClaims | 
       isPatientPortal: true,
       patientId: livePatient.id,
       patientMobile: livePatient.mobile,
+      jti: typeof parsed.jti === 'string' ? parsed.jti : undefined,
+      exp: typeof parsed.exp === 'number' ? parsed.exp : undefined,
+    };
+  }
+
+  // Demo access sessions are strictly non-super-admin and scoped to demo tenant only
+  if (parsed.kind === 'demo_access' || parsed.isDemoAccess === true) {
+    return {
+      sub: parsed.sub,
+      email: typeof parsed.email === 'string' ? parsed.email : 'demo@taqvion.in',
+      tenantId: String(parsed.tenantId || 'ten-arogya'),
+      hospitalId: String(parsed.hospitalId || 'hosp-arogya-1'),
+      isSuperAdmin: false,
+      isDemoAccess: true,
       jti: typeof parsed.jti === 'string' ? parsed.jti : undefined,
       exp: typeof parsed.exp === 'number' ? parsed.exp : undefined,
     };
@@ -2541,7 +2566,11 @@ export async function createApiApp(): Promise<express.Express> {
           );
       }
       if (!target) {
-        res.status(404).json({ code: 'NOT_FOUND', message: 'User not found.' });
+        const refLabel = targetEmail || targetUserId;
+        res.status(404).json({
+          code: 'NOT_FOUND',
+          message: `User "${refLabel}" was not found on the server.`,
+        });
         return;
       }
       if (target.id === FOUNDER_USER_ID && !claims.isSuperAdmin) {
@@ -11072,6 +11101,372 @@ export async function createApiApp(): Promise<express.Express> {
         validatorScope: 'LOCAL_STRUCTURAL_R4_ONLY',
         nhaValidatorConnected: false,
       });
+    });
+
+    // =========================================================================
+    // Demo Access Management (Founder-only admin routes + Demo login/panel APIs)
+    // =========================================================================
+    const demoAccess = createDemoAccessController({
+      dataDir: DATA_DIR,
+      getServerDb: () => serverDb,
+      hashPasswordScrypt,
+      verifyPasswordScrypt,
+      signToken: (payload, ttlSeconds) => {
+        const jti = crypto.randomUUID();
+        const ttl = typeof ttlSeconds === 'number' && ttlSeconds > 0 ? ttlSeconds : 60 * 60 * 12;
+        const exp = Math.floor(Date.now() / 1000) + ttl;
+        const fullPayload = Buffer.from(JSON.stringify({ ...payload, jti, exp })).toString('base64url');
+        const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(fullPayload).digest('base64url');
+        return { token: `${fullPayload}.${sig}`, jti, exp };
+      },
+      verifyToken,
+      revokeJti: (jti) => {
+        revokedTokenJtis.add(jti);
+      },
+      requireSuperAdmin: (req, res) => {
+        const claims = requireAuth(req, res);
+        if (!claims) return null;
+        if (!claims.isSuperAdmin || claims.isDemoAccess) {
+          res.status(403).json({ code: 'FORBIDDEN', message: 'Founder / Platform Super Admin privilege required.' });
+          return null;
+        }
+        return { sub: claims.sub, email: claims.email, userName: getActorName(claims) };
+      },
+      writeFileAtomic,
+    });
+    demoAccess.registerRoutes(app);
+
+    // =========================================================================
+    // Founder Atomic Tenant Provisioning
+    // =========================================================================
+    app.post('/api/v1/platform/tenants/provision', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!claims.isSuperAdmin || claims.isDemoAccess) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Only Platform Super Admin (Founder) can provision real hospital tenants.',
+        });
+        return;
+      }
+      if (!serverMeta.provisionedIdempotency) {
+        serverMeta.provisionedIdempotency = {};
+      }
+      const result = provisionTenantAtomic(
+        {
+          db: serverDb,
+          founderUserId: FOUNDER_USER_ID,
+          founderEmail: getFounderEmail(),
+          hashPasswordScrypt,
+          saveUserCredentials: (userId, email, salt, hash, ts) => {
+            serverCreds[userId] = { userId, email, salt, hash, source: 'setup', updatedAt: ts };
+            writeFileAtomic(CREDS_FILE, JSON.stringify(serverCreds, null, 2));
+          },
+          idempotencyMap: serverMeta.provisionedIdempotency,
+          actorUserId: claims.sub,
+        },
+        (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>
+      );
+
+      if (!result.ok) {
+        res.status(result.status).json({ ok: false, code: result.code, message: result.message });
+        return;
+      }
+
+      if (!result.deduplicated) {
+        appendServerAudit(
+          {
+            userId: claims.sub,
+            userName: getActorName(claims),
+            actorRole: 'Platform Super Admin',
+            tenantId: result.tenant.id,
+            hospitalId: result.hospital.id,
+            branchId: result.branch.id,
+          },
+          'create',
+          'tenants',
+          result.tenant.id,
+          `Provisioned hospital tenant "${result.tenant.name}" (${result.hospital.code})`
+        );
+        persistServerState(undefined, null, true);
+      }
+
+      res.status(result.status).json({
+        ok: true,
+        deduplicated: result.deduplicated,
+        tenant: result.tenant,
+        hospital: result.hospital,
+        branch: result.branch,
+        owner: result.owner,
+        revision: serverMeta.revision,
+        updatedAt: serverMeta.updatedAt,
+        db: filterDbForAllowedTenants(serverDb, null),
+      });
+    });
+
+    // =========================================================================
+    // Patient Portal Feedback & Grievance Endpoints (Patient-Scoped Only)
+    // =========================================================================
+    app.get('/api/v1/patient-portal/feedback', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!claims.isPatientPortal || !claims.patientId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Patient portal session required.' });
+        return;
+      }
+      const requestedPatientId = String(req.query.patientId || claims.patientId).trim();
+      if (requestedPatientId !== claims.patientId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Cannot access another patient’s feedback records.' });
+        return;
+      }
+      const tickets = listPatientFeedbackTickets(serverDb, claims.tenantId, claims.hospitalId, claims.patientId);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, tickets });
+    });
+
+    app.post('/api/v1/patient-portal/feedback', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!claims.isPatientPortal || !claims.patientId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Patient portal session required.' });
+        return;
+      }
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const requestedPatientId = String(body.patientId || claims.patientId).trim();
+      if (requestedPatientId !== claims.patientId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Cannot submit feedback for another patient.' });
+        return;
+      }
+      if (!serverMeta.grievanceSequences) {
+        serverMeta.grievanceSequences = {};
+      }
+      const out = createPatientFeedbackTicket({
+        db: serverDb,
+        tenantId: claims.tenantId,
+        hospitalId: claims.hospitalId,
+        patientId: claims.patientId,
+        sequencesMap: serverMeta.grievanceSequences,
+        rating: Number(body.rating ?? 5),
+        category: body.category,
+        subject: String(body.subject || ''),
+        comments: String(body.comments || body.description || ''),
+        id: typeof body.id === 'string' ? body.id : undefined,
+        ticketNumber: typeof body.ticketNumber === 'string' ? body.ticketNumber : undefined,
+        createdAt: typeof body.createdAt === 'string' ? body.createdAt : undefined,
+      });
+      if (!out.ok) {
+        res.status(out.status).json({ ok: false, code: out.code, message: out.message });
+        return;
+      }
+      if (!out.deduplicated) {
+        appendServerAudit(
+          {
+            userId: claims.patientId,
+            userName: out.ticket.complainantName,
+            actorRole: 'patient_portal',
+            tenantId: claims.tenantId,
+            hospitalId: claims.hospitalId,
+            branchId: out.ticket.branchId,
+          },
+          'create',
+          'grievance',
+          out.ticket.id,
+          `Patient feedback submitted (${out.ticket.ticketNumber})`
+        );
+        persistServerState(undefined, new Set([claims.tenantId]), false);
+      }
+      res.status(out.deduplicated ? 200 : 201).json({
+        ok: true,
+        ticket: out.ticket,
+        deduplicated: out.deduplicated,
+      });
+    });
+
+    app.post('/api/v1/patient-portal/feedback/reconcile', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!claims.isPatientPortal || !claims.patientId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Patient portal session required.' });
+        return;
+      }
+      if (!serverMeta.grievanceSequences) {
+        serverMeta.grievanceSequences = {};
+      }
+      const incoming = Array.isArray(req.body?.tickets) ? req.body.tickets : [];
+      let migratedCount = 0;
+      let skippedCount = 0;
+
+      for (const raw of incoming) {
+        if (!raw || typeof raw !== 'object') {
+          skippedCount += 1;
+          continue;
+        }
+        const item = raw as Record<string, unknown>;
+        const targetPid = String(item.patientId || '').trim();
+        if (targetPid && targetPid !== claims.patientId) {
+          skippedCount += 1;
+          continue;
+        }
+        const out = createPatientFeedbackTicket({
+          db: serverDb,
+          tenantId: claims.tenantId,
+          hospitalId: claims.hospitalId,
+          patientId: claims.patientId,
+          sequencesMap: serverMeta.grievanceSequences,
+          rating: Number(item.patientRating ?? item.rating ?? 5),
+          category: item.category,
+          subject: String(item.subject || 'Patient Feedback'),
+          comments: String(item.description || item.comments || 'Migrated feedback'),
+          id: typeof item.id === 'string' ? item.id : undefined,
+          ticketNumber: typeof item.ticketNumber === 'string' ? item.ticketNumber : undefined,
+          createdAt: typeof item.createdAt === 'string' ? item.createdAt : undefined,
+        });
+        if (!out.ok || out.deduplicated) {
+          skippedCount += 1;
+          if (out.ok && out.ticket.ticketNumber) {
+            bumpGrievanceSequenceFromTicketNumber(
+              serverDb,
+              claims.tenantId,
+              claims.hospitalId,
+              out.ticket.ticketNumber,
+              serverMeta.grievanceSequences
+            );
+          }
+        } else {
+          migratedCount += 1;
+        }
+      }
+
+      if (migratedCount > 0) {
+        persistServerState(undefined, new Set([claims.tenantId]), false);
+      }
+
+      const tickets = listPatientFeedbackTickets(serverDb, claims.tenantId, claims.hospitalId, claims.patientId);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, migratedCount, skippedCount, tickets });
+    });
+
+    app.post('/api/v1/patient-portal/feedback/:ticketId/acknowledge', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!claims.isPatientPortal || !claims.patientId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Patient portal session required.' });
+        return;
+      }
+      const ticketId = String(req.params.ticketId || '').trim();
+      const ticket = (serverDb.grievanceTickets || []).find(
+        (t) =>
+          t.id === ticketId &&
+          t.deletedAt === null &&
+          t.tenantId === claims.tenantId &&
+          t.hospitalId === claims.hospitalId &&
+          t.patientId === claims.patientId
+      );
+      if (!ticket) {
+        res.status(404).json({ code: 'NOT_FOUND', message: 'Feedback ticket not found for this patient.' });
+        return;
+      }
+      const ts = new Date().toISOString();
+      ticket.status = 'acknowledged';
+      ticket.patientAcknowledged = true;
+      ticket.patientAcknowledgedAt = ts;
+      if (typeof req.body?.rating === 'number' && Number.isFinite(req.body.rating)) {
+        ticket.patientRating = Math.min(5, Math.max(1, Math.round(req.body.rating)));
+      }
+      if (typeof req.body?.comment === 'string' && req.body.comment.trim()) {
+        ticket.patientFeedbackComment = req.body.comment.trim().slice(0, 1000);
+      }
+      ticket.updatedAt = ts;
+      ticket.updatedBy = claims.patientId;
+      ticket.version = (ticket.version || 1) + 1;
+      persistServerState(undefined, new Set([claims.tenantId]), false);
+      res.json({ ok: true, ticket });
+    });
+
+    // =========================================================================
+    // Patient Portal AI Assistant (Strictly Patient-Scoped, Zero Staff Access)
+    // =========================================================================
+    app.get('/api/v1/patient-portal/ai/health', async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!claims.isPatientPortal || !claims.patientId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Patient portal session required.' });
+        return;
+      }
+      const health = await checkGeminiHealth({ liveVerify: false });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        status: health.status,
+        configured: health.configured,
+        isDemoFallback: health.isDemoFallback,
+        reason: health.reason,
+      });
+    });
+
+    app.post('/api/v1/patient-portal/ai/chat', async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!claims.isPatientPortal || !claims.patientId) {
+        res.status(403).json({ code: 'FORBIDDEN', message: 'Patient portal session required.' });
+        return;
+      }
+      const requestedPatientId = String(req.body?.patientId || claims.patientId).trim();
+      const requestedHospitalId = String(req.body?.hospitalId || claims.hospitalId).trim();
+      if (requestedPatientId !== claims.patientId || requestedHospitalId !== claims.hospitalId) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Patient assistant can only access your own hospital account.',
+        });
+        return;
+      }
+      const summary = buildPatientSafeSummary(
+        serverDb,
+        claims.tenantId,
+        claims.hospitalId,
+        claims.patientId
+      );
+      try {
+        const out = await runPatientAiChat({
+          message: String(req.body?.message || ''),
+          language: typeof req.body?.language === 'string' ? req.body.language : undefined,
+          mode: req.body?.mode === 'demo' ? 'demo' : 'live',
+          summary,
+        });
+        appendServerAudit(
+          {
+            userId: claims.patientId,
+            userName: 'Patient Portal User',
+            actorRole: 'patient_portal',
+            tenantId: claims.tenantId,
+            hospitalId: claims.hospitalId,
+          },
+          'create',
+          'patient_portal',
+          claims.patientId,
+          `Patient AI (${out.responseKind}, lang=${out.language}, mode=${out.isDemoFallback ? 'demo' : 'live'})`
+        );
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(out);
+      } catch (err) {
+        const raw = err instanceof Error ? err.message : 'Patient assistant error.';
+        const status = raw.startsWith('INVALID_MESSAGE:')
+          ? 400
+          : raw.startsWith('GEMINI_NOT_CONFIGURED:')
+            ? 503
+            : 502;
+        const code = raw.startsWith('INVALID_MESSAGE:')
+          ? 'INVALID_MESSAGE'
+          : raw.startsWith('GEMINI_NOT_CONFIGURED:')
+            ? 'GEMINI_NOT_CONFIGURED'
+            : 'GEMINI_UNAVAILABLE';
+        res.status(status).json({
+          ok: false,
+          code,
+          status: code === 'GEMINI_NOT_CONFIGURED' ? 'DEMO MODE' : 'AI UNAVAILABLE',
+          message: raw.replace(/^[A-Z_]+:\s*/, ''),
+        });
+      }
     });
   }
 

@@ -1,8 +1,8 @@
 // server-api.ts
 import "dotenv/config";
-import crypto4 from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
+import crypto8 from "node:crypto";
+import fs2 from "node:fs";
+import path2 from "node:path";
 import express from "express";
 
 // server/pgStore.ts
@@ -228,14 +228,19 @@ var VERIFIED_HMS_TOPICS = [
       "central store",
       "add item",
       "create item",
+      "medicine item",
+      "new medicine",
       "manufacturer",
       "brand",
+      "inventory",
       "\u0938\u094D\u091F\u094B\u0930 \u0906\u0907\u091F\u092E",
       "\u0906\u0907\u091F\u092E \u092E\u093E\u0938\u094D\u091F\u0930",
       "\u0938\u0947\u0902\u091F\u094D\u0930\u0932 \u0938\u094D\u091F\u094B\u0930",
       "\u0AB8\u0ACD\u0A9F\u0ACB\u0AB0 \u0A86\u0A87\u0A9F\u0AAE",
       "\u0A86\u0A87\u0A9F\u0AAE \u0AAE\u0ABE\u0AB8\u0ACD\u0A9F\u0AB0",
-      "\u0AB8\u0AC7\u0AA8\u0ACD\u0A9F\u0ACD\u0AB0\u0AB2 \u0AB8\u0ACD\u0A9F\u0ACB\u0AB0"
+      "\u0AB8\u0AC7\u0AA8\u0ACD\u0A9F\u0ACD\u0AB0\u0AB2 \u0AB8\u0ACD\u0A9F\u0ACB\u0AB0",
+      "\u0AA8\u0AB5\u0AC0 medicine item",
+      "item \u0A95\u0AC7\u0AB5\u0AC0 \u0AB0\u0AC0\u0AA4\u0AC7 add"
     ],
     answer: {
       en: [
@@ -682,17 +687,94 @@ var VERIFIED_HMS_TOPICS = [
       en: [
         "Verified Patient Portal (Menu: Patient Portal (PWA) \u2192 /portal):",
         "\u2022 Registered patients sign in to view only their own appointments, released lab reports (RELEASED status only), prescriptions, and hospital feedback/grievance submissions.",
-        "\u2022 Staff-only Assistive AI endpoints are strictly isolated and blocked from patient portal sessions."
+        "\u2022 Staff-only Assistive AI endpoints are strictly isolated and blocked from patient portal sessions; the portal uses its own patient-safe assistant."
       ].join("\n"),
       hi: [
         "\u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u0930\u094B\u0917\u0940 \u092A\u094B\u0930\u094D\u091F\u0932 (\u092E\u0947\u0928\u0942: \u0930\u094B\u0917\u0940 \u092A\u094B\u0930\u094D\u091F\u0932 (PWA) \u2192 /portal):",
         "\u2022 \u092A\u0902\u091C\u0940\u0915\u0943\u0924 \u0930\u094B\u0917\u0940 \u0915\u0947\u0935\u0932 \u0905\u092A\u0928\u0947 \u0905\u092A\u0949\u0907\u0902\u091F\u092E\u0947\u0902\u091F, RELEASED \u0932\u0948\u092C \u0930\u093F\u092A\u094B\u0930\u094D\u091F, \u092A\u094D\u0930\u093F\u0938\u094D\u0915\u094D\u0930\u093F\u092A\u094D\u0936\u0928 \u0914\u0930 \u092B\u0940\u0921\u092C\u0948\u0915 \u0926\u0947\u0916 \u0938\u0915\u0924\u0947 \u0939\u0948\u0902\u0964",
-        "\u2022 \u0938\u094D\u091F\u093E\u092B AI \u0938\u0947\u0935\u093E\u090F\u0902 \u0930\u094B\u0917\u0940 \u092A\u094B\u0930\u094D\u091F\u0932 \u0938\u0947 \u092A\u0942\u0930\u0940 \u0924\u0930\u0939 \u092A\u0943\u0925\u0915 \u0914\u0930 \u092A\u094D\u0930\u0924\u093F\u092C\u0902\u0927\u093F\u0924 \u0939\u0948\u0902\u0964"
+        "\u2022 \u0938\u094D\u091F\u093E\u092B AI \u0938\u0947\u0935\u093E\u090F\u0902 \u0930\u094B\u0917\u0940 \u092A\u094B\u0930\u094D\u091F\u0932 \u0938\u0947 \u092A\u0942\u0930\u0940 \u0924\u0930\u0939 \u092A\u0943\u0925\u0915 \u0939\u0948\u0902; \u092A\u094B\u0930\u094D\u091F\u0932 \u0915\u0947 \u0932\u093F\u090F \u0905\u0932\u0917 \u0930\u094B\u0917\u0940-\u0938\u0941\u0930\u0915\u094D\u0937\u093F\u0924 \u0938\u0939\u093E\u092F\u0915 \u0909\u092A\u0932\u092C\u094D\u0927 \u0939\u0948\u0964"
       ].join("\n"),
       gu: [
         "\u0A9A\u0A95\u0ABE\u0AB8\u0ABE\u0AAF\u0AC7\u0AB2 \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0 \u0AAA\u0ACB\u0AB0\u0ACD\u0A9F\u0AB2 (\u0AAE\u0AC7\u0AA8\u0AC2: \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0 \u0AAA\u0ACB\u0AB0\u0ACD\u0A9F\u0AB2 (PWA) \u2192 /portal):",
         "\u2022 \u0AB0\u0A9C\u0ABF\u0AB8\u0ACD\u0A9F\u0AB0\u0ACD\u0AA1 \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0\u0A93 \u0AAE\u0ABE\u0AA4\u0ACD\u0AB0 \u0AAA\u0ACB\u0AA4\u0ABE\u0AA8\u0AC0 \u0A8F\u0AAA\u0ACB\u0A87\u0AA8\u0ACD\u0A9F\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F, RELEASED \u0AB2\u0AC7\u0AAC \u0AB0\u0ABF\u0AAA\u0ACB\u0AB0\u0ACD\u0A9F, \u0AAA\u0ACD\u0AB0\u0ABF\u0AB8\u0ACD\u0A95\u0ACD\u0AB0\u0ABF\u0AAA\u0ACD\u0AB6\u0AA8 \u0A85\u0AA8\u0AC7 \u0AAA\u0ACD\u0AB0\u0AA4\u0ABF\u0AB8\u0ABE\u0AA6 \u0A9C\u0ACB\u0A88 \u0AB6\u0A95\u0AC7 \u0A9B\u0AC7.",
-        "\u2022 \u0AB8\u0ACD\u0A9F\u0ABE\u0AAB AI \u0AB8\u0AC7\u0AB5\u0ABE\u0A93 \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0 \u0AAA\u0ACB\u0AB0\u0ACD\u0A9F\u0AB2\u0AA5\u0AC0 \u0AB8\u0A82\u0AAA\u0AC2\u0AB0\u0ACD\u0AA3\u0AAA\u0AA3\u0AC7 \u0A85\u0AB2\u0A97 \u0A85\u0AA8\u0AC7 \u0AAA\u0ACD\u0AB0\u0AA4\u0ABF\u0AAC\u0A82\u0AA7\u0ABF\u0AA4 \u0A9B\u0AC7."
+        "\u2022 \u0AB8\u0ACD\u0A9F\u0ABE\u0AAB AI \u0AB8\u0AC7\u0AB5\u0ABE\u0A93 \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0 \u0AAA\u0ACB\u0AB0\u0ACD\u0A9F\u0AB2\u0AA5\u0AC0 \u0AB8\u0A82\u0AAA\u0AC2\u0AB0\u0ACD\u0AA3\u0AAA\u0AA3\u0AC7 \u0A85\u0AB2\u0A97 \u0A9B\u0AC7; \u0AAA\u0ACB\u0AB0\u0ACD\u0A9F\u0AB2 \u0AAE\u0ABE\u0A9F\u0AC7 \u0A85\u0AB2\u0A97 \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0-\u0AB8\u0AC1\u0AB0\u0A95\u0ACD\u0AB7\u0ABF\u0AA4 \u0AB8\u0AB9\u0ABE\u0AAF\u0A95 \u0A89\u0AAA\u0AB2\u0AAC\u0ACD\u0AA7 \u0A9B\u0AC7."
+      ].join("\n")
+    }
+  },
+  {
+    id: "discharge_summary_checklist",
+    route: "/ipd",
+    menuLabel: "IPD & Nursing / EMR Encounter",
+    kind: "clinical_draft",
+    keywords: [
+      "discharge summary",
+      "discharge checklist",
+      "routine stay",
+      "discharge note",
+      "\u0921\u093F\u0938\u094D\u091A\u093E\u0930\u094D\u091C \u0938\u092E\u0930\u0940",
+      "\u0921\u093F\u0938\u094D\u091A\u093E\u0930\u094D\u091C \u091A\u0947\u0915\u0932\u093F\u0938\u094D\u091F",
+      "\u0AA1\u0ABF\u0AB8\u0ACD\u0A9A\u0ABE\u0AB0\u0ACD\u0A9C \u0AB8\u0AAE\u0AB0\u0AC0",
+      "\u0AA1\u0ABF\u0AB8\u0ACD\u0A9A\u0ABE\u0AB0\u0ACD\u0A9C \u0A9A\u0AC7\u0A95\u0AB2\u0ABF\u0AB8\u0ACD\u0A9F"
+    ],
+    answer: {
+      en: [
+        "CLINICAL DOCUMENTATION DRAFT \u2014 Requires treating clinician review & sign-off:",
+        "Discharge Summary Checklist for a Routine Stay:",
+        "\u2022 Patient identification, admission/discharge dates, and attending consultant.",
+        "\u2022 Presenting complaints, brief hospital course, and confirmed final diagnosis (entered by clinician).",
+        "\u2022 Key investigations (link only verified/released lab or radiology reports).",
+        "\u2022 Discharge medications with duration/instructions (clinician-reviewed & signed \u2014 never auto-prescribed).",
+        "\u2022 Warning signs, diet/activity advice, and follow-up date/department.",
+        "Note: Actual clinical decisions, prescriptions, and final signing require a licensed clinician."
+      ].join("\n"),
+      hi: [
+        "CLINICAL DOCUMENTATION DRAFT \u2014 \u091A\u093F\u0915\u093F\u0924\u094D\u0938\u0915 \u0938\u092E\u0940\u0915\u094D\u0937\u093E \u0914\u0930 \u0939\u0938\u094D\u0924\u093E\u0915\u094D\u0937\u0930 \u0906\u0935\u0936\u094D\u092F\u0915:",
+        "\u0938\u093E\u092E\u093E\u0928\u094D\u092F \u092D\u0930\u094D\u0924\u0940 \u0915\u0947 \u0932\u093F\u090F \u0921\u093F\u0938\u094D\u091A\u093E\u0930\u094D\u091C \u0938\u092E\u0930\u0940 \u091A\u0947\u0915\u0932\u093F\u0938\u094D\u091F:",
+        "\u2022 \u0930\u094B\u0917\u0940 \u092A\u0939\u091A\u093E\u0928, \u092D\u0930\u094D\u0924\u0940/\u0921\u093F\u0938\u094D\u091A\u093E\u0930\u094D\u091C \u0924\u093F\u0925\u093F \u0914\u0930 \u092A\u0930\u093E\u092E\u0930\u094D\u0936\u0926\u093E\u0924\u093E \u091A\u093F\u0915\u093F\u0924\u094D\u0938\u0915\u0964",
+        "\u2022 \u092E\u0941\u0916\u094D\u092F \u0932\u0915\u094D\u0937\u0923, \u0905\u0938\u094D\u092A\u0924\u093E\u0932 \u0909\u092A\u091A\u093E\u0930 \u0935\u093F\u0935\u0930\u0923 \u0914\u0930 \u091A\u093F\u0915\u093F\u0924\u094D\u0938\u0915 \u0926\u094D\u0935\u093E\u0930\u093E \u092A\u0941\u0937\u094D\u091F \u0905\u0902\u0924\u093F\u092E \u0928\u093F\u0926\u093E\u0928\u0964",
+        "\u2022 \u092A\u094D\u0930\u092E\u0941\u0916 \u091C\u093E\u0902\u091A (\u0915\u0947\u0935\u0932 RELEASED \u0930\u093F\u092A\u094B\u0930\u094D\u091F \u0936\u093E\u092E\u093F\u0932 \u0915\u0930\u0947\u0902)\u0964",
+        "\u2022 \u0921\u093F\u0938\u094D\u091A\u093E\u0930\u094D\u091C \u0926\u0935\u093E\u090F\u0902, \u0938\u093E\u0935\u0927\u093E\u0928\u093F\u092F\u093E\u0902, \u0906\u0939\u093E\u0930 \u0938\u0932\u093E\u0939 \u0914\u0930 \u092B\u0949\u0932\u094B-\u0905\u092A \u0924\u093F\u0925\u093F\u0964"
+      ].join("\n"),
+      gu: [
+        "CLINICAL DOCUMENTATION DRAFT \u2014 \u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0\u0AA8\u0AC0 \u0AB8\u0AAE\u0AC0\u0A95\u0ACD\u0AB7\u0ABE \u0A85\u0AA8\u0AC7 \u0AB8\u0AB9\u0AC0 \u0AAB\u0AB0\u0A9C\u0ABF\u0AAF\u0ABE\u0AA4:",
+        "\u0AB8\u0ABE\u0AAE\u0ABE\u0AA8\u0ACD\u0AAF \u0AA6\u0ABE\u0A96\u0AB2\u0ABE \u0AAE\u0ABE\u0A9F\u0AC7 \u0AA1\u0ABF\u0AB8\u0ACD\u0A9A\u0ABE\u0AB0\u0ACD\u0A9C \u0AB8\u0AAE\u0AB0\u0AC0 \u0A9A\u0AC7\u0A95\u0AB2\u0ABF\u0AB8\u0ACD\u0A9F:",
+        "\u2022 \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0\u0AA8\u0AC0 \u0A93\u0AB3\u0A96, \u0AA6\u0ABE\u0A96\u0AB2/\u0AA1\u0ABF\u0AB8\u0ACD\u0A9A\u0ABE\u0AB0\u0ACD\u0A9C \u0AA4\u0ABE\u0AB0\u0AC0\u0A96 \u0A85\u0AA8\u0AC7 \u0AA8\u0ABF\u0AAF\u0AC1\u0A95\u0ACD\u0AA4 \u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0.",
+        "\u2022 \u0AAE\u0AC1\u0A96\u0ACD\u0AAF \u0AB2\u0A95\u0ACD\u0AB7\u0AA3\u0ACB, \u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2 \u0AB8\u0ABE\u0AB0\u0AB5\u0ABE\u0AB0\u0AA8\u0ACB \u0AB8\u0ABE\u0AB0\u0ABE\u0A82\u0AB6 \u0A85\u0AA8\u0AC7 \u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0 \u0AA6\u0ACD\u0AB5\u0ABE\u0AB0\u0ABE \u0AA8\u0ABF\u0AB6\u0ACD\u0A9A\u0ABF\u0AA4 \u0A85\u0A82\u0AA4\u0ABF\u0AAE \u0AA8\u0ABF\u0AA6\u0ABE\u0AA8.",
+        "\u2022 \u0AAE\u0AC1\u0A96\u0ACD\u0AAF \u0AA4\u0AAA\u0ABE\u0AB8 (\u0AAE\u0ABE\u0AA4\u0ACD\u0AB0 RELEASED \u0AB0\u0ABF\u0AAA\u0ACB\u0AB0\u0ACD\u0A9F \u0A9C\u0ACB\u0AA1\u0ACB).",
+        "\u2022 \u0AA1\u0ABF\u0AB8\u0ACD\u0A9A\u0ABE\u0AB0\u0ACD\u0A9C \u0AA6\u0AB5\u0ABE\u0A93, \u0A9A\u0AC7\u0AA4\u0AB5\u0AA3\u0AC0 \u0A9A\u0ABF\u0AB9\u0ACD\u0AA8\u0ACB, \u0A86\u0AB9\u0ABE\u0AB0 \u0AB8\u0AB2\u0ABE\u0AB9 \u0A85\u0AA8\u0AC7 \u0AAB\u0ACB\u0AB2\u0ACB-\u0A85\u0AAA \u0AA4\u0ABE\u0AB0\u0AC0\u0A96."
+      ].join("\n")
+    }
+  },
+  {
+    id: "doctor_schedule_slots",
+    route: "/opd/schedules",
+    menuLabel: "Doctor Schedules",
+    keywords: [
+      "time slot",
+      "doctor slot",
+      "schedule slot",
+      "opd schedule",
+      "patient booking visibility",
+      "\u091F\u093E\u0907\u092E \u0938\u094D\u0932\u0949\u091F",
+      "\u0AB6\u0AC5\u0AA1\u0ACD\u0AAF\u0AC2\u0AB2",
+      "\u0A9F\u0ABE\u0A87\u0AAE \u0AB8\u0ACD\u0AB2\u0ACB\u0A9F"
+    ],
+    answer: {
+      en: [
+        "Verified Doctor Schedules & Slot Visibility (Menu: Doctor Schedules \u2192 /opd/schedules):",
+        "1. Configure clinic days, start/end times, slot duration, and teleconsult eligibility per hospital/branch.",
+        "2. Reception OPD bookings (/opd/appointments) and authorized Patient Portal bookings (/portal) read active schedules hospital-wise.",
+        "3. Verify active user status and matching hospital/branch membership if slots do not appear."
+      ].join("\n"),
+      hi: [
+        "\u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u0921\u0949\u0915\u094D\u091F\u0930 \u0936\u0947\u0921\u094D\u092F\u0942\u0932 \u0914\u0930 \u0938\u094D\u0932\u0949\u091F (\u092E\u0947\u0928\u0942: \u0921\u0949\u0915\u094D\u091F\u0930 \u0936\u0947\u0921\u094D\u092F\u0942\u0932 \u2192 /opd/schedules):",
+        "1. \u092A\u094D\u0930\u0924\u094D\u092F\u0947\u0915 \u0905\u0938\u094D\u092A\u0924\u093E\u0932/\u0936\u093E\u0916\u093E \u0915\u0947 \u0932\u093F\u090F \u0926\u093F\u0928, \u0938\u092E\u092F, \u0938\u094D\u0932\u0949\u091F \u0905\u0935\u0927\u093F \u0914\u0930 \u091F\u0947\u0932\u0940\u0915\u0902\u0938\u0932\u094D\u091F \u092F\u094B\u0917\u094D\u092F\u0924\u093E \u0938\u0947\u091F \u0915\u0930\u0947\u0902\u0964",
+        "2. \u0930\u093F\u0938\u0947\u092A\u094D\u0936\u0928 (/opd/appointments) \u0914\u0930 \u0930\u094B\u0917\u0940 \u092A\u094B\u0930\u094D\u091F\u0932 (/portal) \u0926\u094B\u0928\u094B\u0902 \u0938\u0915\u094D\u0930\u093F\u092F \u0936\u0947\u0921\u094D\u092F\u0942\u0932 \u0915\u093E \u0909\u092A\u092F\u094B\u0917 \u0915\u0930\u0924\u0947 \u0939\u0948\u0902\u0964"
+      ].join("\n"),
+      gu: [
+        "\u0A9A\u0A95\u0ABE\u0AB8\u0ABE\u0AAF\u0AC7\u0AB2 \u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0 \u0AB6\u0AC7\u0AA1\u0ACD\u0AAF\u0AC2\u0AB2 \u0A85\u0AA8\u0AC7 \u0AB8\u0ACD\u0AB2\u0ACB\u0A9F (\u0AAE\u0AC7\u0AA8\u0AC2: \u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0 \u0AB6\u0AC7\u0AA1\u0ACD\u0AAF\u0AC2\u0AB2 \u2192 /opd/schedules):",
+        "1. \u0AA6\u0AB0\u0AC7\u0A95 \u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2/\u0AAC\u0ACD\u0AB0\u0ABE\u0AA8\u0ACD\u0A9A \u0AAE\u0ABE\u0A9F\u0AC7 \u0AA6\u0ABF\u0AB5\u0AB8, \u0AB8\u0AAE\u0AAF, \u0AB8\u0ACD\u0AB2\u0ACB\u0A9F \u0A85\u0AB5\u0AA7\u0ABF \u0A85\u0AA8\u0AC7 \u0A9F\u0AC7\u0AB2\u0ABF\u0AAE\u0AC7\u0AA1\u0ABF\u0AB8\u0ABF\u0AA8 \u0AAA\u0ABE\u0AA4\u0ACD\u0AB0\u0AA4\u0ABE \u0AB8\u0AC7\u0A9F \u0A95\u0AB0\u0ACB.",
+        "2. \u0AB0\u0ABF\u0AB8\u0AC7\u0AAA\u0ACD\u0AB6\u0AA8 (/opd/appointments) \u0A85\u0AA8\u0AC7 \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0 \u0AAA\u0ACB\u0AB0\u0ACD\u0A9F\u0AB2 (/portal) \u0AAC\u0A82\u0AA8\u0AC7 \u0AB8\u0A95\u0ACD\u0AB0\u0ABF\u0AAF \u0AB6\u0AC7\u0AA1\u0ACD\u0AAF\u0AC2\u0AB2\u0AA8\u0ACB \u0A89\u0AAA\u0AAF\u0ACB\u0A97 \u0A95\u0AB0\u0AC7 \u0A9B\u0AC7."
       ].join("\n")
     }
   }
@@ -705,7 +787,7 @@ function matchVerifiedHmsKnowledge(query, language) {
     let score = 0;
     for (const kw of topic.keywords) {
       if (q.includes(kw.toLowerCase())) {
-        score += kw.length >= 6 ? 3 : 2;
+        score += kw.length >= 12 ? 6 : kw.length >= 6 ? 3 : 2;
       }
     }
     if (score > 0 && (!best || score > best.score)) {
@@ -833,12 +915,19 @@ function buildPanelSystemInstruction(panelContext, hospitalName, language = "en"
   const langRule = language === "gu" ? "Respond in clear, natural Gujarati (\u0A97\u0AC1\u0A9C\u0AB0\u0ABE\u0AA4\u0AC0) while keeping exact HMS route paths (like /patients, /store, /lis) in English." : language === "hi" ? "Respond in clear, natural Hindi (\u0939\u093F\u0928\u094D\u0926\u0940) while keeping exact HMS route paths (like /patients, /store, /lis) in English." : "Respond in clear, concise English.";
   const hospLine = hospitalName ? `Active Hospital: ${hospitalName}.` : "";
   return [
-    `You are the TAQVION HMS Assistive Workflow Copilot. ${hospLine}`,
-    scopeDesc[panelContext] || scopeDesc.general,
+    `You are the TAQVION AI Assistant. ${hospLine}`,
+    `Current Screen Context (supporting hint only \u2014 NEVER override the user's explicit question): ${scopeDesc[panelContext] || scopeDesc.general}`,
+    "CONTEXT PRIORITY ORDER:",
+    "1. Authenticated role and authorization boundaries.",
+    "2. Tenant/hospital isolation (never leak cross-hospital data).",
+    "3. Explicit user question (answer what the user actually asked, even if it relates to another authorized HMS module, e.g. discharge checklist asked from Results Inbox).",
+    "4. Current route/module as supporting context only.",
+    "5. Verified HMS routes & menus below.",
+    "6. Provided authorized operational data only.",
     langRule,
     buildVerifiedRouteSummaryForSystemPrompt(),
     "STRICT SAFETY & HONESTY RULES:",
-    '1. Every clinical or documentation response is strictly an "AI DRAFT" requiring human clinician review and sign-off.',
+    '1. Mark clinical documentation outputs strictly as "CLINICAL DOCUMENTATION DRAFT" requiring licensed clinician review and sign-off.',
     "2. NEVER diagnose a patient, prescribe medications, place clinical orders, release lab reports, modify bills, or alter patient records.",
     "3. NEVER fabricate patient records, lab values, UHIDs, invoice numbers, or statistics not explicitly provided in the user prompt/context.",
     "4. NEVER claim that you completed an action inside the HMS database or sent any message/order.",
@@ -1048,118 +1137,181 @@ function buildDemoFallbackReply(input) {
   const cleanMsg = input.message.trim();
   const lang = input.language ?? detectLanguage(cleanMsg);
   const q = cleanMsg.toLowerCase();
-  const headerByLang = {
-    en: "[DEMO MODE \xB7 AI DRAFT \u2014 Not generated by live Gemini AI. Verify all details manually.]",
-    hi: "[DEMO MODE \xB7 AI DRAFT \u2014 \u092F\u0939 \u0932\u093E\u0907\u0935 Gemini AI \u0909\u0924\u094D\u0924\u0930 \u0928\u0939\u0940\u0902 \u0939\u0948\u0964 \u0938\u092D\u0940 \u091C\u093E\u0928\u0915\u093E\u0930\u0940 \u092E\u0948\u0928\u094D\u092F\u0941\u0905\u0932 \u0930\u0942\u092A \u0938\u0947 \u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u0915\u0930\u0947\u0902\u0964]",
-    gu: "[DEMO MODE \xB7 AI DRAFT \u2014 \u0A86 \u0AB2\u0ABE\u0A87\u0AB5 Gemini AI \u0A9C\u0AB5\u0ABE\u0AAC \u0AA8\u0AA5\u0AC0. \u0AAC\u0AA7\u0AC0 \u0AB5\u0ABF\u0A97\u0AA4\u0ACB \u0AAE\u0AC7\u0AA8\u0ACD\u0AAF\u0AC1\u0A85\u0AB2\u0AC0 \u0A9A\u0A95\u0ABE\u0AB8\u0ACB.]"
+  const headerFor = (kind) => {
+    const labelMap = {
+      en: {
+        workflow_guidance: "[DEMO MODE \xB7 HMS Workflow Guidance \u2014 Not generated by live Gemini AI.]",
+        operational_assistance: "[DEMO MODE \xB7 Operational Assistance \u2014 Verify live figures in HMS.]",
+        clinical_draft: "[DEMO MODE \xB7 CLINICAL DRAFT \u2014 Clinician review required. Not live Gemini AI.]"
+      },
+      hi: {
+        workflow_guidance: "[DEMO MODE \xB7 HMS \u0915\u093E\u0930\u094D\u092F\u092A\u094D\u0930\u0923\u093E\u0932\u0940 \u092E\u093E\u0930\u094D\u0917\u0926\u0930\u094D\u0936\u0928 \u2014 \u0932\u093E\u0907\u0935 Gemini AI \u0909\u0924\u094D\u0924\u0930 \u0928\u0939\u0940\u0902\u0964]",
+        operational_assistance: "[DEMO MODE \xB7 \u092A\u0930\u093F\u091A\u093E\u0932\u0928 \u0938\u0939\u093E\u092F\u0924\u093E \u2014 \u0932\u093E\u0907\u0935 \u0906\u0902\u0915\u0921\u093C\u0947 HMS \u092E\u0947\u0902 \u091C\u093E\u0902\u091A\u0947\u0902\u0964]",
+        clinical_draft: "[DEMO MODE \xB7 CLINICAL DRAFT \u2014 \u091A\u093F\u0915\u093F\u0924\u094D\u0938\u0915 \u0938\u092E\u0940\u0915\u094D\u0937\u093E \u0906\u0935\u0936\u094D\u092F\u0915\u0964 \u0932\u093E\u0907\u0935 Gemini AI \u0928\u0939\u0940\u0902\u0964]"
+      },
+      gu: {
+        workflow_guidance: "[DEMO MODE \xB7 HMS \u0A95\u0ABE\u0AB0\u0ACD\u0AAF\u0AAA\u0ACD\u0AB0\u0AA3\u0ABE\u0AB2\u0AC0 \u0AAE\u0ABE\u0AB0\u0ACD\u0A97\u0AA6\u0AB0\u0ACD\u0AB6\u0AA8 \u2014 \u0AB2\u0ABE\u0A87\u0AB5 Gemini AI \u0A9C\u0AB5\u0ABE\u0AAC \u0AA8\u0AA5\u0AC0.]",
+        operational_assistance: "[DEMO MODE \xB7 \u0A93\u0AAA\u0AB0\u0AC7\u0AB6\u0AA8\u0AB2 \u0AB8\u0AB9\u0ABE\u0AAF \u2014 \u0AB2\u0ABE\u0A87\u0AB5 \u0A86\u0A82\u0A95\u0AA1\u0ABE HMS \u0AAE\u0ABE\u0A82 \u0A9A\u0A95\u0ABE\u0AB8\u0ACB.]",
+        clinical_draft: "[DEMO MODE \xB7 CLINICAL DRAFT \u2014 \u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0\u0AA8\u0AC0 \u0AB8\u0AAE\u0AC0\u0A95\u0ACD\u0AB7\u0ABE \u0AAB\u0AB0\u0A9C\u0ABF\u0AAF\u0ABE\u0AA4. \u0AB2\u0ABE\u0A87\u0AB5 Gemini AI \u0AA8\u0AA5\u0AC0.]"
+      }
+    };
+    return labelMap[lang][kind];
   };
-  const header = headerByLang[lang];
   const knowledgeHit = matchVerifiedHmsKnowledge(cleanMsg, lang);
   if (knowledgeHit) {
-    return `${header}
-${knowledgeHit.text}`;
+    const kind = knowledgeHit.topic.kind === "clinical_draft" ? "clinical_draft" : "workflow_guidance";
+    return {
+      reply: `${headerFor(kind)}
+${knowledgeHit.text}`,
+      responseKind: kind,
+      requiresClinicianReview: kind === "clinical_draft"
+    };
   }
   if (input.panelContext === "reception") {
-    return [
-      header,
-      `Front-desk checklist for: "${cleanMsg.slice(0, 120)}"`,
-      "\u2022 Confirm active hospital/branch and verify patient UHID or mobile in Patient Directory (/patients).",
-      "\u2022 Check live doctor slot availability in OPD & Appointments (/opd/appointments) or Telemedicine (/telemedicine).",
-      "\u2022 Verify consent status for new registrations and confirm payment mode at desk.",
-      "Note: No appointment or registration was modified by this assistant."
-    ].join("\n");
+    return {
+      responseKind: "workflow_guidance",
+      requiresClinicianReview: false,
+      reply: [
+        headerFor("workflow_guidance"),
+        `Front-desk checklist for: "${cleanMsg.slice(0, 120)}"`,
+        "\u2022 Confirm active hospital/branch and verify patient UHID or mobile in Patient Directory (/patients).",
+        "\u2022 Check live doctor slot availability in OPD & Appointments (/opd/appointments) or Telemedicine (/telemedicine).",
+        "\u2022 Verify consent status for new registrations and confirm payment mode at desk.",
+        "Note: No appointment or registration was modified by this assistant."
+      ].join("\n")
+    };
   }
   if (input.panelContext === "doctor") {
     const sentences = cleanMsg.split(/[.!?\n]+/).map((s) => s.trim()).filter(Boolean);
     const lead = sentences[0] || cleanMsg;
-    return [
-      header,
-      `Subjective: [AI DRAFT] ${lead}.`,
-      "Objective: [AI DRAFT] Verify current vitals, allergies, and physical examination findings in Encounter Workspace.",
-      "Assessment Consideration: [AI DRAFT \u2014 NOT A DIAGNOSIS] Clinician review required.",
-      "Plan Checklist: [AI DRAFT \u2014 NO ORDERS OR RX ISSUED] Review investigations, medication plan, allergies, and follow-up precautions before signing."
-    ].join("\n");
+    return {
+      responseKind: "clinical_draft",
+      requiresClinicianReview: true,
+      reply: [
+        headerFor("clinical_draft"),
+        `Subjective: [CLINICAL DRAFT] ${lead}.`,
+        "Objective: [CLINICAL DRAFT] Verify current vitals, allergies, and physical examination findings in Encounter Workspace.",
+        "Assessment Consideration: [NOT A DIAGNOSIS] Clinician review required.",
+        "Plan Checklist: [NO ORDERS OR RX ISSUED] Review investigations, medication plan, allergies, and follow-up precautions before signing."
+      ].join("\n")
+    };
   }
   if (input.panelContext === "nursing") {
-    return [
-      header,
-      `IPD & Nursing workflow checklist for: "${cleanMsg.slice(0, 120)}"`,
-      "\u2022 Verify bed assignment, active vitals, and MAR medication timings inside IPD & Nursing (/ipd).",
-      "\u2022 Coordinate patient meal restrictions with Dietary & Kitchen (/support/dietary).",
-      "\u2022 Escalate abnormal vitals immediately to the assigned physician. No clinical order was modified."
-    ].join("\n");
+    return {
+      responseKind: "workflow_guidance",
+      requiresClinicianReview: true,
+      reply: [
+        headerFor("workflow_guidance"),
+        `IPD & Nursing workflow checklist for: "${cleanMsg.slice(0, 120)}"`,
+        "\u2022 Verify bed assignment, active vitals, and MAR medication timings inside IPD & Nursing (/ipd).",
+        "\u2022 Coordinate patient meal restrictions with Dietary & Kitchen (/support/dietary).",
+        "\u2022 Escalate abnormal vitals immediately to the assigned physician. No clinical order was modified."
+      ].join("\n")
+    };
   }
   if (input.panelContext === "lab") {
-    return [
-      header,
-      `LIS workflow checklist for: "${cleanMsg.slice(0, 120)}"`,
-      "\u2022 Each investigation follows its own independent lifecycle: ORDERED \u2192 COLLECTED \u2192 RECEIVED \u2192 IN PROCESS \u2192 RESULTED \u2192 VERIFIED \u2192 VALIDATED \u2192 RELEASED (/lis).",
-      "\u2022 Draft/Verified previews stay watermarked DRAFT - NOT RELEASED and hidden from the Patient Portal (/portal).",
-      "\u2022 Authorized pathologist validation and release are required before final patient PDF access.",
-      "Note: No lab status or result was modified by this assistant."
-    ].join("\n");
+    return {
+      responseKind: "workflow_guidance",
+      requiresClinicianReview: false,
+      reply: [
+        headerFor("workflow_guidance"),
+        `LIS workflow checklist for: "${cleanMsg.slice(0, 120)}"`,
+        "\u2022 Each investigation follows its own independent lifecycle: ORDERED \u2192 COLLECTED \u2192 RECEIVED \u2192 IN PROCESS \u2192 RESULTED \u2192 VERIFIED \u2192 VALIDATED \u2192 RELEASED (/lis).",
+        "\u2022 Draft/Verified previews stay watermarked DRAFT - NOT RELEASED and hidden from the Patient Portal (/portal).",
+        "\u2022 Authorized pathologist validation and release are required before final patient PDF access.",
+        "Note: No lab status or result was modified by this assistant."
+      ].join("\n")
+    };
   }
   if (input.panelContext === "pharmacy") {
-    return [
-      header,
-      `Pharmacy workflow guidance for: "${cleanMsg.slice(0, 120)}"`,
-      "\u2022 Follow FEFO (First-Expiry-First-Out) batch selection inside Pharmacy & Narcotics (/pharmacy).",
-      "\u2022 Flag batches expiring within 30/60/90 days for stock rotation or return review.",
-      "\u2022 Verify active prescription signature and Schedule H/H1/X register requirements before dispensing.",
-      "Note: No stock or dispensing record was changed by this assistant."
-    ].join("\n");
+    return {
+      responseKind: "workflow_guidance",
+      requiresClinicianReview: false,
+      reply: [
+        headerFor("workflow_guidance"),
+        `Pharmacy workflow guidance for: "${cleanMsg.slice(0, 120)}"`,
+        "\u2022 Follow FEFO (First-Expiry-First-Out) batch selection inside Pharmacy & Narcotics (/pharmacy).",
+        "\u2022 Flag batches expiring within 30/60/90 days for stock rotation or return review.",
+        "\u2022 Verify active prescription signature and Schedule H/H1/X register requirements before dispensing.",
+        "Note: No stock or dispensing record was changed by this assistant."
+      ].join("\n")
+    };
   }
   if (input.panelContext === "store") {
-    return [
-      header,
-      `Central Store workflow guidance for: "${cleanMsg.slice(0, 120)}"`,
-      '\u2022 Manage items inside Central Store (/store) \u2192 tab "Item Master".',
-      "\u2022 Ensure items are marked active before raising indents or purchase orders.",
-      "\u2022 I cannot verify live stock counts without attached DB context; check /store directly."
-    ].join("\n");
+    return {
+      responseKind: "workflow_guidance",
+      requiresClinicianReview: false,
+      reply: [
+        headerFor("workflow_guidance"),
+        `Central Store workflow guidance for: "${cleanMsg.slice(0, 120)}"`,
+        '\u2022 Manage items inside Central Store (/store) \u2192 tab "Item Master".',
+        "\u2022 Ensure items are marked active before raising indents or purchase orders.",
+        "\u2022 I cannot verify live stock counts without attached DB context; check /store directly."
+      ].join("\n")
+    };
   }
   if (input.panelContext === "billing") {
-    return [
-      header,
-      `Billing & RCM checklist for: "${cleanMsg.slice(0, 120)}"`,
-      "\u2022 Run pre-discharge audit in Billing & Accounts (/billing) to spot unbilled bed days, MAR charges, or consumables.",
-      "\u2022 Check stale unbilled charges (>7 days) and verify cancelled order reversals.",
-      "\u2022 Confirm UTR/receipt reconciliation and TPA pre-auth attachments in Insurance / TPA (/insurance).",
-      "Note: No invoice, payment, or claim was modified by this assistant."
-    ].join("\n");
+    return {
+      responseKind: "operational_assistance",
+      requiresClinicianReview: false,
+      reply: [
+        headerFor("operational_assistance"),
+        `Billing & RCM checklist for: "${cleanMsg.slice(0, 120)}"`,
+        "\u2022 Run pre-discharge audit in Billing & Accounts (/billing) to spot unbilled bed days, MAR charges, or consumables.",
+        "\u2022 Check stale unbilled charges (>7 days) and verify cancelled order reversals.",
+        "\u2022 Confirm UTR/receipt reconciliation and TPA pre-auth attachments in Insurance / TPA (/insurance).",
+        "Note: No invoice, payment, or claim was modified by this assistant."
+      ].join("\n")
+    };
   }
   if (input.panelContext === "owner") {
     const ctx = input.contextSummary || {};
     const stats = Object.entries(ctx).slice(0, 8).map(([k, v]) => `\u2022 ${k}: ${typeof v === "object" ? JSON.stringify(v) : String(v)}`);
-    return [
-      header,
-      `Aggregate KPI review (Zero PHI sent) for: "${cleanMsg.slice(0, 120)}"`,
-      ...stats.length > 0 ? stats : ["\u2022 No live aggregate KPI numbers were attached. Open Owner KPI Analytics (/analytics/owner) for reconciled figures."],
-      q.includes("trend") ? "\u2022 Tip: Compare 7d vs 30d billed-to-collected ratio, bed occupancy, and lab TAT inside Owner Analytics." : "\u2022 Review underlying drill-down rows inside Owner KPI Analytics (/analytics/owner)."
-    ].join("\n");
+    return {
+      responseKind: "operational_assistance",
+      requiresClinicianReview: false,
+      reply: [
+        headerFor("operational_assistance"),
+        `Aggregate KPI review (Zero PHI sent) for: "${cleanMsg.slice(0, 120)}"`,
+        ...stats.length > 0 ? stats : ["\u2022 No live aggregate KPI numbers were attached. Open Owner KPI Analytics (/analytics/owner) for reconciled figures."],
+        q.includes("trend") ? "\u2022 Tip: Compare 7d vs 30d billed-to-collected ratio, bed occupancy, and lab TAT inside Owner Analytics." : "\u2022 Review underlying drill-down rows inside Owner KPI Analytics (/analytics/owner)."
+      ].join("\n")
+    };
   }
   if (lang === "gu") {
-    return [
-      header,
-      `\u0AA4\u0AAE\u0ABE\u0AB0\u0ABE \u0AAA\u0ACD\u0AB0\u0AB6\u0ACD\u0AA8 \u0AAE\u0ABE\u0A9F\u0AC7 \u0AAE\u0ABE\u0AB0\u0ACD\u0A97\u0AA6\u0AB0\u0ACD\u0AB6\u0AA8: "${cleanMsg.slice(0, 120)}"`,
-      "\u2022 \u0AB9\u0AC1\u0A82 \u0A86 \u0AB2\u0ABE\u0A87\u0AB5 \u0AA1\u0AC7\u0A9F\u0ABE \u0A85\u0AA5\u0AB5\u0ABE \u0A85\u0A9A\u0A95\u0ABE\u0AB8\u0ABE\u0AAF\u0AC7\u0AB2 \u0AB5\u0ABF\u0A97\u0AA4\u0AA8\u0AC0 \u0AAA\u0AC1\u0AB7\u0ACD\u0A9F\u0ABF \u0A95\u0AB0\u0AC0 \u0AB6\u0A95\u0AA4\u0ACB \u0AA8\u0AA5\u0AC0. \u0A95\u0AC3\u0AAA\u0ABE \u0A95\u0AB0\u0AC0\u0AA8\u0AC7 \u0AB8\u0A82\u0AAC\u0A82\u0AA7\u0ABF\u0AA4 HMS \u0AAE\u0AC7\u0AA8\u0AC2\u0AAE\u0ABE\u0A82 \u0A9A\u0A95\u0ABE\u0AB8\u0ACB.",
-      "\u2022 \u0AB8\u0A9A\u0ACB\u0A9F \u0AB2\u0ABE\u0A87\u0AB5 AI \u0A9C\u0AB5\u0ABE\u0AAC\u0ACB \u0AAE\u0ABE\u0A9F\u0AC7 \u0AB8\u0AB0\u0ACD\u0AB5\u0AB0 \u0AAA\u0AB0 GEMINI_API_KEY \u0AB8\u0AC7\u0A9F \u0A95\u0AB0\u0ACB."
-    ].join("\n");
+    return {
+      responseKind: "workflow_guidance",
+      requiresClinicianReview: false,
+      reply: [
+        headerFor("workflow_guidance"),
+        `\u0AA4\u0AAE\u0ABE\u0AB0\u0ABE \u0AAA\u0ACD\u0AB0\u0AB6\u0ACD\u0AA8 \u0AAE\u0ABE\u0A9F\u0AC7 \u0AAE\u0ABE\u0AB0\u0ACD\u0A97\u0AA6\u0AB0\u0ACD\u0AB6\u0AA8: "${cleanMsg.slice(0, 120)}"`,
+        "\u2022 \u0AB9\u0AC1\u0A82 \u0A86 \u0AB2\u0ABE\u0A87\u0AB5 \u0AA1\u0AC7\u0A9F\u0ABE \u0A85\u0AA5\u0AB5\u0ABE \u0A85\u0A9A\u0A95\u0ABE\u0AB8\u0ABE\u0AAF\u0AC7\u0AB2 \u0AB5\u0ABF\u0A97\u0AA4\u0AA8\u0AC0 \u0AAA\u0AC1\u0AB7\u0ACD\u0A9F\u0ABF \u0A95\u0AB0\u0AC0 \u0AB6\u0A95\u0AA4\u0ACB \u0AA8\u0AA5\u0AC0. \u0A95\u0AC3\u0AAA\u0ABE \u0A95\u0AB0\u0AC0\u0AA8\u0AC7 \u0AB8\u0A82\u0AAC\u0A82\u0AA7\u0ABF\u0AA4 HMS \u0AAE\u0AC7\u0AA8\u0AC2\u0AAE\u0ABE\u0A82 \u0A9A\u0A95\u0ABE\u0AB8\u0ACB.",
+        "\u2022 \u0AB8\u0A9A\u0ACB\u0A9F \u0AB2\u0ABE\u0A87\u0AB5 AI \u0A9C\u0AB5\u0ABE\u0AAC\u0ACB \u0AAE\u0ABE\u0A9F\u0AC7 \u0AB8\u0AB0\u0ACD\u0AB5\u0AB0 \u0AAA\u0AB0 GEMINI_API_KEY \u0AB8\u0AC7\u0A9F \u0A95\u0AB0\u0ACB."
+      ].join("\n")
+    };
   }
   if (lang === "hi") {
-    return [
-      header,
-      `\u0906\u092A\u0915\u0947 \u092A\u094D\u0930\u0936\u094D\u0928 \u0915\u0947 \u0932\u093F\u090F \u092E\u093E\u0930\u094D\u0917\u0926\u0930\u094D\u0936\u0928: "${cleanMsg.slice(0, 120)}"`,
-      "\u2022 \u092E\u0948\u0902 \u0932\u093E\u0907\u0935 \u0921\u0947\u091F\u093E \u092F\u093E \u0905\u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u091C\u093E\u0928\u0915\u093E\u0930\u0940 \u0915\u0940 \u092A\u0941\u0937\u094D\u091F\u093F \u0928\u0939\u0940\u0902 \u0915\u0930 \u0938\u0915\u0924\u093E\u0964 \u0915\u0943\u092A\u092F\u093E \u0938\u0902\u092C\u0902\u0927\u093F\u0924 HMS \u0938\u094D\u0915\u094D\u0930\u0940\u0928 \u092A\u0930 \u091C\u093E\u0902\u091A\u0947\u0902\u0964",
-      "\u2022 \u0932\u093E\u0907\u0935 Gemini AI \u0909\u0924\u094D\u0924\u0930 \u0915\u0947 \u0932\u093F\u090F \u0938\u0930\u094D\u0935\u0930 \u092A\u0930 GEMINI_API_KEY \u0915\u0949\u0928\u094D\u092B\u093C\u093F\u0917\u0930 \u0915\u0930\u0947\u0902\u0964"
-    ].join("\n");
+    return {
+      responseKind: "workflow_guidance",
+      requiresClinicianReview: false,
+      reply: [
+        headerFor("workflow_guidance"),
+        `\u0906\u092A\u0915\u0947 \u092A\u094D\u0930\u0936\u094D\u0928 \u0915\u0947 \u0932\u093F\u090F \u092E\u093E\u0930\u094D\u0917\u0926\u0930\u094D\u0936\u0928: "${cleanMsg.slice(0, 120)}"`,
+        "\u2022 \u092E\u0948\u0902 \u0932\u093E\u0907\u0935 \u0921\u0947\u091F\u093E \u092F\u093E \u0905\u0938\u0924\u094D\u092F\u093E\u092A\u093F\u0924 \u091C\u093E\u0928\u0915\u093E\u0930\u0940 \u0915\u0940 \u092A\u0941\u0937\u094D\u091F\u093F \u0928\u0939\u0940\u0902 \u0915\u0930 \u0938\u0915\u0924\u093E\u0964 \u0915\u0943\u092A\u092F\u093E \u0938\u0902\u092C\u0902\u0927\u093F\u0924 HMS \u0938\u094D\u0915\u094D\u0930\u0940\u0928 \u092A\u0930 \u091C\u093E\u0902\u091A\u0947\u0902\u0964",
+        "\u2022 \u0932\u093E\u0907\u0935 Gemini AI \u0909\u0924\u094D\u0924\u0930 \u0915\u0947 \u0932\u093F\u090F \u0938\u0930\u094D\u0935\u0930 \u092A\u0930 GEMINI_API_KEY \u0915\u0949\u0928\u094D\u092B\u093C\u093F\u0917\u0930 \u0915\u0930\u0947\u0902\u0964"
+      ].join("\n")
+    };
   }
-  return [
-    header,
-    `Workflow guidance for: "${cleanMsg.slice(0, 120)}"`,
-    "\u2022 I cannot verify live patient/database values or unverified workflows in Demo Mode. Enable GEMINI_API_KEY on the server for live AI drafts.",
-    "\u2022 Verify all clinical, laboratory, billing, and operational facts directly in the authoritative HMS screen."
-  ].join("\n");
+  return {
+    responseKind: "workflow_guidance",
+    requiresClinicianReview: false,
+    reply: [
+      headerFor("workflow_guidance"),
+      `Workflow guidance for: "${cleanMsg.slice(0, 120)}"`,
+      "\u2022 I cannot verify live patient/database values or unverified workflows in Demo Mode. Enable GEMINI_API_KEY on the server for live AI drafts.",
+      "\u2022 Verify all clinical, laboratory, billing, and operational facts directly in the authoritative HMS screen."
+    ].join("\n")
+  };
 }
 async function runAiChat(input) {
   const mode = input.mode === "demo" ? "demo" : "live";
@@ -1176,23 +1328,25 @@ async function runAiChat(input) {
     "AI DRAFT \u2014 Requires human review. Does not diagnose, prescribe, place orders, release results, or alter HMS records."
   ];
   if (mode === "demo") {
+    const demo = buildDemoFallbackReply({
+      panelContext: input.panelContext,
+      message: cleanMessage,
+      language,
+      contextSummary: safeContext
+    });
     warnings.push("DEMO MODE \u2014 Explicit deterministic demo fallback active (not live Gemini AI).");
     return {
       ok: true,
       status: "DEMO MODE",
       isDemoFallback: true,
-      isAiDraft: true,
-      requiresClinicianReview: input.panelContext === "doctor" || input.panelContext === "nursing" || input.panelContext === "lab" || input.panelContext === "pharmacy",
+      isAiDraft: demo.responseKind === "clinical_draft",
+      responseKind: demo.responseKind,
+      requiresClinicianReview: demo.requiresClinicianReview,
       provider: DEMO_PROVIDER_LABEL,
       model: DEMO_MODEL_ID,
       panelContext: input.panelContext,
       language,
-      reply: buildDemoFallbackReply({
-        panelContext: input.panelContext,
-        message: cleanMessage,
-        language,
-        contextSummary: safeContext
-      }),
+      reply: demo.reply,
       warnings,
       generatedAt: (/* @__PURE__ */ new Date()).toISOString()
     };
@@ -1254,14 +1408,17 @@ ${cleanMessage}`
       verifiedAt: now,
       reason: `Live Gemini response verified via ${activeModel}.`
     };
-    const reply = /^\[?AI DRAFT/i.test(outputText) ? outputText : `[AI DRAFT]
-${outputText}`;
+    const isClinicalContext = input.panelContext === "doctor" || input.panelContext === "nursing" || /discharge|soap|visit note|clinical/i.test(cleanMessage);
+    const liveKind = isClinicalContext ? "clinical_draft" : input.panelContext === "owner" || input.panelContext === "billing" ? "operational_assistance" : "workflow_guidance";
+    const reply = isClinicalContext && !/^\[?(AI DRAFT|CLINICAL)/i.test(outputText) ? `[CLINICAL DRAFT]
+${outputText}` : outputText;
     return {
       ok: true,
       status: "AI CONNECTED",
       isDemoFallback: false,
-      isAiDraft: true,
-      requiresClinicianReview: input.panelContext === "doctor" || input.panelContext === "nursing" || input.panelContext === "lab" || input.panelContext === "pharmacy",
+      isAiDraft: liveKind === "clinical_draft",
+      responseKind: liveKind,
+      requiresClinicianReview: liveKind === "clinical_draft",
       provider: GEMINI_PROVIDER_LABEL,
       model: activeModel,
       panelContext: input.panelContext,
@@ -1530,1320 +1687,1549 @@ async function verifyAbdmSandboxSession() {
   }
 }
 
-// src/utils/fhirR4.ts
-function validateFhirR4Bundle(bundle) {
-  const errors = [];
-  const warnings = [];
-  const resourceCounts = {};
-  if (!bundle || typeof bundle !== "object") {
-    return { valid: false, errors: ["Bundle payload is empty or not an object."], warnings, resourceCounts };
-  }
-  if (bundle.resourceType !== "Bundle") {
-    errors.push(`Expected resourceType "Bundle", got "${String(bundle.resourceType)}".`);
-  }
-  if (bundle.type !== "collection") {
-    errors.push(`Expected Bundle.type "collection", got "${String(bundle.type)}".`);
-  }
-  if (!bundle.timestamp || Number.isNaN(Date.parse(bundle.timestamp))) {
-    errors.push("Bundle.timestamp must be a valid ISO-8601 timestamp.");
-  }
-  if (!Array.isArray(bundle.entry)) {
-    errors.push("Bundle.entry must be an array.");
-    return { valid: false, errors, warnings, resourceCounts };
-  }
-  if (bundle.total !== bundle.entry.length) {
-    errors.push(`Bundle.total (${bundle.total}) does not match entry length (${bundle.entry.length}).`);
-  }
-  const patientIds = /* @__PURE__ */ new Set();
-  const seenFullUrls = /* @__PURE__ */ new Set();
-  const seenResourceKeys = /* @__PURE__ */ new Set();
-  for (const item of bundle.entry) {
-    if (!item.fullUrl || !item.fullUrl.startsWith("urn:uuid:") && !item.fullUrl.startsWith("http")) {
-      errors.push(`Entry missing valid fullUrl: "${String(item.fullUrl)}".`);
-    } else if (seenFullUrls.has(item.fullUrl)) {
-      errors.push(`Duplicate Bundle.entry.fullUrl detected: "${item.fullUrl}".`);
-    } else {
-      seenFullUrls.add(item.fullUrl);
-    }
-    const res = item.resource;
-    if (!res || !res.resourceType || !res.id) {
-      errors.push("Entry resource missing mandatory resourceType or id.");
-      continue;
-    }
-    const resourceKey = `${res.resourceType}/${res.id}`;
-    if (seenResourceKeys.has(resourceKey)) {
-      errors.push(`Duplicate resource identifier in bundle: "${resourceKey}".`);
-    } else {
-      seenResourceKeys.add(resourceKey);
-    }
-    resourceCounts[res.resourceType] = (resourceCounts[res.resourceType] ?? 0) + 1;
-    if (res.resourceType === "Patient") {
-      patientIds.add(`Patient/${res.id}`);
-      const gender = res.gender;
-      if (!gender || !["male", "female", "other", "unknown"].includes(gender)) {
-        errors.push(`Patient/${res.id} has invalid FHIR gender "${String(gender)}".`);
-      }
-      if (!Array.isArray(res.name) || res.name.length === 0) {
-        errors.push(`Patient/${res.id} missing name array.`);
-      }
-      if (!Array.isArray(res.identifier) || res.identifier.length === 0) {
-        errors.push(`Patient/${res.id} missing identifier array.`);
-      } else {
-        const hasAbha = res.identifier.some(
-          (idn) => String(idn.system || "").includes("abdm") && Boolean(idn.value)
-        );
-        if (!hasAbha) {
-          warnings.push(`Patient/${res.id} has no ABHA identifier (local UHID only).`);
-        }
-      }
-      if (res.birthDate && Number.isNaN(Date.parse(String(res.birthDate)))) {
-        errors.push(`Patient/${res.id} has invalid birthDate "${String(res.birthDate)}".`);
-      }
-    }
-  }
-  if (patientIds.size === 0) {
-    errors.push("Bundle must contain at least one Patient resource.");
-  }
-  for (const item of bundle.entry) {
-    const res = item.resource;
-    if (!res || res.resourceType === "Patient") continue;
-    const subj = res.subject ?? res.patient;
-    if (!subj?.reference || !patientIds.has(subj.reference)) {
-      errors.push(
-        `${res.resourceType}/${res.id} references unknown patient "${String(subj?.reference)}".`
-      );
-    }
-    if (res.resourceType === "AllergyIntolerance" && (!res.code || !res.clinicalStatus)) {
-      errors.push(`AllergyIntolerance/${res.id} missing code or clinicalStatus.`);
-    }
-    if (res.resourceType === "Condition" && (!res.code || !res.clinicalStatus)) {
-      errors.push(`Condition/${res.id} missing code or clinicalStatus.`);
-    }
-    if (res.resourceType === "Encounter" && (!res.status || !res.class)) {
-      errors.push(`Encounter/${res.id} missing status or class.`);
-    }
-    if (res.resourceType === "MedicationRequest" && (!res.status || !res.intent || !res.medicationCodeableConcept)) {
-      errors.push(`MedicationRequest/${res.id} missing status, intent, or medicationCodeableConcept.`);
-    }
-    if (res.resourceType === "DiagnosticReport" && (!res.status || !res.code)) {
-      errors.push(`DiagnosticReport/${res.id} missing status or code.`);
-    }
-    if (res.resourceType === "Observation" && (!res.status || !res.code)) {
-      errors.push(`Observation/${res.id} missing status or code.`);
-    }
-  }
-  if (!bundle.meta?.profile || bundle.meta.profile.length === 0) {
-    warnings.push("Bundle.meta.profile is not specified (expected NRCES DocumentBundle profile for ABDM).");
-  }
-  warnings.push("LOCAL ONLY: Structural FHIR R4 validation passed locally; official NHA NRCES IG validator is NOT CONNECTED.");
-  warnings.push("DATA NOTE: Verify whether this bundle contains DEMO/TEST patient records before any external sandbox submission.");
-  return {
-    valid: errors.length === 0,
-    errors,
-    warnings,
-    resourceCounts
-  };
-}
-
-// server/smsOtp.ts
-import crypto from "node:crypto";
-var MAX_STORED_CHALLENGES = 1e3;
-var ALLOWED_LOG_META_KEYS = /* @__PURE__ */ new Set([
-  "provider",
-  "challengeId",
-  "mobileLast4",
-  "tenantId",
-  "hospitalId",
-  "deliveryStatus",
-  "errorCode",
-  "statusCode",
-  "attempts",
-  "resendCount",
-  "expirySeconds",
-  "reason",
-  "matchedCount",
-  "isDecoy",
-  "dailyCount"
-]);
-function createEmptyOtpState() {
-  return {
-    version: 1,
-    challenges: [],
-    mobileLimits: {},
-    ipLimits: {},
-    dailyCounter: { dateKey: todayDateKey(), count: 0 }
-  };
-}
-function todayDateKey() {
-  return (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-}
-function normalizeEnv(raw) {
-  if (typeof raw !== "string") return "";
-  let v = raw.trim();
-  if (v.length >= 2 && (v.startsWith('"') && v.endsWith('"') || v.startsWith("'") && v.endsWith("'"))) {
-    v = v.slice(1, -1).trim();
-  }
-  return v;
-}
-function clampInt(raw, fallback, min, max) {
-  const cleaned = normalizeEnv(raw);
-  if (!cleaned) return fallback;
-  const n = Number(cleaned);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(min, Math.min(max, Math.round(n)));
-}
-function isProductionRuntime() {
-  const nodeEnv = normalizeEnv(process.env.NODE_ENV).toLowerCase();
-  const vercelEnv = normalizeEnv(process.env.VERCEL_ENV).toLowerCase();
-  if (vercelEnv === "production") return true;
-  if (nodeEnv === "production") return true;
-  return false;
-}
-function loadOtpConfig() {
-  const isProd = isProductionRuntime();
-  const rawProvider = normalizeEnv(process.env.SMS_PROVIDER).toLowerCase();
-  let providerName = "none";
-  if (rawProvider === "twilio") {
-    providerName = "twilio_verify";
-  } else if (rawProvider === "msg91" || rawProvider === "fast2sms" || rawProvider === "twilio_verify" || rawProvider === "mock") {
-    providerName = rawProvider;
-  } else if (!rawProvider) {
-    if (normalizeEnv(process.env.MSG91_AUTH_KEY) && normalizeEnv(process.env.MSG91_TEMPLATE_ID)) {
-      providerName = "msg91";
-    } else if (normalizeEnv(process.env.TWILIO_ACCOUNT_SID) && normalizeEnv(process.env.TWILIO_AUTH_TOKEN) && normalizeEnv(process.env.TWILIO_VERIFY_SERVICE_SID)) {
-      providerName = "twilio_verify";
-    } else if (normalizeEnv(process.env.FAST2SMS_API_KEY)) {
-      providerName = "fast2sms";
-    }
-  }
-  const allowMockInDev = !isProd && providerName === "mock";
-  if (isProd && providerName === "mock") {
-    providerName = "none";
-  }
-  return {
-    providerName,
-    expirySeconds: clampInt(process.env.OTP_EXPIRY_SECONDS, 300, 60, 300),
-    resendCooldownSeconds: clampInt(process.env.OTP_RESEND_COOLDOWN_SECONDS, 60, 30, 300),
-    maxAttempts: clampInt(process.env.OTP_MAX_ATTEMPTS, 5, 1, 10),
-    lockoutSeconds: clampInt(process.env.OTP_LOCKOUT_MINUTES, 15, 1, 120) * 60,
-    dailySmsLimit: clampInt(process.env.OTP_DAILY_SMS_LIMIT, 200, 1, 1e5),
-    perMobileWindowSeconds: 15 * 60,
-    perMobileWindowMax: clampInt(process.env.OTP_PER_MOBILE_LIMIT, 5, 1, 20),
-    perIpWindowSeconds: 15 * 60,
-    perIpWindowMax: clampInt(process.env.OTP_PER_IP_LIMIT, 12, 1, 100),
-    webhookSecret: normalizeEnv(process.env.SMS_WEBHOOK_SECRET),
-    isProduction: isProd,
-    allowMockInDev,
-    timeoutMs: 1e4
-  };
-}
-function normalizeIndianMobile(raw) {
-  if (typeof raw !== "string") {
-    return { valid: false, mobile10: "", mobileE164: "" };
-  }
-  const cleaned = raw.trim().replace(/[\s\-().]/g, "");
-  let digits = cleaned;
-  if (digits.startsWith("+91")) digits = digits.slice(3);
-  else if (digits.startsWith("0091")) digits = digits.slice(4);
-  else if (digits.length === 12 && digits.startsWith("91")) digits = digits.slice(2);
-  else if (digits.length === 11 && digits.startsWith("0")) digits = digits.slice(1);
-  if (!/^[6-9]\d{9}$/.test(digits)) {
-    return { valid: false, mobile10: "", mobileE164: "" };
-  }
-  return {
-    valid: true,
-    mobile10: digits,
-    mobileE164: `+91${digits}`
-  };
-}
-function generateSecureOtp() {
-  return String(crypto.randomInt(1e5, 1e6));
-}
-function hashOtpValue(challengeId, mobileE164, otpCode, secret) {
-  return crypto.createHmac("sha256", secret).update(`${challengeId}:${mobileE164}:${otpCode}`).digest("hex");
-}
-function hashIdentifier(value, secret) {
-  return crypto.createHmac("sha256", secret).update(`id:${value}`).digest("hex").slice(0, 32);
-}
-function timingSafeEqualHex(a, b) {
-  if (!a || !b || a.length !== b.length) return false;
-  try {
-    return crypto.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
-  } catch {
-    return false;
-  }
-}
-function verifyWebhookSignature(rawBody, headerSig, secret) {
-  if (!secret || !headerSig) return false;
-  const cleanSig = headerSig.replace(/^sha256=/i, "").trim();
-  const expected = crypto.createHmac("sha256", secret).update(rawBody).digest("hex");
-  return timingSafeEqualHex(cleanSig, expected);
-}
-var customLogSink = null;
-function safeOtpLog(level, event, meta) {
-  const sanitizedMeta = {};
-  if (meta) {
-    for (const [k, v] of Object.entries(meta)) {
-      if (!ALLOWED_LOG_META_KEYS.has(k)) continue;
-      if (typeof v === "string") {
-        sanitizedMeta[k] = v.replace(/(?:\+?91[-\s]?)?[6-9]\d{9}/g, "[REDACTED_MOBILE]").slice(0, 120);
-      } else {
-        sanitizedMeta[k] = v;
-      }
-    }
-  }
-  const entry = {
-    ts: (/* @__PURE__ */ new Date()).toISOString(),
-    level,
-    event,
-    ...Object.keys(sanitizedMeta).length > 0 ? { meta: sanitizedMeta } : {}
-  };
-  if (customLogSink) {
-    customLogSink(entry);
-  } else {
-    const line = JSON.stringify(entry);
-    if (level === "error") console.error("[taqvion-otp]", line);
-    else if (level === "warn") console.warn("[taqvion-otp]", line);
-    else console.info("[taqvion-otp]", line);
-  }
-  return entry;
-}
-async function fetchWithTimeout(url, init, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-var MSG91Provider = class {
-  constructor(opts) {
-    this.name = "msg91";
-    this.mode = "server_generated";
-    this.authKey = normalizeEnv(opts?.authKey ?? process.env.MSG91_AUTH_KEY);
-    this.templateId = normalizeEnv(opts?.templateId ?? process.env.MSG91_TEMPLATE_ID);
-    this.senderId = normalizeEnv(opts?.senderId ?? process.env.MSG91_SENDER_ID);
-    this.timeoutMs = opts?.timeoutMs ?? 1e4;
-  }
-  isConfigured() {
-    return Boolean(this.authKey && this.templateId);
-  }
-  async sendOtp(params) {
-    if (!this.isConfigured() || !params.otpCode) {
-      return {
-        accepted: false,
-        provider: this.name,
-        deliveryStatus: "failed",
-        errorCode: "NOT_CONFIGURED",
-        safeMessage: "MSG91 credentials or template ID missing."
-      };
-    }
-    const mobileDigits = `91${params.mobile10}`;
-    const otpExpiryMinutes = Math.max(1, Math.round(params.expirySeconds / 60));
-    const url = new URL("https://control.msg91.com/api/v5/otp");
-    url.searchParams.set("template_id", this.templateId);
-    url.searchParams.set("mobile", mobileDigits);
-    url.searchParams.set("otp", params.otpCode);
-    url.searchParams.set("otp_expiry", String(otpExpiryMinutes));
-    url.searchParams.set("otp_length", "6");
-    const payload = {};
-    if (this.senderId) {
-      payload.sender = this.senderId;
-    }
-    try {
-      const res = await fetchWithTimeout(
-        url.toString(),
-        {
-          method: "POST",
-          headers: {
-            authkey: this.authKey,
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify(payload)
-        },
-        this.timeoutMs
-      );
-      const data = await res.json().catch(() => ({}));
-      const type = String(data.type || "").toLowerCase();
-      if (res.ok && type !== "error") {
-        const reqId = typeof data.request_id === "string" ? data.request_id : void 0;
-        return {
-          accepted: true,
-          provider: this.name,
-          providerRequestId: reqId,
-          deliveryStatus: "accepted_by_provider"
-        };
-      }
-      return {
-        accepted: false,
-        provider: this.name,
-        deliveryStatus: "rejected",
-        errorCode: "PROVIDER_REJECTED",
-        safeMessage: `MSG91 rejected OTP request (HTTP ${res.status}).`
-      };
-    } catch (err) {
-      const isAbort = err instanceof Error && err.name === "AbortError";
-      return {
-        accepted: false,
-        provider: this.name,
-        deliveryStatus: "failed",
-        errorCode: isAbort ? "PROVIDER_TIMEOUT" : "NETWORK_ERROR",
-        safeMessage: isAbort ? "MSG91 request timed out." : "MSG91 network error."
-      };
-    }
-  }
-};
-var Fast2SMSProvider = class {
-  constructor(opts) {
-    this.name = "fast2sms";
-    this.mode = "server_generated";
-    this.apiKey = normalizeEnv(opts?.apiKey ?? process.env.FAST2SMS_API_KEY);
-    this.route = normalizeEnv(opts?.route ?? process.env.FAST2SMS_ROUTE) || "otp";
-    this.senderId = normalizeEnv(opts?.senderId ?? process.env.FAST2SMS_SENDER_ID);
-    this.templateId = normalizeEnv(opts?.templateId ?? process.env.FAST2SMS_TEMPLATE_ID);
-    this.timeoutMs = opts?.timeoutMs ?? 1e4;
-  }
-  isConfigured() {
-    if (!this.apiKey) return false;
-    if (this.route === "dlt") return Boolean(this.senderId && this.templateId);
-    return true;
-  }
-  async sendOtp(params) {
-    if (!this.isConfigured() || !params.otpCode) {
-      return {
-        accepted: false,
-        provider: this.name,
-        deliveryStatus: "failed",
-        errorCode: "NOT_CONFIGURED",
-        safeMessage: "Fast2SMS credentials missing."
-      };
-    }
-    const body = this.route === "dlt" ? {
-      route: "dlt",
-      sender_id: this.senderId,
-      message: this.templateId,
-      variables_values: params.otpCode,
-      numbers: params.mobile10
-    } : {
-      route: "otp",
-      variables_values: params.otpCode,
-      numbers: params.mobile10
-    };
-    try {
-      const res = await fetchWithTimeout(
-        "https://www.fast2sms.com/dev/bulkV2",
-        {
-          method: "POST",
-          headers: {
-            authorization: this.apiKey,
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify(body)
-        },
-        this.timeoutMs
-      );
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data.return === true) {
-        const reqId = typeof data.request_id === "string" ? data.request_id : void 0;
-        return {
-          accepted: true,
-          provider: this.name,
-          providerRequestId: reqId,
-          deliveryStatus: "accepted_by_provider"
-        };
-      }
-      return {
-        accepted: false,
-        provider: this.name,
-        deliveryStatus: "rejected",
-        errorCode: "PROVIDER_REJECTED",
-        safeMessage: `Fast2SMS rejected OTP request (HTTP ${res.status}).`
-      };
-    } catch (err) {
-      const isAbort = err instanceof Error && err.name === "AbortError";
-      return {
-        accepted: false,
-        provider: this.name,
-        deliveryStatus: "failed",
-        errorCode: isAbort ? "PROVIDER_TIMEOUT" : "NETWORK_ERROR",
-        safeMessage: isAbort ? "Fast2SMS request timed out." : "Fast2SMS network error."
-      };
-    }
-  }
-};
-var TwilioVerifyProvider = class {
-  constructor(opts) {
-    this.name = "twilio_verify";
-    this.mode = "provider_managed";
-    this.accountSid = normalizeEnv(opts?.accountSid ?? process.env.TWILIO_ACCOUNT_SID);
-    this.authToken = normalizeEnv(opts?.authToken ?? process.env.TWILIO_AUTH_TOKEN);
-    this.serviceSid = normalizeEnv(opts?.serviceSid ?? process.env.TWILIO_VERIFY_SERVICE_SID);
-    this.timeoutMs = opts?.timeoutMs ?? 1e4;
-  }
-  isConfigured() {
-    return Boolean(this.accountSid && this.authToken && this.serviceSid);
-  }
-  getAuthHeader() {
-    return `Basic ${Buffer.from(`${this.accountSid}:${this.authToken}`).toString("base64")}`;
-  }
-  async sendOtp(params) {
-    if (!this.isConfigured()) {
-      return {
-        accepted: false,
-        provider: this.name,
-        deliveryStatus: "failed",
-        errorCode: "NOT_CONFIGURED",
-        safeMessage: "Twilio Verify credentials missing."
-      };
-    }
-    const url = `https://verify.twilio.com/v2/Services/${encodeURIComponent(this.serviceSid)}/Verifications`;
-    const form = new URLSearchParams({ To: params.mobileE164, Channel: "sms" });
-    try {
-      const res = await fetchWithTimeout(
-        url,
-        {
-          method: "POST",
-          headers: {
-            Authorization: this.getAuthHeader(),
-            "Content-Type": "application/x-www-form-urlencoded"
-          },
-          body: form.toString()
-        },
-        this.timeoutMs
-      );
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && (data.status === "pending" || data.status === "approved")) {
-        return {
-          accepted: true,
-          provider: this.name,
-          providerRequestId: typeof data.sid === "string" ? data.sid : void 0,
-          deliveryStatus: "accepted_by_provider"
-        };
-      }
-      return {
-        accepted: false,
-        provider: this.name,
-        deliveryStatus: "rejected",
-        errorCode: "PROVIDER_REJECTED",
-        safeMessage: `Twilio Verify rejected OTP request (HTTP ${res.status}).`
-      };
-    } catch (err) {
-      const isAbort = err instanceof Error && err.name === "AbortError";
-      return {
-        accepted: false,
-        provider: this.name,
-        deliveryStatus: "failed",
-        errorCode: isAbort ? "PROVIDER_TIMEOUT" : "NETWORK_ERROR",
-        safeMessage: isAbort ? "Twilio Verify request timed out." : "Twilio Verify network error."
-      };
-    }
-  }
-  async verifyOtp(params) {
-    if (!this.isConfigured()) {
-      return { verified: false, reason: "unavailable", safeMessage: "Twilio Verify credentials missing." };
-    }
-    const url = `https://verify.twilio.com/v2/Services/${encodeURIComponent(this.serviceSid)}/VerificationCheck`;
-    const form = new URLSearchParams({ To: params.mobileE164, Code: params.otpCode });
-    try {
-      const res = await fetchWithTimeout(
-        url,
-        {
-          method: "POST",
-          headers: {
-            Authorization: this.getAuthHeader(),
-            "Content-Type": "application/x-www-form-urlencoded"
-          },
-          body: form.toString()
-        },
-        this.timeoutMs
-      );
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data.status === "approved" && data.valid === true) {
-        return { verified: true };
-      }
-      if (res.status === 404) {
-        return { verified: false, reason: "expired" };
-      }
-      if (res.ok && data.status === "pending") {
-        return { verified: false, reason: "incorrect" };
-      }
-      return { verified: false, reason: "provider_error" };
-    } catch {
-      return { verified: false, reason: "provider_error" };
-    }
-  }
-};
-var DevelopmentMockProvider = class {
-  constructor(sink) {
-    this.name = "mock";
-    this.mode = "server_generated";
-    this.sink = sink;
-  }
-  isConfigured() {
-    return !isProductionRuntime();
-  }
-  async sendOtp(params) {
-    if (isProductionRuntime()) {
-      return {
-        accepted: false,
-        provider: this.name,
-        deliveryStatus: "rejected",
-        errorCode: "NOT_CONFIGURED",
-        safeMessage: "Mock SMS provider is disabled in production."
-      };
-    }
-    if (this.sink && params.otpCode) {
-      this.sink({ mobileE164: params.mobileE164, otpCode: params.otpCode });
-    }
-    return {
-      accepted: true,
-      provider: this.name,
-      providerRequestId: `mock-${crypto.randomUUID().slice(0, 8)}`,
-      deliveryStatus: "accepted_by_provider"
-    };
-  }
-};
-var testProviderOverride = null;
-function createSmsProvider(config) {
-  if (!config.isProduction && testProviderOverride) {
-    return testProviderOverride;
-  }
-  switch (config.providerName) {
-    case "msg91":
-      return new MSG91Provider({ timeoutMs: config.timeoutMs });
-    case "fast2sms":
-      return new Fast2SMSProvider({ timeoutMs: config.timeoutMs });
-    case "twilio_verify":
-      return new TwilioVerifyProvider({ timeoutMs: config.timeoutMs });
-    case "mock":
-      if (!config.isProduction && config.allowMockInDev) {
-        return new DevelopmentMockProvider();
-      }
-      return null;
-    default:
-      return null;
-  }
-}
-function pruneOtpState(store, nowMs = Date.now()) {
-  const cutoff = nowMs - 24 * 60 * 60 * 1e3;
-  store.challenges = store.challenges.filter((c) => {
-    const created = Date.parse(c.createdAt) || 0;
-    if (created < cutoff) return false;
-    return true;
-  }).slice(0, MAX_STORED_CHALLENGES);
-  for (const map of [store.mobileLimits, store.ipLimits]) {
-    for (const [k, bucket] of Object.entries(map)) {
-      const recent = (bucket.timestamps || []).filter((ts) => ts >= nowMs - 36e5);
-      const locked = bucket.lockedUntil && bucket.lockedUntil > nowMs ? bucket.lockedUntil : void 0;
-      if (recent.length === 0 && !locked) {
-        delete map[k];
-      } else {
-        map[k] = { timestamps: recent, ...locked ? { lockedUntil: locked } : {} };
-      }
-    }
-  }
-  const today = todayDateKey();
-  if (!store.dailyCounter || store.dailyCounter.dateKey !== today) {
-    store.dailyCounter = { dateKey: today, count: 0 };
-  }
-}
-function checkAndRecordRateLimit(map, key, windowSeconds, maxRequests, nowMs = Date.now()) {
-  const bucket = map[key] || { timestamps: [] };
-  if (bucket.lockedUntil && bucket.lockedUntil > nowMs) {
-    return {
-      allowed: false,
-      retryAfterSeconds: Math.max(1, Math.ceil((bucket.lockedUntil - nowMs) / 1e3))
-    };
-  }
-  const windowStart = nowMs - windowSeconds * 1e3;
-  const recent = (bucket.timestamps || []).filter((t) => t >= windowStart);
-  if (recent.length >= maxRequests) {
-    const oldest = recent[0] ?? nowMs;
-    const retry = Math.max(1, Math.ceil((oldest + windowSeconds * 1e3 - nowMs) / 1e3));
-    map[key] = { timestamps: recent };
-    return { allowed: false, retryAfterSeconds: retry };
-  }
-  recent.push(nowMs);
-  map[key] = { timestamps: recent };
-  return { allowed: true };
-}
-
-// server/whatsappOtp.ts
+// server/demoAccess.ts
 import crypto2 from "node:crypto";
-var WHATSAPP_OTP_MESSAGES = {
-  unavailable: "WhatsApp verification service is currently unavailable. Please contact the hospital.",
-  invalidMobile: "Please enter a valid 10-digit Indian mobile number.",
-  sent: "Your verification code has been sent to your registered WhatsApp number.",
-  incorrect: "The OTP entered is incorrect.",
-  expired: "Your OTP has expired. Please request a new OTP.",
-  tooManyAttempts: "Too many attempts. Please try again later.",
-  verified: "Verification successful. Opening your Patient Portal."
-};
-function normalizeEnv2(raw) {
-  if (typeof raw !== "string") return "";
-  let v = raw.trim();
-  if (v.length >= 2 && (v.startsWith('"') && v.endsWith('"') || v.startsWith("'") && v.endsWith("'"))) {
-    v = v.slice(1, -1).trim();
-  }
-  return v;
-}
-function clampInt2(raw, fallback, min, max) {
-  const cleaned = normalizeEnv2(raw);
-  if (!cleaned) return fallback;
-  const n = Number(cleaned);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(min, Math.min(max, Math.round(n)));
-}
-async function fetchWithTimeout2(url, init, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-function loadWhatsAppOtpConfig(hospitalOverride) {
-  const isProd = isProductionRuntime();
-  const rawProvider = normalizeEnv2(process.env.WHATSAPP_OTP_PROVIDER).toLowerCase();
-  let providerName = "none";
-  const hasMetaCreds = Boolean(
-    (hospitalOverride?.accessToken || normalizeEnv2(process.env.WHATSAPP_ACCESS_TOKEN)) && (hospitalOverride?.phoneNumberId || normalizeEnv2(process.env.WHATSAPP_PHONE_NUMBER_ID))
-  );
-  const hasMsg91WaCreds = Boolean(
-    normalizeEnv2(process.env.MSG91_AUTH_KEY) && normalizeEnv2(process.env.MSG91_WHATSAPP_INTEGRATED_NUMBER) && normalizeEnv2(process.env.MSG91_WHATSAPP_OTP_TEMPLATE)
-  );
-  if (rawProvider === "meta" || rawProvider === "meta_cloud") {
-    providerName = "meta";
-  } else if (rawProvider === "msg91" || rawProvider === "msg91_whatsapp") {
-    providerName = "msg91_whatsapp";
-  } else if (rawProvider === "mock") {
-    providerName = "mock";
-  } else if (!rawProvider) {
-    if (hasMetaCreds) {
-      providerName = "meta";
-    } else if (hasMsg91WaCreds) {
-      providerName = "msg91_whatsapp";
-    }
-  }
-  const allowMockInDev = !isProd && providerName === "mock";
-  if (isProd && providerName === "mock") {
-    providerName = "none";
-  }
-  return {
-    providerName,
-    expirySeconds: clampInt2(process.env.OTP_EXPIRY_SECONDS, 300, 60, 300),
-    resendCooldownSeconds: clampInt2(process.env.OTP_RESEND_COOLDOWN_SECONDS, 60, 30, 300),
-    maxAttempts: clampInt2(process.env.OTP_MAX_ATTEMPTS, 5, 1, 10),
-    lockoutSeconds: clampInt2(process.env.OTP_LOCKOUT_MINUTES, 15, 1, 120) * 60,
-    dailyLimit: clampInt2(process.env.OTP_DAILY_LIMIT || process.env.OTP_DAILY_SMS_LIMIT, 250, 1, 1e5),
-    perMobileWindowSeconds: 15 * 60,
-    perMobileWindowMax: clampInt2(process.env.OTP_PER_MOBILE_LIMIT, 5, 1, 20),
-    perIpWindowSeconds: 15 * 60,
-    perIpWindowMax: clampInt2(process.env.OTP_PER_IP_LIMIT, 12, 1, 100),
-    appSecret: normalizeEnv2(hospitalOverride?.appSecret || process.env.WHATSAPP_APP_SECRET),
-    isProduction: isProd,
-    allowMockInDev,
-    timeoutMs: 1e4
-  };
-}
-var MetaCloudAPIProvider = class {
-  constructor(opts) {
-    this.name = "meta";
-    this.accessToken = normalizeEnv2(opts?.accessToken ?? process.env.WHATSAPP_ACCESS_TOKEN);
-    this.phoneNumberId = normalizeEnv2(opts?.phoneNumberId ?? process.env.WHATSAPP_PHONE_NUMBER_ID);
-    this.apiVersion = normalizeEnv2(opts?.apiVersion ?? process.env.WHATSAPP_API_VERSION) || "v21.0";
-    this.templateName = normalizeEnv2(opts?.templateName ?? process.env.WHATSAPP_OTP_TEMPLATE_NAME) || "taqvion_patient_otp";
-    this.languageCode = normalizeEnv2(opts?.languageCode ?? process.env.WHATSAPP_OTP_TEMPLATE_LANG) || "en";
-    this.includeUrlCopyButton = opts?.includeUrlCopyButton ?? normalizeEnv2(process.env.WHATSAPP_OTP_TEMPLATE_HAS_BUTTON).toLowerCase() === "true";
-    this.timeoutMs = opts?.timeoutMs ?? 1e4;
-  }
-  isConfigured() {
-    return Boolean(this.accessToken && this.phoneNumberId && this.templateName);
-  }
-  async sendOtp(params) {
-    if (!this.isConfigured()) {
-      return {
-        accepted: false,
-        provider: this.name,
-        deliveryStatus: "rejected",
-        errorCode: "NOT_CONFIGURED",
-        safeMessage: "Meta WhatsApp Business Cloud API credentials missing."
-      };
-    }
-    const components = [
-      {
-        type: "body",
-        parameters: [{ type: "text", text: params.otpCode }]
-      }
-    ];
-    if (this.includeUrlCopyButton) {
-      components.push({
-        type: "button",
-        sub_type: "url",
-        index: "0",
-        parameters: [{ type: "text", text: params.otpCode }]
-      });
-    }
-    const url = `https://graph.facebook.com/${encodeURIComponent(this.apiVersion)}/${encodeURIComponent(this.phoneNumberId)}/messages`;
-    try {
-      const res = await fetchWithTimeout2(
-        url,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${this.accessToken}`,
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({
-            messaging_product: "whatsapp",
-            to: params.mobileDigits.replace(/\D/g, ""),
-            type: "template",
-            template: {
-              name: this.templateName,
-              language: { code: this.languageCode },
-              components
-            }
-          })
-        },
-        this.timeoutMs
-      );
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || !json.messages?.[0]?.id) {
-        return {
-          accepted: false,
-          provider: this.name,
-          deliveryStatus: "rejected",
-          errorCode: "PROVIDER_REJECTED",
-          safeMessage: "Meta WhatsApp API rejected the OTP template request."
-        };
-      }
-      return {
-        accepted: true,
-        provider: this.name,
-        providerRequestId: json.messages[0].id,
-        deliveryStatus: json.messages[0].message_status === "sent" ? "sent" : "accepted_by_provider"
-      };
-    } catch (err) {
-      const isAbort = err instanceof Error && err.name === "AbortError";
-      return {
-        accepted: false,
-        provider: this.name,
-        deliveryStatus: "failed",
-        errorCode: isAbort ? "PROVIDER_TIMEOUT" : "NETWORK_ERROR",
-        safeMessage: isAbort ? "Meta WhatsApp request timed out." : "Meta WhatsApp network error."
-      };
-    }
-  }
-};
-var MSG91WhatsAppProvider = class {
-  constructor(opts) {
-    this.name = "msg91_whatsapp";
-    this.authKey = normalizeEnv2(opts?.authKey ?? process.env.MSG91_AUTH_KEY);
-    this.integratedNumber = normalizeEnv2(
-      opts?.integratedNumber ?? process.env.MSG91_WHATSAPP_INTEGRATED_NUMBER
-    ).replace(/\D/g, "");
-    this.templateName = normalizeEnv2(opts?.templateName ?? process.env.MSG91_WHATSAPP_OTP_TEMPLATE);
-    this.namespace = normalizeEnv2(opts?.namespace ?? process.env.MSG91_WHATSAPP_NAMESPACE);
-    this.timeoutMs = opts?.timeoutMs ?? 1e4;
-  }
-  isConfigured() {
-    return Boolean(this.authKey && this.integratedNumber && this.templateName);
-  }
-  async sendOtp(params) {
-    if (!this.isConfigured()) {
-      return {
-        accepted: false,
-        provider: this.name,
-        deliveryStatus: "rejected",
-        errorCode: "NOT_CONFIGURED",
-        safeMessage: "MSG91 WhatsApp credentials missing."
-      };
-    }
-    const url = "https://api.msg91.com/api/v5/whatsapp/whatsapp-outbound-message/bulk/";
-    const payload = {
-      integrated_number: this.integratedNumber,
-      content_type: "template",
-      payload: {
-        messaging_product: "whatsapp",
-        type: "template",
-        template: {
-          name: this.templateName,
-          language: { code: "en", policy: "deterministic" },
-          ...this.namespace ? { namespace: this.namespace } : {},
-          to_and_components: [
-            {
-              to: [params.mobileDigits.replace(/\D/g, "")],
-              components: {
-                body_1: { type: "text", value: params.otpCode },
-                button_1: { subtype: "url", type: "text", value: params.otpCode }
-              }
-            }
-          ]
-        }
-      }
-    };
-    try {
-      const res = await fetchWithTimeout2(
-        url,
-        {
-          method: "POST",
-          headers: {
-            authkey: this.authKey,
-            "Content-Type": "application/json",
-            Accept: "application/json"
-          },
-          body: JSON.stringify(payload)
-        },
-        this.timeoutMs
-      );
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || json.hasError || json.status === "fail") {
-        return {
-          accepted: false,
-          provider: this.name,
-          deliveryStatus: "rejected",
-          errorCode: "PROVIDER_REJECTED",
-          safeMessage: "MSG91 WhatsApp API rejected the OTP request."
-        };
-      }
-      return {
-        accepted: true,
-        provider: this.name,
-        providerRequestId: json.data?.request_id || json.request_id || `msg91wa-${crypto2.randomUUID().slice(0, 8)}`,
-        deliveryStatus: "accepted_by_provider"
-      };
-    } catch (err) {
-      const isAbort = err instanceof Error && err.name === "AbortError";
-      return {
-        accepted: false,
-        provider: this.name,
-        deliveryStatus: "failed",
-        errorCode: isAbort ? "PROVIDER_TIMEOUT" : "NETWORK_ERROR",
-        safeMessage: isAbort ? "MSG91 WhatsApp request timed out." : "MSG91 WhatsApp network error."
-      };
-    }
-  }
-};
-var DevelopmentMockWhatsAppProvider = class {
-  constructor(sink) {
-    this.name = "mock";
-    this.sink = sink;
-  }
-  isConfigured() {
-    return !isProductionRuntime();
-  }
-  async sendOtp(params) {
-    if (isProductionRuntime()) {
-      return {
-        accepted: false,
-        provider: this.name,
-        deliveryStatus: "rejected",
-        errorCode: "NOT_CONFIGURED",
-        safeMessage: "Mock WhatsApp provider is disabled in production."
-      };
-    }
-    const requestId = `wamock-${crypto2.randomUUID().slice(0, 8)}`;
-    if (this.sink) {
-      this.sink({ mobileE164: params.mobileE164, otpCode: params.otpCode, requestId });
-    }
-    return {
-      accepted: true,
-      provider: this.name,
-      providerRequestId: requestId,
-      deliveryStatus: "accepted_by_provider"
-    };
-  }
-};
-var testWhatsAppProviderOverride = null;
-function createWhatsAppOtpProvider(config, hospitalOverride) {
-  if (!config.isProduction && testWhatsAppProviderOverride) {
-    return testWhatsAppProviderOverride;
-  }
-  if (config.providerName === "meta") {
-    return new MetaCloudAPIProvider({
-      accessToken: hospitalOverride?.accessToken,
-      phoneNumberId: hospitalOverride?.phoneNumberId,
-      apiVersion: hospitalOverride?.apiVersion,
-      templateName: hospitalOverride?.otpTemplateName,
-      timeoutMs: config.timeoutMs
-    });
-  }
-  if (config.providerName === "msg91_whatsapp") {
-    return new MSG91WhatsAppProvider({ timeoutMs: config.timeoutMs });
-  }
-  if (config.providerName === "mock" && config.allowMockInDev && !config.isProduction) {
-    return new DevelopmentMockWhatsAppProvider();
-  }
-  return null;
-}
-function verifyMetaWebhookSignature(rawBody, headerSignature, appSecret) {
-  if (!headerSignature || !appSecret) return false;
-  const cleaned = headerSignature.trim().toLowerCase();
-  const expected = `sha256=${crypto2.createHmac("sha256", appSecret).update(rawBody, "utf8").digest("hex")}`;
-  const a = Buffer.from(cleaned, "utf8");
-  const b = Buffer.from(expected, "utf8");
-  if (a.length !== b.length) return false;
-  return crypto2.timingSafeEqual(a, b);
-}
-function mapWhatsAppDeliveryToOtpStatus(raw) {
-  const s = raw.trim().toLowerCase();
-  if (s === "delivered" || s === "read") return "delivered";
-  if (s === "sent") return "accepted_by_provider";
-  if (s === "failed" || s === "rejected") return "failed";
-  return null;
-}
+import fs from "node:fs";
+import path from "node:path";
 
-// server/videoProviders.ts
-import crypto3 from "node:crypto";
-
-// src/utils/googleMeetValidation.ts
-var GOOGLE_MEET_CODE_PATH_RE = /^\/([a-z]{3}-[a-z]{4}-[a-z]{3})\/?$/i;
-function validateGoogleMeetUrl(rawUrl) {
-  if (typeof rawUrl !== "string") {
-    return { valid: false, reason: "Google Meet URL is required." };
+// src/data/demoPanels.ts
+var DEMO_TENANT_ID = "ten-arogya";
+var DEMO_HOSPITAL_ID = "hosp-arogya-1";
+var DEMO_BRANCH_ID = "br-ahm";
+var DEMO_PUBLIC_LOGIN_URL = "https://tacvnhms.site/demo-login";
+var DEMO_PANEL_CATALOG = [
+  {
+    id: "hospital_owner",
+    label: "Hospital Owner",
+    shortLabel: "Owner",
+    description: "Executive revenue KPIs, occupancy, multi-branch analytics, and operations overview.",
+    category: "Management",
+    backingRoleCode: "hospital_owner",
+    backingUserId: "usr-arogya-owner",
+    defaultRoute: "/analytics/owner",
+    allowedRoutePrefixes: [
+      "/",
+      "/analytics/owner",
+      "/analytics/data-quality",
+      "/opd/reports",
+      "/billing",
+      "/insurance",
+      "/patients",
+      "/admin/organization",
+      "/governance/audit",
+      "/governance/break-glass",
+      "/ai-assistant",
+      "/ecosystem",
+      "/training"
+    ]
+  },
+  {
+    id: "hospital_admin",
+    label: "Hospital Admin",
+    shortLabel: "Admin",
+    description: "Departments, beds, tariffs, users/roles, branding, numbering, checklists & compliance.",
+    category: "Management",
+    backingRoleCode: "hospital_admin",
+    backingUserId: "usr-arogya-admin",
+    defaultRoute: "/admin/organization",
+    allowedRoutePrefixes: [
+      "/",
+      "/admin/organization",
+      "/admin/users-roles",
+      "/admin/services",
+      "/admin/numbering",
+      "/admin/branding",
+      "/admin/emr-templates",
+      "/admin/checklist",
+      "/patients",
+      "/opd/reports",
+      "/analytics/data-quality",
+      "/governance/compliance",
+      "/governance/audit",
+      "/governance/break-glass",
+      "/support/grievance",
+      "/ecosystem",
+      "/training"
+    ]
+  },
+  {
+    id: "doctor",
+    label: "Doctor",
+    shortLabel: "Doctor",
+    description: "OPD workbench, SOAP notes, e-prescriptions, results inbox, IPD rounds & telemedicine.",
+    category: "Clinical",
+    backingRoleCode: "doctor",
+    backingUserId: "usr-arogya-doc1",
+    defaultRoute: "/emr/home",
+    allowedRoutePrefixes: [
+      "/",
+      "/emr/home",
+      "/emr/encounter",
+      "/emr/results",
+      "/patients",
+      "/opd/appointments",
+      "/opd/schedules",
+      "/waiting-room",
+      "/telemedicine",
+      "/teleconsult/doctor",
+      "/ipd",
+      "/lis",
+      "/radiology",
+      "/ai-assistant",
+      "/ecosystem"
+    ]
+  },
+  {
+    id: "resident",
+    label: "Resident Doctor",
+    shortLabel: "Resident",
+    description: "Ward rounds, progress notes, draft orders, ER/ICU workflows & patient charts.",
+    category: "Clinical",
+    backingRoleCode: "resident",
+    backingUserId: "usr-arogya-resident",
+    defaultRoute: "/emr/home",
+    allowedRoutePrefixes: [
+      "/",
+      "/emr/home",
+      "/emr/encounter",
+      "/emr/results",
+      "/patients",
+      "/opd/appointments",
+      "/waiting-room",
+      "/ipd",
+      "/er",
+      "/icu",
+      "/ecosystem"
+    ]
+  },
+  {
+    id: "reception",
+    label: "Reception / OPD",
+    shortLabel: "Reception",
+    description: "Patient registration, UHID cards, OPD appointments, schedules & waiting-room board.",
+    category: "Operations",
+    backingRoleCode: "reception",
+    backingUserId: "usr-arogya-rec",
+    defaultRoute: "/opd/appointments",
+    allowedRoutePrefixes: [
+      "/",
+      "/patients",
+      "/opd/appointments",
+      "/opd/schedules",
+      "/waiting-room",
+      "/opd/waiting-board",
+      "/opd/reports",
+      "/billing",
+      "/telemedicine",
+      "/ecosystem"
+    ]
+  },
+  {
+    id: "patient_portal",
+    label: "Patient Portal",
+    shortLabel: "Patient",
+    description: "Self-service synthetic patient portal: released lab reports, Rx, appointments & bills.",
+    category: "Patient",
+    backingRoleCode: "patient_portal",
+    backingUserId: "usr-arogya-patient",
+    defaultRoute: "/portal",
+    allowedRoutePrefixes: ["/portal"]
+  },
+  {
+    id: "lab_tech",
+    label: "Laboratory (Technician)",
+    shortLabel: "Lab Tech",
+    description: "Specimen accessioning, barcodes, result entry, draft PDF preview & IQC tracking.",
+    category: "Diagnostics",
+    backingRoleCode: "lab_tech",
+    backingUserId: "usr-arogya-labtech",
+    defaultRoute: "/lis",
+    allowedRoutePrefixes: ["/", "/lis", "/patients", "/emr/results", "/ecosystem"]
+  },
+  {
+    id: "pathologist",
+    label: "Laboratory (Pathologist)",
+    shortLabel: "Pathologist",
+    description: "Dual-user validation, final report release, corrected report chain & PDF verification.",
+    category: "Diagnostics",
+    backingRoleCode: "pathologist",
+    backingUserId: "usr-arogya-path",
+    defaultRoute: "/lis",
+    allowedRoutePrefixes: ["/", "/lis", "/patients", "/emr/results", "/ecosystem"]
+  },
+  {
+    id: "pharmacy",
+    label: "Pharmacy",
+    shortLabel: "Pharmacy",
+    description: "FEFO batch dispensing, signed Rx fulfilment, near-expiry alerts & H1/narcotic register.",
+    category: "Operations",
+    backingRoleCode: "pharmacist",
+    backingUserId: "usr-arogya-pharm",
+    defaultRoute: "/pharmacy",
+    allowedRoutePrefixes: ["/", "/pharmacy", "/patients", "/ecosystem"]
+  },
+  {
+    id: "store",
+    label: "Central Store",
+    shortLabel: "Store",
+    description: "Indents, POs, GRN 3-way match, vendor ledger & stock adjustments.",
+    category: "Operations",
+    backingRoleCode: "store_manager",
+    backingUserId: "usr-arogya-store",
+    defaultRoute: "/store",
+    allowedRoutePrefixes: ["/", "/store", "/ecosystem"]
+  },
+  {
+    id: "billing",
+    label: "Billing & Revenue",
+    shortLabel: "Billing",
+    description: "OPD/IPD/Lab/Pharmacy bills, receipts, advances, credit notes & cashier closing.",
+    category: "Operations",
+    backingRoleCode: "billing",
+    backingUserId: "usr-arogya-billing",
+    defaultRoute: "/billing",
+    allowedRoutePrefixes: ["/", "/billing", "/patients", "/opd/reports", "/ecosystem"]
+  },
+  {
+    id: "tpa_desk",
+    label: "Insurance / TPA Desk",
+    shortLabel: "TPA Desk",
+    description: "Pre-authorisation, claims packages & insurer settlement reconciliation.",
+    category: "Operations",
+    backingRoleCode: "tpa_desk",
+    backingUserId: "usr-arogya-tpa",
+    defaultRoute: "/insurance",
+    allowedRoutePrefixes: ["/", "/insurance", "/billing", "/patients", "/ipd", "/ecosystem"]
+  },
+  {
+    id: "nursing",
+    label: "Nursing & IPD",
+    shortLabel: "Nursing",
+    description: "IPD admissions, bed board, MAR administration, vitals/IO, SBAR & discharge checklist.",
+    category: "Clinical",
+    backingRoleCode: "nurse",
+    backingUserId: "usr-arogya-nurse",
+    defaultRoute: "/ipd",
+    allowedRoutePrefixes: ["/", "/ipd", "/er", "/icu", "/patients", "/support/dietary", "/ecosystem"]
+  },
+  {
+    id: "diet_kitchen",
+    label: "Diet Kitchen",
+    shortLabel: "Dietary",
+    description: "Therapeutic diet orders, meal prep sheets, allergy alerts & kitchen dispatch.",
+    category: "Support",
+    backingRoleCode: "hospital_admin",
+    backingUserId: "usr-arogya-admin",
+    defaultRoute: "/support/dietary",
+    allowedRoutePrefixes: ["/", "/support/dietary", "/patients", "/ecosystem"],
+    extraPermissions: ["dietary.view", "dietary.create", "dietary.update", "dietary.print"]
+  },
+  {
+    id: "ot",
+    label: "OT (Operation Theatre)",
+    shortLabel: "OT",
+    description: "Surgical scheduling, theatre allocation, pre-op checklist & operative logs.",
+    category: "Clinical",
+    backingRoleCode: "hospital_admin",
+    backingUserId: "usr-arogya-admin",
+    defaultRoute: "/ot",
+    allowedRoutePrefixes: ["/", "/ot", "/patients", "/ipd", "/ecosystem"],
+    extraPermissions: ["ot.view", "ot.create", "ot.update", "ot.approve", "ot.print"]
+  },
+  {
+    id: "er_icu",
+    label: "ER & ICU",
+    shortLabel: "ER / ICU",
+    description: "Emergency triage, NEWS2 escalations, ICU flowsheet & critical care monitoring.",
+    category: "Clinical",
+    backingRoleCode: "nurse",
+    backingUserId: "usr-arogya-nurse",
+    defaultRoute: "/er",
+    allowedRoutePrefixes: ["/", "/er", "/icu", "/patients", "/ipd", "/ecosystem"],
+    extraPermissions: ["er.view", "er.create", "er.update", "icu.view", "icu.create", "icu.update"]
+  },
+  {
+    id: "radiology",
+    label: "Radiology",
+    shortLabel: "Radiology",
+    description: "Imaging worklist, modality scheduling, structured reporting & final report sign-off.",
+    category: "Diagnostics",
+    backingRoleCode: "hospital_admin",
+    backingUserId: "usr-arogya-admin",
+    defaultRoute: "/radiology",
+    allowedRoutePrefixes: ["/", "/radiology", "/patients", "/ecosystem"],
+    extraPermissions: ["radiology.view", "radiology.create", "radiology.update", "radiology.sign", "radiology.print"]
+  },
+  {
+    id: "blood_bank",
+    label: "Blood Bank",
+    shortLabel: "Blood Bank",
+    description: "Donor registry, blood component inventory, crossmatch & transfusion reactions.",
+    category: "Support",
+    backingRoleCode: "hospital_admin",
+    backingUserId: "usr-arogya-admin",
+    defaultRoute: "/support/blood-bank",
+    allowedRoutePrefixes: ["/", "/support/blood-bank", "/patients", "/ecosystem"],
+    extraPermissions: ["blood_bank.view", "blood_bank.create", "blood_bank.update", "blood_bank.approve"]
+  },
+  {
+    id: "cssd",
+    label: "CSSD",
+    shortLabel: "CSSD",
+    description: "Sterilisation cycles, instrument sets, biological indicators & batch recalls.",
+    category: "Support",
+    backingRoleCode: "hospital_admin",
+    backingUserId: "usr-arogya-admin",
+    defaultRoute: "/support/cssd",
+    allowedRoutePrefixes: ["/", "/support/cssd", "/ecosystem"],
+    extraPermissions: ["cssd.view", "cssd.create", "cssd.update", "cssd.approve"]
+  },
+  {
+    id: "housekeeping",
+    label: "Housekeeping & Linen",
+    shortLabel: "Housekeeping",
+    description: "Bed turnaround tasks, cleaning checklists, linen logs & BMW tracking.",
+    category: "Support",
+    backingRoleCode: "hospital_admin",
+    backingUserId: "usr-arogya-admin",
+    defaultRoute: "/support/housekeeping",
+    allowedRoutePrefixes: ["/", "/support/housekeeping", "/ecosystem"],
+    extraPermissions: ["housekeeping.view", "housekeeping.create", "housekeeping.update"]
+  },
+  {
+    id: "biomedical",
+    label: "Biomedical Engineering",
+    shortLabel: "Biomedical",
+    description: "Medical equipment inventory, calibration alerts, PM schedules & breakdowns.",
+    category: "Support",
+    backingRoleCode: "hospital_admin",
+    backingUserId: "usr-arogya-admin",
+    defaultRoute: "/support/biomedical",
+    allowedRoutePrefixes: ["/", "/support/biomedical", "/ecosystem"],
+    extraPermissions: ["biomedical.view", "biomedical.create", "biomedical.update"]
+  },
+  {
+    id: "ambulance",
+    label: "Ambulance & Fleet",
+    shortLabel: "Ambulance",
+    description: "Fleet readiness, emergency trip dispatch & transport logs.",
+    category: "Support",
+    backingRoleCode: "hospital_admin",
+    backingUserId: "usr-arogya-admin",
+    defaultRoute: "/support/ambulance",
+    allowedRoutePrefixes: ["/", "/support/ambulance", "/ecosystem"],
+    extraPermissions: ["ambulance.view", "ambulance.create", "ambulance.update"]
+  },
+  {
+    id: "hr_payroll",
+    label: "HR & Payroll",
+    shortLabel: "HR / Payroll",
+    description: "Employee directory, shift rosters, attendance, leave & licence compliance.",
+    category: "Support",
+    backingRoleCode: "hospital_admin",
+    backingUserId: "usr-arogya-admin",
+    defaultRoute: "/support/hr-payroll",
+    allowedRoutePrefixes: ["/", "/support/hr-payroll", "/ecosystem"],
+    extraPermissions: ["hr_payroll.view", "hr_payroll.create", "hr_payroll.update", "hr_payroll.export", "hr_payroll.print"]
   }
-  const trimmed = rawUrl.trim();
-  if (!trimmed) {
-    return { valid: false, reason: "Google Meet URL is required." };
-  }
-  if (/[\u0000-\u001F\u007F\s]/.test(trimmed)) {
-    return { valid: false, reason: "Google Meet URL contains invalid characters or spaces." };
-  }
-  if (!/^https:\/\//i.test(trimmed)) {
-    return { valid: false, reason: "Only HTTPS Google Meet URLs (https://meet.google.com/...) are allowed." };
-  }
-  let parsed;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return { valid: false, reason: "Enter a valid HTTPS Google Meet URL (e.g., https://meet.google.com/abc-defg-hij)." };
-  }
-  if (parsed.protocol !== "https:") {
-    return { valid: false, reason: "Only HTTPS Google Meet URLs are allowed." };
-  }
-  if (parsed.username || parsed.password) {
-    return { valid: false, reason: "Embedded credentials are not allowed in meeting URLs." };
-  }
-  if (parsed.port) {
-    return { valid: false, reason: "Custom ports are not allowed in Google Meet URLs." };
-  }
-  if (parsed.hostname.toLowerCase() !== "meet.google.com") {
-    return {
-      valid: false,
-      reason: "Only official Google Meet links on meet.google.com are allowed (no external redirects or lookalike domains)."
-    };
-  }
-  if (parsed.search || parsed.hash) {
-    return {
-      valid: false,
-      reason: "Remove query parameters or fragments from the Google Meet URL. Use only https://meet.google.com/xxx-xxxx-xxx."
-    };
-  }
-  const match = parsed.pathname.match(GOOGLE_MEET_CODE_PATH_RE);
-  if (!match) {
-    return {
-      valid: false,
-      reason: "Invalid Google Meet room code. Expected format: https://meet.google.com/abc-defg-hij"
-    };
-  }
-  const meetingCode = match[1].toLowerCase();
-  const normalizedUrl = `https://meet.google.com/${meetingCode}`;
-  return {
-    valid: true,
-    normalizedUrl,
-    meetingCode,
-    maskedUrl: maskMeetingUrl(normalizedUrl)
-  };
-}
-function maskMeetingUrl(url) {
-  if (!url) return "";
-  const trimmed = String(url).trim();
-  if (!trimmed) return "";
-  try {
-    const parsed = new URL(trimmed);
-    const match = parsed.pathname.match(GOOGLE_MEET_CODE_PATH_RE);
-    if (parsed.hostname.toLowerCase() === "meet.google.com" && match) {
-      const code = match[1].toLowerCase();
-      return `https://meet.google.com/${code.slice(0, 3)}-\u2022\u2022\u2022\u2022-${code.slice(-3)}`;
-    }
-    const seg = parsed.pathname.replace(/^\/+/, "");
-    if (seg.length <= 6) return `${parsed.origin}/\u2022\u2022\u2022\u2022`;
-    return `${parsed.origin}/${seg.slice(0, 3)}\u2022\u2022\u2022\u2022${seg.slice(-3)}`;
-  } catch {
-    return "\u2022\u2022\u2022\u2022";
-  }
-}
-
-// server/videoProviders.ts
-var DEFAULT_ALLOWED_MANUAL_HOSTS = [
-  "meet.google.com",
-  "meet.jit.si",
-  "8x8.vc",
-  "zoom.us",
-  "daily.co"
 ];
-function getEncryptionKey(serverSecret) {
-  return crypto3.createHash("sha256").update(`taqvion-meeting-enc:${serverSecret}`).digest();
+var ALL_DEMO_PANEL_IDS = DEMO_PANEL_CATALOG.map((p) => p.id);
+var DEMO_PANEL_MAP = Object.fromEntries(
+  DEMO_PANEL_CATALOG.map((p) => [p.id, p])
+);
+function getDemoPanelById(panelId) {
+  if (!panelId) return void 0;
+  return DEMO_PANEL_MAP[panelId];
 }
-function encryptMeetingUrl(url, serverSecret) {
-  const iv = crypto3.randomBytes(12);
-  const key = getEncryptionKey(serverSecret);
-  const cipher = crypto3.createCipheriv("aes-256-gcm", key, iv);
-  const encrypted = Buffer.concat([cipher.update(url, "utf8"), cipher.final()]);
-  const authTag = cipher.getAuthTag();
-  return `${iv.toString("base64url")}.${authTag.toString("base64url")}.${encrypted.toString("base64url")}`;
+function isValidDemoPanelId(panelId) {
+  return Boolean(DEMO_PANEL_MAP[panelId]);
 }
-function decryptMeetingUrl(cipherText, serverSecret) {
-  try {
-    const parts = cipherText.split(".");
-    if (parts.length !== 3) return null;
-    const [ivB64, tagB64, dataB64] = parts;
-    const key = getEncryptionKey(serverSecret);
-    const decipher = crypto3.createDecipheriv("aes-256-gcm", key, Buffer.from(ivB64, "base64url"));
-    decipher.setAuthTag(Buffer.from(tagB64, "base64url"));
-    const decrypted = Buffer.concat([
-      decipher.update(Buffer.from(dataB64, "base64url")),
-      decipher.final()
-    ]);
-    return decrypted.toString("utf8");
-  } catch {
-    return null;
+function validateDemoPasswordStrength(password) {
+  if (!password || password.length < 8) {
+    return { valid: false, error: "Password must be at least 8 characters long." };
   }
-}
-function generateOpaqueConsultToken() {
-  return crypto3.randomBytes(24).toString("base64url");
-}
-function hashMeetingUrlForUniqueness(normalizedUrl, serverSecret) {
-  return crypto3.createHmac("sha256", `taqvion-url-uniq:${serverSecret}`).update(normalizedUrl.trim().toLowerCase(), "utf8").digest("hex");
-}
-function normalizeJitsiBaseUrl(raw) {
-  const value = (raw || process.env.JITSI_BASE_URL || "https://meet.jit.si").trim().replace(/\/+$/, "");
-  try {
-    const u = new URL(value);
-    if (u.protocol !== "https:") return "https://meet.jit.si";
-    return u.origin + u.pathname.replace(/\/+$/, "");
-  } catch {
-    return "https://meet.jit.si";
+  if (password.length > 128) {
+    return { valid: false, error: "Password must not exceed 128 characters." };
   }
+  if (!/[a-z]/.test(password)) {
+    return { valid: false, error: "Password must include at least one lowercase letter." };
+  }
+  if (!/[A-Z]/.test(password)) {
+    return { valid: false, error: "Password must include at least one uppercase letter." };
+  }
+  if (!/[0-9]/.test(password)) {
+    return { valid: false, error: "Password must include at least one number." };
+  }
+  if (!/[^a-zA-Z0-9]/.test(password)) {
+    return { valid: false, error: "Password must include at least one special character (e.g. @, #, !, $)." };
+  }
+  return { valid: true };
 }
-function isAllowedManualMeetingUrl(rawUrl, customJitsiBaseUrl) {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) {
-    return { valid: false, reason: "Meeting URL is required." };
+
+// server/demoAccess.ts
+var MAX_AUDIT_LOGS = 2e3;
+var LOGIN_IP_WINDOW_MS = 15 * 6e4;
+var LOGIN_IP_MAX_ATTEMPTS = 25;
+var ACCOUNT_FAIL_THRESHOLD = 5;
+var ACCOUNT_LOCKOUT_MS = 15 * 6e4;
+var SESSION_MAX_TTL_SECONDS = 60 * 60 * 12;
+function generateSecurePasswordServer(length = 14) {
+  const upper = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+  const lower = "abcdefghijkmnpqrstuvwxyz";
+  const digits = "23456789";
+  const symbols = "!@#$%&*?";
+  const all = upper + lower + digits + symbols;
+  const pick = (pool2) => pool2[crypto2.randomInt(pool2.length)];
+  const chars = [pick(upper), pick(lower), pick(digits), pick(symbols)];
+  while (chars.length < length) chars.push(pick(all));
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = crypto2.randomInt(i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
   }
-  let parsed;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return { valid: false, reason: "Enter a valid HTTPS video meeting URL." };
-  }
-  if (parsed.protocol !== "https:") {
-    return { valid: false, reason: "Only HTTPS video meeting links are allowed." };
-  }
-  const host = parsed.hostname.toLowerCase();
-  const allowedHosts = [...DEFAULT_ALLOWED_MANUAL_HOSTS];
-  const jitsiHost = (() => {
-    try {
-      return new URL(normalizeJitsiBaseUrl(customJitsiBaseUrl)).hostname.toLowerCase();
-    } catch {
-      return "";
+  return chars.join("");
+}
+function computeExpiryFromPreset(preset, customExpiresAt) {
+  const now = Date.now();
+  const dayMs = 24 * 60 * 6e4;
+  switch (preset) {
+    case "1d":
+      return { ok: true, expiresAt: new Date(now + dayMs).toISOString() };
+    case "3d":
+      return { ok: true, expiresAt: new Date(now + 3 * dayMs).toISOString() };
+    case "7d":
+    case void 0:
+      return { ok: true, expiresAt: new Date(now + 7 * dayMs).toISOString() };
+    case "15d":
+      return { ok: true, expiresAt: new Date(now + 15 * dayMs).toISOString() };
+    case "30d":
+      return { ok: true, expiresAt: new Date(now + 30 * dayMs).toISOString() };
+    case "never":
+      return { ok: true, expiresAt: null };
+    case "custom": {
+      if (!customExpiresAt) {
+        return { ok: false, message: "Custom expiration date and time is required." };
+      }
+      const parsed = Date.parse(customExpiresAt);
+      if (Number.isNaN(parsed) || parsed <= now) {
+        return { ok: false, message: "Custom expiration date/time must be in the future." };
+      }
+      return { ok: true, expiresAt: new Date(parsed).toISOString() };
     }
-  })();
-  if (jitsiHost && !allowedHosts.includes(jitsiHost)) {
-    allowedHosts.push(jitsiHost);
+    default:
+      return { ok: false, message: "Invalid demo validity option." };
   }
-  const extraHosts = (process.env.ALLOWED_MEETING_DOMAINS || "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
-  allowedHosts.push(...extraHosts);
-  const isAllowed = allowedHosts.some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
-  if (!isAllowed) {
-    return {
-      valid: false,
-      reason: "Use a verified provider link (Google Meet, Jitsi Meet, Zoom, or Daily)."
-    };
-  }
-  return { valid: true, normalizedUrl: parsed.toString() };
 }
-function createJitsiMeeting(ctx, baseUrl) {
-  const origin = normalizeJitsiBaseUrl(baseUrl);
-  const rawAppt = (ctx.appointmentId || ctx.teleconsultId || "VISIT").toUpperCase();
-  const cleanAppt = rawAppt.replace(/[^A-Z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 20) || "VISIT";
-  const secureRandom = crypto3.randomBytes(8).toString("hex").toUpperCase();
-  const opaqueRoomId = `HMS-TELE-${cleanAppt}-${secureRandom}`;
-  const roomUrl = `${origin}/${opaqueRoomId}#config.prejoinPageEnabled=true&config.startWithAudioMuted=false&config.startWithVideoMuted=false&config.disableDeepLinking=true&config.localRecording.disable=true&config.fileRecordingsEnabled=false&config.liveStreamingEnabled=false`;
+function sanitizePanels(raw) {
+  if (!Array.isArray(raw)) return [];
+  const unique = /* @__PURE__ */ new Set();
+  for (const item of raw) {
+    const id = String(item || "").trim();
+    if (id === "all" || id === "*") {
+      ALL_DEMO_PANEL_IDS.forEach((p) => unique.add(p));
+      break;
+    }
+    if (isValidDemoPanelId(id)) unique.add(id);
+  }
+  return [...unique];
+}
+function getEffectiveStatus(account, nowMs = Date.now()) {
+  if (account.status === "revoked") return "revoked";
+  if (account.status === "inactive") return "inactive";
+  if (account.expiresAt && Date.parse(account.expiresAt) <= nowMs) return "expired";
+  return "active";
+}
+function buildDemoSessionPayload(db, account, panelId, token) {
+  const panel = getDemoPanelById(panelId) ?? getDemoPanelById(account.allowedPanels[0]);
+  const tenant = db.tenants.find((t) => t.id === DEMO_TENANT_ID && t.deletedAt === null);
+  const hospital = db.hospitals.find((h) => h.id === DEMO_HOSPITAL_ID && h.deletedAt === null);
+  const branch = db.branches.find((b) => b.id === DEMO_BRANCH_ID && b.deletedAt === null);
+  const backingUser = db.users.find((u) => u.id === panel.backingUserId && u.deletedAt === null);
+  const role = db.roles.find(
+    (r) => r.tenantId === DEMO_TENANT_ID && r.code === panel.backingRoleCode && r.deletedAt === null
+  );
+  const permSet = new Set(role?.permissions ?? []);
+  for (const p of panel.extraPermissions ?? []) {
+    permSet.add(p);
+  }
+  for (const p of [...permSet]) {
+    if (p.startsWith("platform_")) permSet.delete(p);
+  }
   return {
-    ok: true,
-    provider: "jitsi",
-    meetingId: opaqueRoomId,
-    meetingUrl: roomUrl,
-    status: "created"
+    userId: panel.backingRoleCode === "patient_portal" ? "pat-arogya-1" : backingUser?.id ?? `demo-${account.id}`,
+    userName: `${account.clientName} (Demo \xB7 ${panel.shortLabel})`,
+    userEmail: account.email,
+    tenantId: DEMO_TENANT_ID,
+    hospitalId: DEMO_HOSPITAL_ID,
+    branchId: branch?.id ?? DEMO_BRANCH_ID,
+    allowedBranchIds: db.branches.filter((b) => b.tenantId === DEMO_TENANT_ID && b.deletedAt === null).map((b) => b.id),
+    activeRoleId: role?.id ?? `role-demo-${panel.id}`,
+    activeRoleCode: panel.backingRoleCode,
+    activeRoleName: `Demo \xB7 ${panel.label}`,
+    availableRoleIds: role ? [role.id] : [],
+    permissions: [...permSet],
+    isSuperAdmin: false,
+    isDemoAccess: true,
+    demoAccountId: account.id,
+    demoClientName: account.clientName,
+    demoOrganizationName: account.organizationName,
+    demoActivePanel: panel.id,
+    demoAllowedPanels: [...account.allowedPanels],
+    demoExpiresAt: account.expiresAt,
+    loginAt: (/* @__PURE__ */ new Date()).toISOString(),
+    sessionToken: token,
+    availableHospitals: [
+      {
+        membershipId: `demo-mem-${account.id}`,
+        tenantId: DEMO_TENANT_ID,
+        tenantName: `${tenant?.name ?? "Arogya Care Hospitals"} (Demo)`,
+        hospitalId: DEMO_HOSPITAL_ID,
+        hospitalName: `${hospital?.name ?? "Arogya Multispecialty Hospital"} (Demo)`,
+        branchId: branch?.id ?? DEMO_BRANCH_ID,
+        roleIds: role ? [role.id] : []
+      }
+    ],
+    passwordResetRequired: false
   };
 }
-async function createGoogleMeetEvent(ctx, creds) {
-  let accessToken = (creds.liveAccessToken || "").trim();
-  const calendarId = (creds.calendarId || "primary").trim() || "primary";
-  if (!accessToken) {
-    if (!creds.clientId || !creds.clientSecret || !creds.refreshToken) {
-      return {
-        ok: false,
-        provider: "google_meet",
-        status: "not_configured",
-        errorCode: "GOOGLE_NOT_CONNECTED",
-        errorMessage: "Google Calendar & Meet is not connected for this hospital. Configure Google OAuth credentials in Admin \u2192 Branding & Integrations, switch to Jitsi Meet, or assign a verified manual link."
-      };
-    }
+function createDemoAccessController(deps) {
+  const storeFile = path.resolve(deps.dataDir, "taqvion_demo_access.json");
+  let state = { accounts: [], sessions: [], auditLogs: [] };
+  const ipRateBuckets = /* @__PURE__ */ new Map();
+  const accountFailState = /* @__PURE__ */ new Map();
+  const loadState = () => {
     try {
-      const tokenResp = await fetch("https://oauth2.googleapis.com/token", {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          client_id: creds.clientId,
-          client_secret: creds.clientSecret,
-          refresh_token: creds.refreshToken,
-          grant_type: "refresh_token"
-        })
-      });
-      const tokenJson = await tokenResp.json().catch(() => ({}));
-      if (!tokenResp.ok || !tokenJson.access_token) {
-        return {
-          ok: false,
-          provider: "google_meet",
-          status: "failed",
-          errorCode: "GOOGLE_AUTH_FAILED",
-          errorMessage: tokenJson.error_description || "Failed to exchange Google OAuth refresh token."
+      if (fs.existsSync(storeFile)) {
+        const raw = JSON.parse(fs.readFileSync(storeFile, "utf8"));
+        state = {
+          accounts: Array.isArray(raw.accounts) ? raw.accounts : [],
+          sessions: Array.isArray(raw.sessions) ? raw.sessions : [],
+          auditLogs: Array.isArray(raw.auditLogs) ? raw.auditLogs : []
         };
       }
-      accessToken = tokenJson.access_token;
-    } catch (err) {
-      return {
-        ok: false,
-        provider: "google_meet",
-        status: "failed",
-        errorCode: "GOOGLE_AUTH_ERROR",
-        errorMessage: err instanceof Error ? err.message : "Network error reaching Google OAuth."
-      };
+    } catch {
+      state = { accounts: [], sessions: [], auditLogs: [] };
     }
-  }
-  const startMs = new Date(ctx.startIso).getTime();
-  const validStart = Number.isNaN(startMs) ? /* @__PURE__ */ new Date() : new Date(startMs);
-  const validEnd = new Date(validStart.getTime() + Math.max(5, Math.min(180, ctx.durationMinutes || 20)) * 6e4);
-  const requestId = `hms-${ctx.teleconsultId || crypto3.randomUUID()}-${Date.now()}`;
-  try {
-    const gResp = await fetch(
-      `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?conferenceDataVersion=1`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          summary: ctx.summary,
-          description: ctx.description,
-          start: { dateTime: validStart.toISOString(), timeZone: ctx.timezone || "Asia/Kolkata" },
-          end: { dateTime: validEnd.toISOString(), timeZone: ctx.timezone || "Asia/Kolkata" },
-          attendees: (ctx.attendeeEmails || []).filter((e) => e.includes("@")).map((email) => ({ email })),
-          conferenceData: {
-            createRequest: {
-              requestId,
-              conferenceSolutionKey: { type: "hangoutsMeet" }
-            }
-          }
-        })
+  };
+  loadState();
+  const persistState = () => {
+    deps.writeFileAtomic(storeFile, JSON.stringify(state, null, 2));
+  };
+  const addAudit = (entry) => {
+    state.auditLogs.unshift({
+      ...entry,
+      id: `daud-${crypto2.randomBytes(6).toString("hex")}`,
+      timestamp: (/* @__PURE__ */ new Date()).toISOString()
+    });
+    if (state.auditLogs.length > MAX_AUDIT_LOGS) {
+      state.auditLogs = state.auditLogs.slice(0, MAX_AUDIT_LOGS);
+    }
+  };
+  const countActiveSessions = (accountId, nowMs = Date.now()) => state.sessions.filter(
+    (s) => s.demoAccountId === accountId && !s.revokedAt && Date.parse(s.expiresAt) > nowMs
+  ).length;
+  const toSummary = (account, nowMs = Date.now()) => ({
+    id: account.id,
+    clientName: account.clientName,
+    organizationName: account.organizationName,
+    email: account.email,
+    contactNumber: account.contactNumber,
+    allowedPanels: [...account.allowedPanels],
+    status: account.status,
+    effectiveStatus: getEffectiveStatus(account, nowMs),
+    expiresAt: account.expiresAt,
+    createdBy: account.createdBy,
+    createdByName: account.createdByName,
+    createdAt: account.createdAt,
+    updatedAt: account.updatedAt,
+    lastLoginAt: account.lastLoginAt,
+    notes: account.notes,
+    activeSessionCount: countActiveSessions(account.id, nowMs)
+  });
+  const revokeAllSessionsForAccount = (accountId) => {
+    const ts = (/* @__PURE__ */ new Date()).toISOString();
+    for (const sess of state.sessions) {
+      if (sess.demoAccountId === accountId && !sess.revokedAt) {
+        sess.revokedAt = ts;
+        deps.revokeJti(sess.jti);
       }
+    }
+  };
+  const computeStats = (nowMs = Date.now()) => {
+    const soonThreshold = nowMs + 48 * 60 * 6e4;
+    let activeAccounts = 0;
+    let expiredAccounts = 0;
+    let inactiveOrRevokedAccounts = 0;
+    let expiringSoonAccounts = 0;
+    for (const acc of state.accounts) {
+      const eff = getEffectiveStatus(acc, nowMs);
+      if (eff === "active") {
+        activeAccounts += 1;
+        if (acc.expiresAt) {
+          const expMs = Date.parse(acc.expiresAt);
+          if (expMs > nowMs && expMs <= soonThreshold) expiringSoonAccounts += 1;
+        }
+      } else if (eff === "expired") {
+        expiredAccounts += 1;
+      } else {
+        inactiveOrRevokedAccounts += 1;
+      }
+    }
+    const activeAccountIds = new Set(
+      state.accounts.filter((a) => getEffectiveStatus(a, nowMs) === "active").map((a) => a.id)
     );
-    const eventJson = await gResp.json().catch(() => ({}));
-    if (!gResp.ok) {
+    const activeSessions = state.sessions.filter(
+      (s) => activeAccountIds.has(s.demoAccountId) && !s.revokedAt && Date.parse(s.expiresAt) > nowMs
+    ).length;
+    return {
+      totalAccounts: state.accounts.length,
+      activeAccounts,
+      expiredAccounts,
+      inactiveOrRevokedAccounts,
+      activeSessions,
+      expiringSoonAccounts
+    };
+  };
+  const getIpKey = (req) => {
+    const fwd = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+    const raw = fwd || req.ip || req.socket?.remoteAddress || "unknown";
+    return crypto2.createHash("sha256").update(`demo-ip:${raw}`).digest("hex").slice(0, 24);
+  };
+  const checkIpRateLimit = (ipKey) => {
+    const now = Date.now();
+    const list = (ipRateBuckets.get(ipKey) ?? []).filter((t) => now - t < LOGIN_IP_WINDOW_MS);
+    if (list.length >= LOGIN_IP_MAX_ATTEMPTS) {
+      ipRateBuckets.set(ipKey, list);
+      return false;
+    }
+    list.push(now);
+    ipRateBuckets.set(ipKey, list);
+    return true;
+  };
+  const validateTokenClaims = (parsed) => {
+    if (parsed.kind !== "demo_access") {
+      return { ok: false, code: "INVALID_DEMO_TOKEN", message: "Your demo session has expired. Please log in again." };
+    }
+    const demoAccountId = typeof parsed.demoAccountId === "string" ? parsed.demoAccountId : "";
+    const demoSessionId = typeof parsed.demoSessionId === "string" ? parsed.demoSessionId : "";
+    const jti = typeof parsed.jti === "string" ? parsed.jti : "";
+    const nowMs = Date.now();
+    const sess = state.sessions.find((s) => s.id === demoSessionId && s.jti === jti);
+    if (!sess || sess.revokedAt) {
+      return { ok: false, code: "SESSION_REVOKED", message: "Your demo session has expired. Please log in again." };
+    }
+    if (Date.parse(sess.expiresAt) <= nowMs) {
+      return { ok: false, code: "SESSION_EXPIRED", message: "Your demo session has expired. Please log in again." };
+    }
+    const account = state.accounts.find((a) => a.id === demoAccountId);
+    if (!account) {
+      return { ok: false, code: "ACCOUNT_UNAVAILABLE", message: "Your demo access is currently unavailable. Please contact TAQVION." };
+    }
+    const eff = getEffectiveStatus(account, nowMs);
+    if (eff === "expired") {
       return {
         ok: false,
-        provider: "google_meet",
-        status: "failed",
-        errorCode: "GOOGLE_API_ERROR",
-        errorMessage: eventJson?.error?.message || `Google Calendar API error (HTTP ${gResp.status})`
+        code: "DEMO_EXPIRED",
+        message: "Your demo access has expired. Please contact TAQVION for renewed access."
       };
     }
-    const meetingUrl = eventJson.hangoutLink || eventJson.conferenceData?.entryPoints?.find((ep) => ep.entryPointType === "video")?.uri;
-    if (!meetingUrl) {
+    if (eff !== "active") {
       return {
         ok: false,
-        provider: "google_meet",
-        status: "failed",
-        errorCode: "GOOGLE_MEET_MISSING",
-        errorMessage: "Google Calendar event was created, but no Meet link was returned."
+        code: "DEMO_UNAVAILABLE",
+        message: "Your demo access is currently unavailable. Please contact TAQVION."
       };
     }
+    if (account.allowedPanels.length === 0) {
+      return {
+        ok: false,
+        code: "NO_PANELS",
+        message: "You do not have permission to access this demo panel."
+      };
+    }
+    const activePanel = account.allowedPanels.includes(sess.activePanelId) ? sess.activePanelId : account.allowedPanels[0];
+    sess.lastSeenAt = new Date(nowMs).toISOString();
     return {
       ok: true,
-      provider: "google_meet",
-      meetingUrl,
-      meetingId: eventJson.conferenceData?.conferenceId,
-      calendarEventId: eventJson.id,
-      status: "created"
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      provider: "google_meet",
-      status: "failed",
-      errorCode: "GOOGLE_API_ERROR",
-      errorMessage: err instanceof Error ? err.message : "Network error calling Google Calendar API."
-    };
-  }
-}
-async function cancelGoogleMeetEvent(calendarEventId, creds) {
-  if (!calendarEventId || !creds.clientId || !creds.clientSecret || !creds.refreshToken) {
-    return { ok: false, error: "Google Calendar credentials or event ID missing." };
-  }
-  const calendarId = (creds.calendarId || "primary").trim() || "primary";
-  try {
-    const tokenResp = await fetch("https://oauth2.googleapis.com/token", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        client_id: creds.clientId,
-        client_secret: creds.clientSecret,
-        refresh_token: creds.refreshToken,
-        grant_type: "refresh_token"
-      })
-    });
-    const tokenJson = await tokenResp.json().catch(() => ({}));
-    if (!tokenResp.ok || !tokenJson.access_token) {
-      return { ok: false, error: "Failed to refresh Google OAuth token." };
-    }
-    const delResp = await fetch(
-      `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(calendarEventId)}`,
-      {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${tokenJson.access_token}` }
+      claims: {
+        sub: `demo:${account.id}`,
+        email: account.email,
+        tenantId: DEMO_TENANT_ID,
+        hospitalId: DEMO_HOSPITAL_ID,
+        isSuperAdmin: false,
+        isDemoAccess: true,
+        demoAccountId: account.id,
+        demoSessionId: sess.id,
+        demoActivePanel: activePanel,
+        demoAllowedPanels: [...account.allowedPanels],
+        demoExpiresAt: account.expiresAt,
+        demoClientName: account.clientName,
+        demoOrganizationName: account.organizationName,
+        jti,
+        exp: typeof parsed.exp === "number" ? parsed.exp : Math.floor(Date.parse(sess.expiresAt) / 1e3)
       }
-    );
-    if (!delResp.ok && delResp.status !== 404 && delResp.status !== 410) {
-      return { ok: false, error: `Google Calendar cancel failed (HTTP ${delResp.status}).` };
+    };
+  };
+  const requireDemoAuth = (req, res) => {
+    const auth = String(req.headers.authorization || "");
+    if (!auth.startsWith("Bearer ")) {
+      res.status(401).json({ code: "SESSION_EXPIRED", message: "Your demo session has expired. Please log in again." });
+      return null;
     }
-    return { ok: true };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : "Network error cancelling event." };
-  }
+    const token = auth.slice(7).trim();
+    const parsed = deps.verifyToken(token);
+    if (!parsed) {
+      res.status(401).json({ code: "SESSION_EXPIRED", message: "Your demo session has expired. Please log in again." });
+      return null;
+    }
+    const checked = validateTokenClaims(parsed);
+    if (!checked.ok) {
+      res.status(checked.code === "DEMO_EXPIRED" || checked.code === "DEMO_UNAVAILABLE" || checked.code === "NO_PANELS" ? 403 : 401).json({
+        code: checked.code,
+        message: checked.message
+      });
+      return null;
+    }
+    return checked.claims;
+  };
+  const registerRoutes = (app) => {
+    app.post("/api/demo/auth/login", (req, res) => {
+      const ipKey = getIpKey(req);
+      if (!checkIpRateLimit(ipKey)) {
+        res.status(429).json({
+          code: "RATE_LIMITED",
+          message: "Too many login attempts. Please wait a few minutes before trying again."
+        });
+        return;
+      }
+      const email = String(req.body?.email || "").trim().toLowerCase();
+      const password = String(req.body?.password || "");
+      if (!email || !password) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Email and password are required." });
+        return;
+      }
+      const nowMs = Date.now();
+      const failRec = accountFailState.get(email);
+      if (failRec && failRec.lockedUntil > nowMs) {
+        res.status(429).json({
+          code: "ACCOUNT_LOCKED",
+          message: "Too many failed attempts. Please wait 15 minutes or contact TAQVION."
+        });
+        return;
+      }
+      const account = state.accounts.find((a) => a.email.trim().toLowerCase() === email);
+      if (!account) {
+        addAudit({
+          demoAccountId: null,
+          clientEmail: email,
+          action: "login_failed",
+          actorName: email,
+          details: "Failed demo login attempt (unknown credentials)"
+        });
+        persistState();
+        res.status(401).json({ code: "INVALID_CREDENTIALS", message: "Invalid email or password." });
+        return;
+      }
+      const pwOk = deps.verifyPasswordScrypt(password, account.passwordSalt, account.passwordHash);
+      if (!pwOk) {
+        const nextFails = (failRec?.fails ?? 0) + 1;
+        accountFailState.set(email, {
+          fails: nextFails >= ACCOUNT_FAIL_THRESHOLD ? 0 : nextFails,
+          lockedUntil: nextFails >= ACCOUNT_FAIL_THRESHOLD ? nowMs + ACCOUNT_LOCKOUT_MS : 0
+        });
+        addAudit({
+          demoAccountId: account.id,
+          clientEmail: account.email,
+          clientName: account.clientName,
+          action: "login_failed",
+          actorName: account.clientName,
+          details: "Failed demo login attempt (invalid password)"
+        });
+        persistState();
+        res.status(401).json({ code: "INVALID_CREDENTIALS", message: "Invalid email or password." });
+        return;
+      }
+      accountFailState.delete(email);
+      const eff = getEffectiveStatus(account, nowMs);
+      if (eff === "expired") {
+        addAudit({
+          demoAccountId: account.id,
+          clientEmail: account.email,
+          clientName: account.clientName,
+          action: "login_failed",
+          actorName: account.clientName,
+          details: "Blocked login attempt on expired demo account"
+        });
+        persistState();
+        res.status(403).json({
+          code: "DEMO_EXPIRED",
+          message: "Your demo access has expired. Please contact TAQVION for renewed access."
+        });
+        return;
+      }
+      if (eff !== "active") {
+        addAudit({
+          demoAccountId: account.id,
+          clientEmail: account.email,
+          clientName: account.clientName,
+          action: "login_failed",
+          actorName: account.clientName,
+          details: `Blocked login attempt on ${eff} demo account`
+        });
+        persistState();
+        res.status(403).json({
+          code: "DEMO_UNAVAILABLE",
+          message: "Your demo access is currently unavailable. Please contact TAQVION."
+        });
+        return;
+      }
+      if (account.allowedPanels.length === 0) {
+        res.status(403).json({
+          code: "NO_PANELS",
+          message: "You do not have permission to access this demo panel."
+        });
+        return;
+      }
+      const activePanelId = account.allowedPanels[0];
+      const maxAccountTtl = account.expiresAt ? Math.max(60, Math.floor((Date.parse(account.expiresAt) - nowMs) / 1e3)) : SESSION_MAX_TTL_SECONDS;
+      const ttlSeconds = Math.min(SESSION_MAX_TTL_SECONDS, maxAccountTtl);
+      const sessionId = `dsess-${crypto2.randomUUID()}`;
+      const { token, jti, exp } = deps.signToken(
+        {
+          kind: "demo_access",
+          sub: `demo:${account.id}`,
+          email: account.email,
+          tenantId: DEMO_TENANT_ID,
+          hospitalId: DEMO_HOSPITAL_ID,
+          isSuperAdmin: false,
+          isDemoAccess: true,
+          demoAccountId: account.id,
+          demoSessionId: sessionId,
+          demoActivePanel: activePanelId
+        },
+        ttlSeconds
+      );
+      const ts = new Date(nowMs).toISOString();
+      state.sessions.unshift({
+        id: sessionId,
+        jti,
+        demoAccountId: account.id,
+        activePanelId,
+        createdAt: ts,
+        expiresAt: new Date(exp * 1e3).toISOString(),
+        revokedAt: null,
+        lastSeenAt: ts,
+        userAgent: String(req.headers["user-agent"] || "").slice(0, 180)
+      });
+      if (state.sessions.length > 500) {
+        state.sessions = state.sessions.slice(0, 500);
+      }
+      account.lastLoginAt = ts;
+      account.updatedAt = ts;
+      addAudit({
+        demoAccountId: account.id,
+        clientEmail: account.email,
+        clientName: account.clientName,
+        action: "login_success",
+        panel: activePanelId,
+        actorName: account.clientName,
+        details: `Demo login succeeded (${account.allowedPanels.length} authorized panel(s))`
+      });
+      persistState();
+      const session = buildDemoSessionPayload(deps.getServerDb(), account, activePanelId, token);
+      const authorizedPanels = account.allowedPanels.map((id) => getDemoPanelById(id)).filter((p) => Boolean(p));
+      res.json({
+        accessToken: token,
+        expiresAt: new Date(exp * 1e3).toISOString(),
+        demoAccount: toSummary(account, nowMs),
+        authorizedPanels,
+        activePanelId,
+        landingRoute: authorizedPanels.length === 1 ? authorizedPanels[0].defaultRoute : "/demo/panels",
+        session
+      });
+    });
+    app.post("/api/demo/auth/logout", (req, res) => {
+      const auth = String(req.headers.authorization || "");
+      if (auth.startsWith("Bearer ")) {
+        const token = auth.slice(7).trim();
+        const parsed = deps.verifyToken(token);
+        if (parsed && parsed.kind === "demo_access") {
+          const jti = typeof parsed.jti === "string" ? parsed.jti : "";
+          const sid = typeof parsed.demoSessionId === "string" ? parsed.demoSessionId : "";
+          const accId = typeof parsed.demoAccountId === "string" ? parsed.demoAccountId : "";
+          const sess = state.sessions.find((s) => s.id === sid || jti && s.jti === jti);
+          if (sess && !sess.revokedAt) {
+            sess.revokedAt = (/* @__PURE__ */ new Date()).toISOString();
+          }
+          if (jti) deps.revokeJti(jti);
+          const acc = state.accounts.find((a) => a.id === accId);
+          addAudit({
+            demoAccountId: acc?.id ?? null,
+            clientEmail: acc?.email ?? String(parsed.email || "unknown"),
+            clientName: acc?.clientName,
+            action: "logout",
+            panel: sess?.activePanelId,
+            actorName: acc?.clientName ?? "Demo User",
+            details: "Demo session logged out and invalidated"
+          });
+          persistState();
+        }
+      }
+      res.json({ ok: true });
+    });
+    app.get("/api/demo/auth/me", (req, res) => {
+      const claims = requireDemoAuth(req, res);
+      if (!claims) return;
+      const account = state.accounts.find((a) => a.id === claims.demoAccountId);
+      if (!account) {
+        res.status(403).json({
+          code: "DEMO_UNAVAILABLE",
+          message: "Your demo access is currently unavailable. Please contact TAQVION."
+        });
+        return;
+      }
+      const token = String(req.headers.authorization || "").slice(7).trim();
+      const session = buildDemoSessionPayload(deps.getServerDb(), account, claims.demoActivePanel, token);
+      const authorizedPanels = account.allowedPanels.map((id) => getDemoPanelById(id)).filter((p) => Boolean(p));
+      res.json({
+        demoAccount: toSummary(account),
+        activePanelId: claims.demoActivePanel,
+        authorizedPanels,
+        session
+      });
+    });
+    app.get("/api/demo/authorized-panels", (req, res) => {
+      const claims = requireDemoAuth(req, res);
+      if (!claims) return;
+      const account = state.accounts.find((a) => a.id === claims.demoAccountId);
+      if (!account) {
+        res.status(403).json({
+          code: "DEMO_UNAVAILABLE",
+          message: "Your demo access is currently unavailable. Please contact TAQVION."
+        });
+        return;
+      }
+      const authorizedPanels = account.allowedPanels.map((id) => getDemoPanelById(id)).filter((p) => Boolean(p));
+      res.json({
+        activePanelId: claims.demoActivePanel,
+        expiresAt: account.expiresAt,
+        panels: authorizedPanels
+      });
+    });
+    app.post("/api/demo/auth/switch-panel", (req, res) => {
+      const claims = requireDemoAuth(req, res);
+      if (!claims) return;
+      const panelId = String(req.body?.panelId || "").trim();
+      const account = state.accounts.find((a) => a.id === claims.demoAccountId);
+      if (!account) {
+        res.status(403).json({
+          code: "DEMO_UNAVAILABLE",
+          message: "Your demo access is currently unavailable. Please contact TAQVION."
+        });
+        return;
+      }
+      if (!isValidDemoPanelId(panelId) || !account.allowedPanels.includes(panelId)) {
+        addAudit({
+          demoAccountId: account.id,
+          clientEmail: account.email,
+          clientName: account.clientName,
+          action: "access_denied",
+          panel: panelId || "unknown",
+          actorName: account.clientName,
+          details: `Blocked unauthorized panel switch attempt (${panelId || "unknown"})`
+        });
+        persistState();
+        res.status(403).json({
+          code: "PANEL_FORBIDDEN",
+          message: "You do not have permission to access this demo panel."
+        });
+        return;
+      }
+      const sess = state.sessions.find((s) => s.id === claims.demoSessionId);
+      if (sess) {
+        sess.activePanelId = panelId;
+        sess.lastSeenAt = (/* @__PURE__ */ new Date()).toISOString();
+      }
+      addAudit({
+        demoAccountId: account.id,
+        clientEmail: account.email,
+        clientName: account.clientName,
+        action: "panel_switch",
+        panel: panelId,
+        actorName: account.clientName,
+        details: `Switched to demo panel: ${getDemoPanelById(panelId)?.label ?? panelId}`
+      });
+      persistState();
+      const token = String(req.headers.authorization || "").slice(7).trim();
+      const session = buildDemoSessionPayload(deps.getServerDb(), account, panelId, token);
+      const panel = getDemoPanelById(panelId);
+      res.json({
+        activePanelId: panelId,
+        panel,
+        defaultRoute: panel.defaultRoute,
+        session
+      });
+    });
+    app.get("/api/admin/demo-accounts", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const nowMs = Date.now();
+      const search = String(req.query.search || "").trim().toLowerCase();
+      const statusFilter = String(req.query.status || "all").trim().toLowerCase();
+      const expiryFilter = String(req.query.expiry || "all").trim().toLowerCase();
+      const soonThreshold = nowMs + 48 * 60 * 6e4;
+      const accounts = state.accounts.map((a) => toSummary(a, nowMs)).filter((a) => {
+        if (search) {
+          const hay = `${a.clientName} ${a.organizationName} ${a.email} ${a.contactNumber}`.toLowerCase();
+          if (!hay.includes(search)) return false;
+        }
+        if (statusFilter !== "all" && a.effectiveStatus !== statusFilter) return false;
+        if (expiryFilter === "expiring_soon") {
+          if (!a.expiresAt) return false;
+          const ms = Date.parse(a.expiresAt);
+          if (!(a.effectiveStatus === "active" && ms > nowMs && ms <= soonThreshold)) return false;
+        } else if (expiryFilter === "expired") {
+          if (a.effectiveStatus !== "expired") return false;
+        } else if (expiryFilter === "no_expiry") {
+          if (a.expiresAt !== null) return false;
+        }
+        return true;
+      }).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      res.json({
+        stats: computeStats(nowMs),
+        accounts,
+        panelCatalog: DEMO_PANEL_CATALOG,
+        defaultLoginUrl: DEMO_PUBLIC_LOGIN_URL
+      });
+    });
+    app.get("/api/admin/demo-accounts-audit", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const accountId = String(req.query.demoAccountId || "").trim();
+      const limit = Math.min(250, Math.max(10, Number(req.query.limit) || 100));
+      const logs = state.auditLogs.filter((l) => !accountId ? true : l.demoAccountId === accountId).slice(0, limit);
+      res.json({ auditLogs: logs, logs });
+    });
+    app.get("/api/admin/demo-accounts/:id", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const account = state.accounts.find((a) => a.id === req.params.id);
+      if (!account) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Demo account not found." });
+        return;
+      }
+      const logs = state.auditLogs.filter((l) => l.demoAccountId === account.id).slice(0, 100);
+      const nowMs = Date.now();
+      const sessions = state.sessions.filter((s) => s.demoAccountId === account.id).slice(0, 20).map((s) => ({
+        id: s.id,
+        activePanelId: s.activePanelId,
+        createdAt: s.createdAt,
+        expiresAt: s.expiresAt,
+        lastSeenAt: s.lastSeenAt,
+        revokedAt: s.revokedAt,
+        userAgent: s.userAgent || "",
+        isActive: !s.revokedAt && Date.parse(s.expiresAt) > nowMs
+      }));
+      const activeSessions = sessions.filter((s) => s.isActive);
+      res.json({
+        account: toSummary(account, nowMs),
+        auditLogs: logs,
+        logs,
+        activeSessions,
+        sessions
+      });
+    });
+    app.post("/api/admin/demo-accounts", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const clientName = String(req.body?.clientName || "").trim();
+      const organizationName = String(req.body?.organizationName || "").trim();
+      const email = String(req.body?.email || "").trim().toLowerCase();
+      const contactNumber = String(req.body?.contactNumber || "").trim();
+      const notes = String(req.body?.notes || "").trim();
+      const rawStatus = String(req.body?.status || "active").trim().toLowerCase();
+      const status = rawStatus === "inactive" ? "inactive" : "active";
+      const autoGenerate = Boolean(req.body?.autoGeneratePassword);
+      const requestedPassword = String(req.body?.password || "");
+      const allowedPanels = sanitizePanels(req.body?.allowedPanels);
+      const validityPreset = String(req.body?.validityPreset || "7d");
+      const customExpiresAt = req.body?.customExpiresAt ? String(req.body.customExpiresAt) : null;
+      if (!clientName) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Client / Prospect Name is required." });
+        return;
+      }
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "A valid client email address is required." });
+        return;
+      }
+      if (state.accounts.some((a) => a.email.trim().toLowerCase() === email)) {
+        res.status(409).json({ code: "DUPLICATE_EMAIL", message: "A demo account with this email already exists." });
+        return;
+      }
+      if (allowedPanels.length === 0) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: "Select at least one authorized demo panel." });
+        return;
+      }
+      const expResult = computeExpiryFromPreset(validityPreset, customExpiresAt);
+      if (!expResult.ok) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: expResult.message });
+        return;
+      }
+      const plainPassword = autoGenerate ? generateSecurePasswordServer(14) : requestedPassword;
+      const strength = validateDemoPasswordStrength(plainPassword);
+      if (!strength.valid) {
+        res.status(400).json({ code: "WEAK_PASSWORD", message: strength.error });
+        return;
+      }
+      const { salt, hash } = deps.hashPasswordScrypt(plainPassword);
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const account = {
+        id: `dacc-${crypto2.randomBytes(6).toString("hex")}`,
+        clientName,
+        organizationName,
+        email,
+        contactNumber,
+        passwordSalt: salt,
+        passwordHash: hash,
+        allowedPanels,
+        status,
+        expiresAt: expResult.expiresAt,
+        createdBy: admin.sub,
+        createdByName: admin.userName,
+        createdAt: ts,
+        updatedAt: ts,
+        lastLoginAt: null,
+        notes
+      };
+      state.accounts.unshift(account);
+      addAudit({
+        demoAccountId: account.id,
+        clientEmail: account.email,
+        clientName: account.clientName,
+        action: "account_created",
+        actorName: admin.userName,
+        details: `Created demo account with ${allowedPanels.length} panel(s) (${validityPreset})`
+      });
+      persistState();
+      res.status(201).json({
+        account: toSummary(account),
+        password: plainPassword,
+        loginUrl: DEMO_PUBLIC_LOGIN_URL
+      });
+    });
+    app.patch("/api/admin/demo-accounts/:id", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const account = state.accounts.find((a) => a.id === req.params.id);
+      if (!account) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Demo account not found." });
+        return;
+      }
+      let permChanged = false;
+      if (typeof req.body?.clientName === "string" && req.body.clientName.trim()) {
+        account.clientName = req.body.clientName.trim();
+      }
+      if (typeof req.body?.organizationName === "string") {
+        account.organizationName = req.body.organizationName.trim();
+      }
+      if (typeof req.body?.contactNumber === "string") {
+        account.contactNumber = req.body.contactNumber.trim();
+      }
+      if (typeof req.body?.notes === "string") {
+        account.notes = req.body.notes.trim();
+      }
+      if (Array.isArray(req.body?.allowedPanels)) {
+        const nextPanels = sanitizePanels(req.body.allowedPanels);
+        if (nextPanels.length === 0) {
+          res.status(400).json({ code: "VALIDATION_ERROR", message: "At least one demo panel must remain authorized." });
+          return;
+        }
+        account.allowedPanels = nextPanels;
+        permChanged = true;
+        for (const sess of state.sessions) {
+          if (sess.demoAccountId === account.id && !sess.revokedAt && !nextPanels.includes(sess.activePanelId)) {
+            sess.activePanelId = nextPanels[0];
+          }
+        }
+      }
+      account.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      addAudit({
+        demoAccountId: account.id,
+        clientEmail: account.email,
+        clientName: account.clientName,
+        action: permChanged ? "permissions_updated" : "account_updated",
+        actorName: admin.userName,
+        details: permChanged ? `Updated authorized panels (${account.allowedPanels.length} panels)` : "Updated demo account details"
+      });
+      persistState();
+      res.json({ account: toSummary(account) });
+    });
+    app.post("/api/admin/demo-accounts/:id/reset-password", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const account = state.accounts.find((a) => a.id === req.params.id);
+      if (!account) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Demo account not found." });
+        return;
+      }
+      const autoGenerate = Boolean(req.body?.autoGeneratePassword);
+      const requestedPassword = String(req.body?.password || "");
+      const plainPassword = autoGenerate ? generateSecurePasswordServer(14) : requestedPassword;
+      const strength = validateDemoPasswordStrength(plainPassword);
+      if (!strength.valid) {
+        res.status(400).json({ code: "WEAK_PASSWORD", message: strength.error });
+        return;
+      }
+      const { salt, hash } = deps.hashPasswordScrypt(plainPassword);
+      account.passwordSalt = salt;
+      account.passwordHash = hash;
+      account.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      accountFailState.delete(account.email.trim().toLowerCase());
+      revokeAllSessionsForAccount(account.id);
+      addAudit({
+        demoAccountId: account.id,
+        clientEmail: account.email,
+        clientName: account.clientName,
+        action: "password_reset",
+        actorName: admin.userName,
+        details: "Reset demo password and invalidated all previous sessions"
+      });
+      persistState();
+      res.json({
+        account: toSummary(account),
+        password: plainPassword,
+        loginUrl: DEMO_PUBLIC_LOGIN_URL
+      });
+    });
+    app.post("/api/admin/demo-accounts/:id/extend", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const account = state.accounts.find((a) => a.id === req.params.id);
+      if (!account) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Demo account not found." });
+        return;
+      }
+      const preset = String(req.body?.validityPreset || "7d");
+      const customExpiresAt = req.body?.customExpiresAt ? String(req.body.customExpiresAt) : null;
+      const expResult = computeExpiryFromPreset(preset, customExpiresAt);
+      if (!expResult.ok) {
+        res.status(400).json({ code: "VALIDATION_ERROR", message: expResult.message });
+        return;
+      }
+      account.expiresAt = expResult.expiresAt;
+      if (account.status === "active" || account.status === "inactive") {
+        account.status = "active";
+      }
+      account.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      addAudit({
+        demoAccountId: account.id,
+        clientEmail: account.email,
+        clientName: account.clientName,
+        action: "validity_extended",
+        actorName: admin.userName,
+        details: `Extended demo validity (${preset})${expResult.expiresAt ? ` -> ${expResult.expiresAt}` : " (no expiry)"}`
+      });
+      persistState();
+      res.json({ account: toSummary(account) });
+    });
+    app.post("/api/admin/demo-accounts/:id/disable", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const account = state.accounts.find((a) => a.id === req.params.id);
+      if (!account) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Demo account not found." });
+        return;
+      }
+      account.status = "inactive";
+      account.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      revokeAllSessionsForAccount(account.id);
+      addAudit({
+        demoAccountId: account.id,
+        clientEmail: account.email,
+        clientName: account.clientName,
+        action: "account_disabled",
+        actorName: admin.userName,
+        details: "Disabled demo account and invalidated all active sessions"
+      });
+      persistState();
+      res.json({ account: toSummary(account) });
+    });
+    app.post("/api/admin/demo-accounts/:id/enable", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const account = state.accounts.find((a) => a.id === req.params.id);
+      if (!account) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Demo account not found." });
+        return;
+      }
+      account.status = "active";
+      account.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      addAudit({
+        demoAccountId: account.id,
+        clientEmail: account.email,
+        clientName: account.clientName,
+        action: "account_enabled",
+        actorName: admin.userName,
+        details: "Re-enabled demo account"
+      });
+      persistState();
+      res.json({ account: toSummary(account) });
+    });
+    app.post("/api/admin/demo-accounts/:id/revoke", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const account = state.accounts.find((a) => a.id === req.params.id);
+      if (!account) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Demo account not found." });
+        return;
+      }
+      account.status = "revoked";
+      account.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      revokeAllSessionsForAccount(account.id);
+      addAudit({
+        demoAccountId: account.id,
+        clientEmail: account.email,
+        clientName: account.clientName,
+        action: "account_revoked",
+        actorName: admin.userName,
+        details: "Revoked demo access and terminated all active sessions"
+      });
+      persistState();
+      res.json({ account: toSummary(account) });
+    });
+    app.delete("/api/admin/demo-accounts/:id", (req, res) => {
+      const admin = deps.requireSuperAdmin(req, res);
+      if (!admin) return;
+      const idx = state.accounts.findIndex((a) => a.id === req.params.id);
+      if (idx === -1) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Demo account not found." });
+        return;
+      }
+      const [removed] = state.accounts.splice(idx, 1);
+      revokeAllSessionsForAccount(removed.id);
+      state.sessions = state.sessions.filter((s) => s.demoAccountId !== removed.id);
+      addAudit({
+        demoAccountId: null,
+        clientEmail: removed.email,
+        clientName: removed.clientName,
+        action: "account_deleted",
+        actorName: admin.userName,
+        details: "Deleted demo account and terminated all sessions"
+      });
+      persistState();
+      res.json({ ok: true });
+    });
+  };
+  const revokeSessionByParsed = (parsed) => {
+    if (parsed.kind !== "demo_access") return;
+    const jti = typeof parsed.jti === "string" ? parsed.jti : "";
+    const sid = typeof parsed.demoSessionId === "string" ? parsed.demoSessionId : "";
+    const accId = typeof parsed.demoAccountId === "string" ? parsed.demoAccountId : "";
+    const sess = state.sessions.find((s) => s.id === sid || jti && s.jti === jti);
+    if (sess && !sess.revokedAt) {
+      sess.revokedAt = (/* @__PURE__ */ new Date()).toISOString();
+    }
+    if (jti) deps.revokeJti(jti);
+    const acc = state.accounts.find((a) => a.id === accId);
+    addAudit({
+      demoAccountId: acc?.id ?? null,
+      clientEmail: acc?.email ?? String(parsed.email || "unknown"),
+      clientName: acc?.clientName,
+      action: "logout",
+      panel: sess?.activePanelId,
+      actorName: acc?.clientName ?? "Demo User",
+      details: "Demo session logged out and invalidated"
+    });
+    persistState();
+  };
+  const exportState = () => ({
+    accounts: state.accounts.map((a) => ({ ...a, allowedPanels: [...a.allowedPanels] })),
+    sessions: state.sessions.map((s) => ({ ...s })),
+    auditLogs: state.auditLogs.map((l) => ({ ...l }))
+  });
+  const hydrateState = (raw) => {
+    if (!raw || typeof raw !== "object") return;
+    const obj = raw;
+    state = {
+      accounts: Array.isArray(obj.accounts) ? obj.accounts : [],
+      sessions: Array.isArray(obj.sessions) ? obj.sessions : [],
+      auditLogs: Array.isArray(obj.auditLogs) ? obj.auditLogs : []
+    };
+  };
+  return {
+    registerRoutes,
+    validateTokenClaims,
+    requireDemoAuth,
+    revokeSessionByParsed,
+    computeStats,
+    exportState,
+    hydrateState,
+    getAccountCount: () => state.accounts.length
+  };
 }
 
-// src/api/storage.ts
-var MemoryStorageAdapter = class {
-  constructor() {
-    this.map = /* @__PURE__ */ new Map();
+// server/patientFeedback.ts
+import crypto3 from "node:crypto";
+var VALID_CATEGORIES = /* @__PURE__ */ new Set([
+  "Billing",
+  "Clinical Care",
+  "Waiting Time",
+  "Housekeeping",
+  "Staff Behaviour",
+  "Food/Dietary",
+  "Other"
+]);
+function getIndianFiscalYearLabel(date = /* @__PURE__ */ new Date()) {
+  const year = date.getFullYear();
+  const month = date.getMonth();
+  const startYear = month >= 3 ? year : year - 1;
+  const endShort = String((startYear + 1) % 100).padStart(2, "0");
+  return `${startYear}-${endShort}`;
+}
+function resolveHospitalCode(db, tenantId, hospitalId) {
+  const hosp = (db.hospitals || []).find((h) => h.id === hospitalId && h.tenantId === tenantId);
+  const raw = String(hosp?.code || "HSP").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  return raw || "HSP";
+}
+function resolveHospitalOwnerForTicket(db, tenantId, hospitalId) {
+  const tenantRoles = (db.roles || []).filter((r) => r.tenantId === tenantId && r.deletedAt === null);
+  const ownerRoleIds = new Set(
+    tenantRoles.filter((r) => r.code === "hospital_owner").map((r) => r.id)
+  );
+  const adminRoleIds = new Set(
+    tenantRoles.filter((r) => r.code === "hospital_admin").map((r) => r.id)
+  );
+  const memberships = (db.memberships || []).filter(
+    (m) => m.tenantId === tenantId && m.deletedAt === null && m.isActive && (!m.hospitalId || m.hospitalId === hospitalId)
+  );
+  const ownerMem = memberships.find((m) => (m.roleIds || []).some((rid) => ownerRoleIds.has(rid))) || memberships.find((m) => (m.roleIds || []).some((rid) => adminRoleIds.has(rid))) || memberships[0];
+  if (ownerMem) {
+    const user = (db.users || []).find((u) => u.id === ownerMem.userId && u.deletedAt === null);
+    if (user) {
+      return { ownerId: user.id, ownerName: user.fullName || "Hospital Owner" };
+    }
   }
-  getItem(key) {
-    return this.map.get(key) ?? null;
+  return { ownerId: `owner-${hospitalId}`, ownerName: "Hospital Administration" };
+}
+function parseTicketSeqNumber(ticketNumber, prefix) {
+  if (!ticketNumber.startsWith(prefix)) return 0;
+  const suffix = ticketNumber.slice(prefix.length);
+  const parsed = Number.parseInt(suffix, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+function allocateNextGrievanceNumber(db, tenantId, hospitalId, sequencesMap, now = /* @__PURE__ */ new Date()) {
+  const code = resolveHospitalCode(db, tenantId, hospitalId);
+  const fy = getIndianFiscalYearLabel(now);
+  const prefix = `GRV-${code}/${fy}/`;
+  const key = `${tenantId}:${hospitalId}:${fy}`;
+  let highest = Number(sequencesMap[key] || 0);
+  for (const t of db.grievanceTickets || []) {
+    if (t.tenantId === tenantId && t.hospitalId === hospitalId && typeof t.ticketNumber === "string") {
+      const n = parseTicketSeqNumber(t.ticketNumber, prefix);
+      if (n > highest) highest = n;
+    }
   }
-  setItem(key, value) {
-    this.map.set(key, value);
+  const next = highest + 1;
+  sequencesMap[key] = next;
+  return `${prefix}${String(next).padStart(5, "0")}`;
+}
+function bumpGrievanceSequenceFromTicketNumber(db, tenantId, hospitalId, ticketNumber, sequencesMap) {
+  const code = resolveHospitalCode(db, tenantId, hospitalId);
+  const m = ticketNumber.match(/^GRV-([A-Z0-9]+)\/(\d{4}-\d{2})\/(\d+)$/);
+  if (!m || m[1] !== code) return;
+  const fy = m[2];
+  const n = Number.parseInt(m[3], 10);
+  if (!Number.isFinite(n) || n <= 0) return;
+  const key = `${tenantId}:${hospitalId}:${fy}`;
+  if (n > Number(sequencesMap[key] || 0)) {
+    sequencesMap[key] = n;
   }
-  removeItem(key) {
-    this.map.delete(key);
+  const prefix = `GRV-${code}/${fy}/`;
+  for (const t of db.grievanceTickets || []) {
+    if (t.tenantId === tenantId && t.hospitalId === hospitalId && typeof t.ticketNumber === "string") {
+      const existingN = parseTicketSeqNumber(t.ticketNumber, prefix);
+      if (existingN > Number(sequencesMap[key] || 0)) sequencesMap[key] = existingN;
+    }
   }
-};
-var memoryFallback = new MemoryStorageAdapter();
-var activeAdapter = typeof window !== "undefined" && typeof window.localStorage !== "undefined" ? window.localStorage : memoryFallback;
+}
+function normalizeCategory(raw) {
+  const s = String(raw || "").trim();
+  return VALID_CATEGORIES.has(s) ? s : "Other";
+}
+function listPatientFeedbackTickets(db, tenantId, hospitalId, patientId) {
+  return (db.grievanceTickets || []).filter(
+    (t) => t.deletedAt === null && t.tenantId === tenantId && t.hospitalId === hospitalId && t.patientId === patientId
+  ).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+function createPatientFeedbackTicket(params) {
+  const { db, tenantId, hospitalId, patientId, sequencesMap } = params;
+  const patient = (db.patients || []).find(
+    (p) => p.id === patientId && p.tenantId === tenantId && p.hospitalId === hospitalId && p.deletedAt === null
+  );
+  if (!patient) {
+    return { ok: false, status: 404, code: "PATIENT_NOT_FOUND", message: "Patient record not found for this hospital." };
+  }
+  const subject = String(params.subject || "").trim();
+  const comments = String(params.comments || "").trim();
+  if (!subject || subject.length < 2) {
+    return { ok: false, status: 400, code: "VALIDATION_ERROR", message: "Feedback subject is required." };
+  }
+  if (!comments || comments.length < 2) {
+    return { ok: false, status: 400, code: "VALIDATION_ERROR", message: "Feedback comments are required." };
+  }
+  const rating = Math.min(5, Math.max(1, Math.round(Number(params.rating) || 5)));
+  if (!Array.isArray(db.grievanceTickets)) {
+    db.grievanceTickets = [];
+  }
+  const requestedId = String(params.id || "").trim();
+  const requestedNumber = String(params.ticketNumber || "").trim();
+  const existing = db.grievanceTickets.find(
+    (t) => t.deletedAt === null && t.tenantId === tenantId && t.hospitalId === hospitalId && t.patientId === patientId && (requestedId && t.id === requestedId || requestedNumber && t.ticketNumber === requestedNumber)
+  );
+  if (existing) {
+    return { ok: true, ticket: existing, deduplicated: true };
+  }
+  const ts = params.createdAt && !Number.isNaN(Date.parse(params.createdAt)) ? params.createdAt : (/* @__PURE__ */ new Date()).toISOString();
+  const ticketNumber = requestedNumber && /^GRV-[A-Z0-9]+\/\d{4}-\d{2}\/\d+$/.test(requestedNumber) ? requestedNumber : allocateNextGrievanceNumber(db, tenantId, hospitalId, sequencesMap, new Date(ts));
+  if (requestedNumber) {
+    bumpGrievanceSequenceFromTicketNumber(db, tenantId, hospitalId, ticketNumber, sequencesMap);
+  }
+  const owner = resolveHospitalOwnerForTicket(db, tenantId, hospitalId);
+  const slaHours = rating <= 2 ? 24 : 72;
+  const slaDeadlineAt = new Date(Date.parse(ts) + slaHours * 36e5).toISOString();
+  const ticket = {
+    id: requestedId || `grv-${crypto3.randomUUID()}`,
+    tenantId,
+    hospitalId,
+    branchId: patient.branchId,
+    ticketNumber,
+    patientId: patient.id,
+    complainantName: patient.fullName,
+    mobile: patient.mobile,
+    category: normalizeCategory(params.category),
+    severity: rating <= 2 ? "high" : rating === 3 ? "medium" : "low",
+    subject: subject.slice(0, 180),
+    description: comments.slice(0, 2e3),
+    ownerId: owner.ownerId,
+    ownerName: owner.ownerName,
+    status: "open",
+    slaHours,
+    slaDeadlineAt,
+    escalationLevel: 0,
+    patientAcknowledged: false,
+    patientRating: rating,
+    createdAt: ts,
+    createdBy: patient.id,
+    updatedAt: ts,
+    updatedBy: patient.id,
+    version: 1,
+    deletedAt: null
+  };
+  db.grievanceTickets.unshift(ticket);
+  return { ok: true, ticket, deduplicated: false };
+}
+
+// server/tenantProvision.ts
+import crypto4 from "node:crypto";
 
 // src/api/permissions.ts
 var PERMISSION_RESOURCES = [
@@ -3595,6 +3981,1935 @@ var ROLE_TEMPLATES = {
     ]
   }
 };
+
+// server/tenantProvision.ts
+var DEMO_TENANT_IDS = /* @__PURE__ */ new Set(["ten-arogya", "ten-surya"]);
+var GSTIN_REGEX = /^[0-9A-Z]{15}$/;
+var EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+function provisionTenantAtomic(deps, body) {
+  const { db, founderUserId, founderEmail, idempotencyMap, actorUserId } = deps;
+  const idempotencyKey = String(body.idempotencyKey || "").trim();
+  const organizationName = String(body.organizationName || "").trim();
+  const legalName = String(body.legalName || organizationName).trim();
+  const edition = body.edition === "starter" || body.edition === "enterprise" ? body.edition : "growth";
+  const subscriptionStatus = body.subscriptionStatus === "trial" || body.subscriptionStatus === "suspended" ? body.subscriptionStatus : "active";
+  const hospitalName = String(body.hospitalName || "").trim();
+  const hospitalCode = String(body.hospitalCode || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const registrationNumber = String(body.registrationNumber || "").trim();
+  const gstin = String(body.gstin || "").trim().toUpperCase();
+  const branchName = String(body.branchName || `${hospitalName} Main`).trim();
+  const branchCode = String(body.branchCode || hospitalCode).trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const city = String(body.city || "").trim();
+  const state = String(body.state || "").trim();
+  const pinCode = String(body.pinCode || "").trim();
+  const hospitalPhone = String(body.hospitalPhone || "").trim();
+  const hospitalEmail = String(body.hospitalEmail || "").trim().toLowerCase();
+  const ownerName = String(body.ownerName || "").trim();
+  const ownerEmail = String(body.ownerEmail || "").trim().toLowerCase();
+  const ownerUsername = String(body.ownerUsername || ownerEmail.split("@")[0] || "owner").trim().toLowerCase();
+  const ownerMobile = String(body.ownerMobile || "").trim();
+  const ownerPassword = String(body.ownerPassword || "");
+  const requirePasswordChange = body.requirePasswordChange !== false;
+  const isLinkingFounder = Boolean(founderEmail) && ownerEmail === founderEmail.trim().toLowerCase();
+  if (idempotencyKey && idempotencyMap[idempotencyKey]) {
+    const prev = idempotencyMap[idempotencyKey];
+    const tenant2 = (db.tenants || []).find((t) => t.id === prev.tenantId);
+    const hospital2 = (db.hospitals || []).find((h) => h.id === prev.hospitalId);
+    const branch2 = (db.branches || []).find((b) => b.id === prev.branchId);
+    const ownerUser2 = (db.users || []).find((u) => u.id === prev.ownerId);
+    if (tenant2 && hospital2 && branch2 && ownerUser2) {
+      return {
+        ok: true,
+        status: 200,
+        deduplicated: true,
+        tenant: tenant2,
+        hospital: hospital2,
+        branch: branch2,
+        owner: {
+          id: ownerUser2.id,
+          fullName: ownerUser2.fullName,
+          email: ownerUser2.email,
+          username: ownerUser2.username || ownerUser2.email,
+          requirePasswordChange: Boolean(ownerUser2.passwordResetRequired),
+          founderPasswordPreserved: ownerUser2.id === founderUserId
+        }
+      };
+    }
+  }
+  if (organizationName.length < 2) {
+    return { ok: false, status: 400, code: "VALIDATION_ERROR", message: "Organisation name is required." };
+  }
+  if (hospitalName.length < 2) {
+    return { ok: false, status: 400, code: "VALIDATION_ERROR", message: "Hospital name is required." };
+  }
+  if (hospitalCode.length < 2 || hospitalCode.length > 8) {
+    return { ok: false, status: 400, code: "VALIDATION_ERROR", message: "Hospital code must be 2\u20138 alphanumeric characters." };
+  }
+  if (registrationNumber.length < 3) {
+    return { ok: false, status: 400, code: "VALIDATION_ERROR", message: "Hospital registration number is required." };
+  }
+  if (!GSTIN_REGEX.test(gstin)) {
+    return { ok: false, status: 400, code: "VALIDATION_ERROR", message: "Valid 15-character GSTIN is required." };
+  }
+  if (!EMAIL_REGEX.test(ownerEmail)) {
+    return { ok: false, status: 400, code: "VALIDATION_ERROR", message: "Valid owner email is required." };
+  }
+  if (!ownerName || ownerName.length < 2) {
+    return { ok: false, status: 400, code: "VALIDATION_ERROR", message: "Owner name is required." };
+  }
+  if (!isLinkingFounder && ownerPassword.length < 8) {
+    return { ok: false, status: 400, code: "VALIDATION_ERROR", message: "Owner password must be at least 8 characters." };
+  }
+  const existingOwnerUser = (db.users || []).find(
+    (u) => u.deletedAt === null && u.email.trim().toLowerCase() === ownerEmail
+  );
+  if (existingOwnerUser && existingOwnerUser.id !== founderUserId && (existingOwnerUser.isDemoAccount || DEMO_TENANT_IDS.has(existingOwnerUser.tenantId))) {
+    return {
+      ok: false,
+      status: 409,
+      code: "OWNER_IS_DEMO",
+      message: `Email "${ownerEmail}" belongs to a demo account and cannot own a real hospital tenant.`
+    };
+  }
+  const dupOrg = (db.tenants || []).some(
+    (t) => t.deletedAt === null && t.name.trim().toLowerCase() === organizationName.toLowerCase()
+  );
+  if (dupOrg) {
+    return { ok: false, status: 409, code: "DUPLICATE_TENANT", message: `Organisation "${organizationName}" already exists.` };
+  }
+  const dupCode = (db.hospitals || []).some(
+    (h) => h.deletedAt === null && h.code.trim().toUpperCase() === hospitalCode
+  );
+  if (dupCode) {
+    return { ok: false, status: 409, code: "DUPLICATE_HOSPITAL_CODE", message: `Hospital code "${hospitalCode}" is already registered.` };
+  }
+  const dupReg = (db.hospitals || []).some(
+    (h) => h.deletedAt === null && h.registrationNumber.trim().toLowerCase() === registrationNumber.toLowerCase()
+  );
+  if (dupReg) {
+    return { ok: false, status: 409, code: "DUPLICATE_REG", message: `Registration number "${registrationNumber}" is already registered.` };
+  }
+  const ts = (/* @__PURE__ */ new Date()).toISOString();
+  const shortId = crypto4.randomUUID().slice(0, 8);
+  const tenantId = `ten-${hospitalCode.toLowerCase()}-${shortId}`;
+  const hospitalId = `hosp-${hospitalCode.toLowerCase()}-${shortId}`;
+  const branchId = `br-${branchCode.toLowerCase()}-${shortId}`;
+  const rawModules = body.modules && typeof body.modules === "object" ? body.modules : {};
+  const modules = {
+    opd: rawModules.opd !== false,
+    emr: rawModules.emr !== false,
+    lab: rawModules.lab !== false,
+    pharmacy: rawModules.pharmacy !== false,
+    store: Boolean(rawModules.store),
+    billing: rawModules.billing !== false,
+    insurance: rawModules.insurance !== false,
+    ipd: rawModules.ipd !== false,
+    er_icu_ot: Boolean(rawModules.er_icu_ot),
+    support: Boolean(rawModules.support),
+    portal: rawModules.portal !== false,
+    ai_assistant: Boolean(rawModules.ai_assistant)
+  };
+  const tenant = {
+    id: tenantId,
+    tenantId,
+    name: organizationName,
+    legalName,
+    edition,
+    subscriptionStatus,
+    primaryContactName: ownerName,
+    primaryContactEmail: ownerEmail,
+    primaryContactMobile: ownerMobile || hospitalPhone,
+    modules,
+    createdAt: ts,
+    createdBy: actorUserId,
+    updatedAt: ts,
+    updatedBy: actorUserId,
+    version: 1,
+    deletedAt: null
+  };
+  const hospital = {
+    id: hospitalId,
+    tenantId,
+    name: hospitalName,
+    code: hospitalCode,
+    registrationNumber,
+    gstin,
+    phone: hospitalPhone,
+    email: hospitalEmail || ownerEmail,
+    address: {
+      line1: branchName,
+      city,
+      state,
+      pinCode
+    },
+    letterhead: {
+      headerTitle: hospitalName,
+      headerSubtitle: legalName,
+      registrationLine: `Reg. No: ${registrationNumber} | GSTIN: ${gstin} | Helpline: ${hospitalPhone}`,
+      footerLine: `${branchName}, ${city}, ${state} ${pinCode}`,
+      primaryColor: "#020B2D"
+    },
+    createdAt: ts,
+    createdBy: actorUserId,
+    updatedAt: ts,
+    updatedBy: actorUserId,
+    version: 1,
+    deletedAt: null
+  };
+  const branch = {
+    id: branchId,
+    tenantId,
+    hospitalId,
+    name: branchName,
+    code: branchCode,
+    phone: hospitalPhone,
+    email: hospitalEmail || ownerEmail,
+    address: {
+      line1: branchName,
+      city,
+      state,
+      pinCode
+    },
+    isMain: true,
+    isActive: true,
+    createdAt: ts,
+    createdBy: actorUserId,
+    updatedAt: ts,
+    updatedBy: actorUserId,
+    version: 1,
+    deletedAt: null
+  };
+  const newRoles = Object.values(ROLE_TEMPLATES).filter((tpl) => tpl.code !== "super_admin").map((tpl) => ({
+    id: `role-${hospitalCode.toLowerCase()}-${tpl.code}-${shortId}`,
+    tenantId,
+    code: tpl.code,
+    name: tpl.name,
+    description: tpl.description,
+    isSystem: true,
+    permissions: [...tpl.permissions],
+    createdAt: ts,
+    createdBy: actorUserId,
+    updatedAt: ts,
+    updatedBy: actorUserId,
+    version: 1,
+    deletedAt: null
+  }));
+  const ownerRole = newRoles.find((r) => r.code === "hospital_owner");
+  let ownerUser;
+  let founderPasswordPreserved = false;
+  if (isLinkingFounder) {
+    const existingFounder = (db.users || []).find(
+      (u) => u.id === founderUserId || u.email.trim().toLowerCase() === founderEmail.trim().toLowerCase()
+    );
+    if (!existingFounder) {
+      return { ok: false, status: 400, code: "FOUNDER_MISSING", message: "Founder account not found on server." };
+    }
+    ownerUser = existingFounder;
+    founderPasswordPreserved = true;
+  } else if (existingOwnerUser) {
+    ownerUser = existingOwnerUser;
+    const { salt, hash } = deps.hashPasswordScrypt(ownerPassword);
+    deps.saveUserCredentials(ownerUser.id, ownerEmail, salt, hash, ts);
+    ownerUser.passwordDemo = "__SERVER_MANAGED__";
+    ownerUser.passwordResetRequired = requirePasswordChange;
+    ownerUser.updatedAt = ts;
+    ownerUser.version = (ownerUser.version || 1) + 1;
+  } else {
+    const ownerUserId = `usr-owner-${hospitalCode.toLowerCase()}-${shortId}`;
+    ownerUser = {
+      id: ownerUserId,
+      tenantId,
+      fullName: ownerName,
+      email: ownerEmail,
+      username: ownerUsername,
+      mobile: ownerMobile || hospitalPhone,
+      designation: "Hospital Owner",
+      passwordDemo: "__SERVER_MANAGED__",
+      isSuperAdmin: false,
+      isDemoAccount: false,
+      isActive: true,
+      passwordResetRequired: requirePasswordChange,
+      createdAt: ts,
+      createdBy: actorUserId,
+      updatedAt: ts,
+      updatedBy: actorUserId,
+      version: 1,
+      deletedAt: null
+    };
+    const { salt, hash } = deps.hashPasswordScrypt(ownerPassword);
+    deps.saveUserCredentials(ownerUser.id, ownerEmail, salt, hash, ts);
+    db.users.push(ownerUser);
+  }
+  const membership = {
+    id: `mem-${hospitalCode.toLowerCase()}-${shortId}`,
+    tenantId,
+    userId: ownerUser.id,
+    hospitalId,
+    branchId,
+    allowedBranchIds: [branchId],
+    roleIds: [ownerRole.id],
+    status: "active",
+    isActive: true,
+    createdAt: ts,
+    createdBy: actorUserId,
+    updatedAt: ts,
+    updatedBy: actorUserId,
+    version: 1,
+    deletedAt: null
+  };
+  db.tenants.push(tenant);
+  db.hospitals.push(hospital);
+  db.branches.push(branch);
+  db.roles.push(...newRoles);
+  db.memberships.push(membership);
+  if (idempotencyKey) {
+    idempotencyMap[idempotencyKey] = {
+      tenantId,
+      hospitalId,
+      branchId,
+      ownerId: ownerUser.id,
+      createdAt: ts
+    };
+  }
+  return {
+    ok: true,
+    status: 201,
+    deduplicated: false,
+    tenant,
+    hospital,
+    branch,
+    owner: {
+      id: ownerUser.id,
+      fullName: ownerUser.fullName,
+      email: ownerUser.email,
+      username: ownerUser.username || ownerUsername,
+      requirePasswordChange: founderPasswordPreserved ? false : requirePasswordChange,
+      founderPasswordPreserved
+    }
+  };
+}
+
+// server/patientAiAssistant.ts
+import { GoogleGenAI as GoogleGenAI2 } from "@google/genai";
+var EMERGENCY_PATTERN = /\b(chest pain|heart attack|stroke|can't breathe|cannot breathe|difficulty breathing|severe bleeding|unconscious|suicid|seizure|emergency|collapse|paralysis)\b|છાતીમાં દુખાવો|શ્વાસ લેવામાં તકલીફ|અત્યંત રક્તસ્ત્રાવ|ઈમરજન્સી|सीने में दर्द|सांस लेने में तकलीफ|बेहोश|आपातकाल/i;
+var MEDICAL_ADVICE_PATTERN = /\b(diagnos|prescrib|dosage|dose|medicine for|tablet for|cure|treat my|what disease|do i have|interpret my report|cancer|infection)\b|દવા લખો|ડોઝ|રોગ નિદાન|દવા આપો|दवा लिखें|खुराक|क्या बीमारी|निदान/i;
+function buildPatientSafeSummary(db, tenantId, hospitalId, patientId) {
+  const hosp = (db.hospitals || []).find((h) => h.id === hospitalId && h.tenantId === tenantId);
+  const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  const ownApts = (db.appointments || []).filter(
+    (a) => a.deletedAt === null && a.tenantId === tenantId && a.hospitalId === hospitalId && a.patientId === patientId && a.status !== "cancelled"
+  ).sort((a, b) => a.appointmentDate.localeCompare(b.appointmentDate));
+  const upcoming = ownApts.filter((a) => a.appointmentDate >= today && a.status !== "completed");
+  const next = upcoming[0];
+  const releasedLabs = (db.labReportVersions || []).filter(
+    (r) => r.deletedAt === null && r.tenantId === tenantId && r.hospitalId === hospitalId && r.patientId === patientId && r.status === "released"
+  );
+  const signedRx = (db.prescriptions || []).filter(
+    (rx) => rx.deletedAt === null && rx.tenantId === tenantId && rx.hospitalId === hospitalId && rx.patientId === patientId && rx.status === "signed"
+  );
+  const ownBills = (db.billingDocuments || []).filter(
+    (b) => b.deletedAt === null && b.tenantId === tenantId && b.hospitalId === hospitalId && b.patientId === patientId && b.status !== "cancelled_by_credit_note"
+  );
+  const duePaise = ownBills.reduce((sum, b) => sum + Math.max(0, (b.netPayablePaise || 0) - (b.paidPaise || 0)), 0);
+  const addrParts = [hosp?.address?.line1, hosp?.address?.city, hosp?.address?.state, hosp?.address?.pinCode].filter(Boolean).join(", ");
+  return {
+    hospitalName: hosp?.name || "Your Hospital",
+    hospitalPhone: hosp?.phone || "",
+    hospitalEmail: hosp?.email || "",
+    hospitalAddress: addrParts,
+    upcomingAppointmentsCount: upcoming.length,
+    nextAppointmentDate: next ? `${next.appointmentDate} ${next.slotTime || ""}`.trim() : void 0,
+    nextAppointmentDoctor: next?.doctorName,
+    nextAppointmentType: next?.visitType,
+    releasedLabReportsCount: releasedLabs.length,
+    signedPrescriptionsCount: signedRx.length,
+    invoicesCount: ownBills.length,
+    pendingInvoiceBalanceINR: Math.round(duePaise / 100)
+  };
+}
+function buildPatientDemoReply(message, lang, summary) {
+  const q = message.toLowerCase();
+  const headerByLang = {
+    en: "[DEMO MODE \xB7 Patient Portal Assistance \u2014 Not generated by live Gemini AI.]",
+    hi: "[DEMO MODE \xB7 \u0930\u094B\u0917\u0940 \u092A\u094B\u0930\u094D\u091F\u0932 \u0938\u0939\u093E\u092F\u0924\u093E \u2014 \u092F\u0939 \u0932\u093E\u0907\u0935 Gemini AI \u0909\u0924\u094D\u0924\u0930 \u0928\u0939\u0940\u0902 \u0939\u0948\u0964]",
+    gu: "[DEMO MODE \xB7 \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0 \u0AAA\u0ACB\u0AB0\u0ACD\u0A9F\u0AB2 \u0AB8\u0AB9\u0ABE\u0AAF \u2014 \u0A86 \u0AB2\u0ABE\u0A87\u0AB5 Gemini AI \u0A9C\u0AB5\u0ABE\u0AAC \u0AA8\u0AA5\u0AC0.]"
+  };
+  const header = headerByLang[lang];
+  if (EMERGENCY_PATTERN.test(message)) {
+    const body = lang === "gu" ? `\u0A86 \u0A95\u0A9F\u0ACB\u0A95\u0A9F\u0AC0 (Emergency) \u0A9C\u0AC7\u0AB5\u0AC0 \u0AB8\u0ACD\u0AA5\u0ABF\u0AA4\u0ABF \u0AB9\u0ACB\u0A88 \u0AB6\u0A95\u0AC7 \u0A9B\u0AC7. \u0A95\u0AC3\u0AAA\u0ABE \u0A95\u0AB0\u0AC0\u0AA8\u0AC7 AI \u0AAA\u0AB0 \u0A86\u0AA7\u0ABE\u0AB0 \u0AB0\u0ABE\u0A96\u0ACD\u0AAF\u0ABE \u0AB5\u0ABF\u0AA8\u0ABE \u0AA4\u0AB0\u0AA4 \u0A9C \u0AA8\u0A9C\u0AC0\u0A95\u0AA8\u0AC0 \u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2\u0AA8\u0ABE Emergency \u0AB5\u0ABF\u0AAD\u0ABE\u0A97\u0AA8\u0ACB \u0AB8\u0A82\u0AAA\u0AB0\u0ACD\u0A95 \u0A95\u0AB0\u0ACB \u0A85\u0AA5\u0AB5\u0ABE 108 \u0AAA\u0AB0 \u0A95\u0AC9\u0AB2 \u0A95\u0AB0\u0ACB.
+${summary.hospitalName} \u0AB9\u0AC7\u0AB2\u0ACD\u0AAA\u0AB2\u0ABE\u0A87\u0AA8: ${summary.hospitalPhone || "\u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2 \u0AB0\u0ABF\u0AB8\u0AC7\u0AAA\u0ACD\u0AB6\u0AA8\u0AA8\u0ACB \u0AB8\u0A82\u0AAA\u0AB0\u0ACD\u0A95 \u0A95\u0AB0\u0ACB"}` : lang === "hi" ? `\u092F\u0939 \u090F\u0915 \u0906\u092A\u093E\u0924\u0915\u093E\u0932\u0940\u0928 \u0938\u094D\u0925\u093F\u0924\u093F \u0939\u094B \u0938\u0915\u0924\u0940 \u0939\u0948\u0964 \u0915\u0943\u092A\u092F\u093E AI \u092A\u0930 \u0928\u093F\u0930\u094D\u092D\u0930 \u0928 \u0930\u0939\u0947\u0902 \u0914\u0930 \u0924\u0941\u0930\u0902\u0924 \u0928\u093F\u0915\u091F\u0924\u092E \u0905\u0938\u094D\u092A\u0924\u093E\u0932 \u0915\u0947 \u0907\u092E\u0930\u091C\u0947\u0902\u0938\u0940 \u0935\u093F\u092D\u093E\u0917 \u092E\u0947\u0902 \u091C\u093E\u090F\u0902 \u092F\u093E 108 \u092A\u0930 \u0915\u0949\u0932 \u0915\u0930\u0947\u0902\u0964
+${summary.hospitalName} \u0939\u0947\u0932\u094D\u092A\u0932\u093E\u0907\u0928: ${summary.hospitalPhone || "\u0905\u0938\u094D\u092A\u0924\u093E\u0932 \u0930\u093F\u0938\u0947\u092A\u094D\u0936\u0928 \u0938\u0947 \u0938\u0902\u092A\u0930\u094D\u0915 \u0915\u0930\u0947\u0902"}` : `This may be a medical emergency. Do NOT rely on AI \u2014 seek immediate emergency care or call 108 right away.
+${summary.hospitalName} helpline: ${summary.hospitalPhone || "Contact hospital reception immediately."}`;
+    return { reply: body, responseKind: "emergency_redirect" };
+  }
+  if (/lab|report|pdf|download|test|રિપોર્ટ|લેબ|ડાઉનલોડ|लैब|रिपोर्ट|डाउनलोड/i.test(q)) {
+    const text2 = lang === "gu" ? [
+      header,
+      "\u0AA4\u0AAE\u0ABE\u0AB0\u0ACB \u0A9A\u0A95\u0ABE\u0AB8\u0ABE\u0AAF\u0AC7\u0AB2 (RELEASED) \u0AB2\u0AC7\u0AAC \u0AB0\u0ABF\u0AAA\u0ACB\u0AB0\u0ACD\u0A9F \u0AA1\u0ABE\u0A89\u0AA8\u0AB2\u0ACB\u0AA1 \u0A95\u0AB0\u0AB5\u0ABE \u0AAE\u0ABE\u0A9F\u0AC7:",
+      '1. Patient Portal \u2192 "Records & Rx" \u2192 "Lab" \u0AB5\u0ABF\u0AAD\u0ABE\u0A97 \u0A96\u0ACB\u0AB2\u0ACB.',
+      "2. \u0AB9\u0ABE\u0AB2\u0AAE\u0ABE\u0A82 \u0AA4\u0AAE\u0ABE\u0AB0\u0ABE \u0A96\u0ABE\u0AA4\u0ABE\u0AAE\u0ABE\u0A82 " + summary.releasedLabReportsCount + " RELEASED \u0AB2\u0AC7\u0AAC \u0AB0\u0ABF\u0AAA\u0ACB\u0AB0\u0ACD\u0A9F \u0A89\u0AAA\u0AB2\u0AAC\u0ACD\u0AA7 \u0A9B\u0AC7.",
+      "3. \u0AB0\u0ABF\u0AAA\u0ACB\u0AB0\u0ACD\u0A9F\u0AA8\u0AC0 \u0AAC\u0ABE\u0A9C\u0AC1\u0AAE\u0ABE\u0A82 Print / Download PDF \u0AAC\u0A9F\u0AA8 \u0AAA\u0AB0 \u0A95\u0ACD\u0AB2\u0ABF\u0A95 \u0A95\u0AB0\u0ACB.",
+      "\u0AA8\u0ACB\u0A82\u0AA7: \u0A85\u0AB9\u0AC0\u0A82 \u0AAE\u0ABE\u0AA4\u0ACD\u0AB0 \u0AAA\u0AC7\u0AA5\u0ACB\u0AB2\u0ACB\u0A9C\u0ABF\u0AB8\u0ACD\u0A9F \u0AA6\u0ACD\u0AB5\u0ABE\u0AB0\u0ABE RELEASED \u0AA5\u0AAF\u0AC7\u0AB2\u0ABE \u0AA4\u0AAE\u0ABE\u0AB0\u0ABE \u0A9C \u0AB0\u0ABF\u0AAA\u0ACB\u0AB0\u0ACD\u0A9F \u0AA6\u0AC7\u0A96\u0ABE\u0AB6\u0AC7. \u0A95\u0ACB\u0A88 \u0AB0\u0ABF\u0AAA\u0ACB\u0AB0\u0ACD\u0A9F \u0AAC\u0ABE\u0A95\u0AC0 \u0AB9\u0ACB\u0AAF \u0AA4\u0ACB " + (summary.hospitalPhone || "\u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2 \u0AB2\u0AC7\u0AAC") + " \u0AA8\u0ACB \u0AB8\u0A82\u0AAA\u0AB0\u0ACD\u0A95 \u0A95\u0AB0\u0ACB."
+    ].join("\n") : lang === "hi" ? [
+      header,
+      "\u0905\u092A\u0928\u0940 RELEASED \u0932\u0948\u092C \u0930\u093F\u092A\u094B\u0930\u094D\u091F \u0921\u093E\u0909\u0928\u0932\u094B\u0921 \u0915\u0930\u0928\u0947 \u0915\u0947 \u0932\u093F\u090F:",
+      '1. Patient Portal \u2192 "Records & Rx" \u2192 "Lab" \u0905\u0928\u0941\u092D\u093E\u0917 \u0916\u094B\u0932\u0947\u0902\u0964',
+      "2. \u0935\u0930\u094D\u0924\u092E\u093E\u0928 \u092E\u0947\u0902 \u0906\u092A\u0915\u0947 \u0916\u093E\u0924\u0947 \u092E\u0947\u0902 " + summary.releasedLabReportsCount + " RELEASED \u0932\u0948\u092C \u0930\u093F\u092A\u094B\u0930\u094D\u091F \u0909\u092A\u0932\u092C\u094D\u0927 \u0939\u0948\u0902\u0964",
+      "3. \u0930\u093F\u092A\u094B\u0930\u094D\u091F \u0915\u0947 \u0938\u093E\u0925 \u0926\u093F\u090F \u0917\u090F Print / Download PDF \u0935\u093F\u0915\u0932\u094D\u092A \u092A\u0930 \u0915\u094D\u0932\u093F\u0915 \u0915\u0930\u0947\u0902\u0964",
+      "\u0928\u094B\u091F: \u0915\u0947\u0935\u0932 \u092A\u0948\u0925\u094B\u0932\u0949\u091C\u093F\u0938\u094D\u091F \u0926\u094D\u0935\u093E\u0930\u093E RELEASED \u0906\u092A\u0915\u0940 \u0905\u092A\u0928\u0940 \u0930\u093F\u092A\u094B\u0930\u094D\u091F \u0939\u0940 \u0926\u093F\u0916\u093E\u0908 \u091C\u093E\u0924\u0940 \u0939\u0948\u0902\u0964"
+    ].join("\n") : [
+      header,
+      "To view and download your released lab reports:",
+      '1. Open Patient Portal \u2192 "Records & Rx" \u2192 "Lab".',
+      `2. You currently have ${summary.releasedLabReportsCount} RELEASED lab report(s) available in your account.`,
+      "3. Click the Print / Download PDF button next to the released report.",
+      "Note: Only your own pathologist-RELEASED reports appear here. Unreleased reports remain hidden until finalized."
+    ].join("\n");
+    return { reply: text2, responseKind: "patient_guidance" };
+  }
+  if (/tele|video|meet|google meet|call|join|વિડિયો|ટેલિ|ગૂગલ|मीट|वीडियो|टेली/i.test(q)) {
+    const text2 = lang === "gu" ? [
+      header,
+      "\u0A9F\u0AC7\u0AB2\u0ABF\u0AAE\u0AC7\u0AA1\u0ABF\u0AB8\u0ABF\u0AA8 (\u0AB5\u0ABF\u0AA1\u0ABF\u0AAF\u0ACB \u0A95\u0AA8\u0ACD\u0AB8\u0AB2\u0ACD\u0A9F\u0AC7\u0AB6\u0AA8) \u0AAE\u0ABE\u0A82 \u0A9C\u0ACB\u0AA1\u0ABE\u0AB5\u0ABE \u0AAE\u0ABE\u0A9F\u0AC7:",
+      '1. Patient Portal \u2192 "Telemedicine" \u0A85\u0AA5\u0AB5\u0ABE "Appointments" \u0AB5\u0ABF\u0AAD\u0ABE\u0A97 \u0A96\u0ACB\u0AB2\u0ACB.',
+      '2. \u0AA4\u0AAE\u0ABE\u0AB0\u0AC0 \u0AAC\u0AC1\u0A95 \u0AA5\u0AAF\u0AC7\u0AB2 \u0AB5\u0ABF\u0AA1\u0ABF\u0AAF\u0ACB \u0A8F\u0AAA\u0ACB\u0A87\u0AA8\u0ACD\u0A9F\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F \u0AAA\u0AB8\u0A82\u0AA6 \u0A95\u0AB0\u0AC0 "Join Call" \u0AAA\u0AB0 \u0A95\u0ACD\u0AB2\u0ABF\u0A95 \u0A95\u0AB0\u0ACB.',
+      "3. \u0AA6\u0AB0\u0AC7\u0A95 \u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0 \u0AAE\u0ABE\u0A9F\u0AC7 \u0AB8\u0AC1\u0AB0\u0A95\u0ACD\u0AB7\u0ABF\u0AA4 \u0AB5\u0ACD\u0AAF\u0A95\u0ACD\u0AA4\u0ABF\u0A97\u0AA4 \u0AAE\u0AC0\u0A9F\u0ABF\u0A82\u0A97 \u0AB2\u0ABF\u0A82\u0A95 \u0AAC\u0AC1\u0A95\u0ABF\u0A82\u0A97 \u0AAA\u0A9B\u0AC0 \u0A9C \u0A89\u0AAA\u0AB2\u0AAC\u0ACD\u0AA7 \u0AA5\u0ABE\u0AAF \u0A9B\u0AC7."
+    ].join("\n") : lang === "hi" ? [
+      header,
+      "\u091F\u0947\u0932\u0940\u092E\u0947\u0921\u093F\u0938\u093F\u0928 (\u0935\u0940\u0921\u093F\u092F\u094B \u092A\u0930\u093E\u092E\u0930\u094D\u0936) \u092E\u0947\u0902 \u091C\u0941\u0921\u093C\u0928\u0947 \u0915\u0947 \u0932\u093F\u090F:",
+      '1. Patient Portal \u2192 "Telemedicine" \u092F\u093E "Appointments" \u0916\u094B\u0932\u0947\u0902\u0964',
+      '2. \u0905\u092A\u0928\u0940 \u092C\u0941\u0915 \u0915\u0940 \u0917\u0908 \u0935\u0940\u0921\u093F\u092F\u094B \u0905\u092A\u0949\u0907\u0902\u091F\u092E\u0947\u0902\u091F \u091A\u0941\u0928\u0947\u0902 \u0914\u0930 "Join Call" \u092A\u0930 \u0915\u094D\u0932\u093F\u0915 \u0915\u0930\u0947\u0902\u0964',
+      "3. \u092A\u094D\u0930\u0924\u094D\u092F\u0947\u0915 \u0921\u0949\u0915\u094D\u091F\u0930 \u0915\u093E \u0938\u0941\u0930\u0915\u094D\u0937\u093F\u0924 \u092E\u0940\u091F\u093F\u0902\u0917 \u0932\u093F\u0902\u0915 \u092C\u0941\u0915\u093F\u0902\u0917 \u0915\u0947 \u092C\u093E\u0926 \u0939\u0940 \u0909\u092A\u0932\u092C\u094D\u0927 \u0939\u094B\u0924\u093E \u0939\u0948\u0964"
+    ].join("\n") : [
+      header,
+      "To join your scheduled video teleconsultation:",
+      '1. Open Patient Portal \u2192 "Telemedicine" or "Appointments".',
+      '2. Select your confirmed video consultation and click "Join Call" at the scheduled time.',
+      "3. Each doctor\u2019s private meeting link is only unlocked after your booking is confirmed."
+    ].join("\n");
+    return { reply: text2, responseKind: "patient_guidance" };
+  }
+  if (/appoint|book|slot|doctor|visit|schedule|એપોઇન્ટમેન્ટ|ડૉક્ટર|બુક|अपॉइंटमेंट|डॉक्टर|बुक/i.test(q)) {
+    const nextLine = summary.nextAppointmentDate ? lang === "gu" ? `\u2022 \u0AA4\u0AAE\u0ABE\u0AB0\u0AC0 \u0A86\u0A97\u0ABE\u0AAE\u0AC0 \u0A8F\u0AAA\u0ACB\u0A87\u0AA8\u0ACD\u0A9F\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F: ${summary.nextAppointmentDate} (${summary.nextAppointmentDoctor || "Doctor"})` : lang === "hi" ? `\u2022 \u0906\u092A\u0915\u0940 \u0905\u0917\u0932\u0940 \u0905\u092A\u0949\u0907\u0902\u091F\u092E\u0947\u0902\u091F: ${summary.nextAppointmentDate} (${summary.nextAppointmentDoctor || "Doctor"})` : `\u2022 Your next appointment: ${summary.nextAppointmentDate} (${summary.nextAppointmentDoctor || "Doctor"})` : lang === "gu" ? "\u2022 \u0AB9\u0ABE\u0AB2\u0AAE\u0ABE\u0A82 \u0AA4\u0AAE\u0ABE\u0AB0\u0AC0 \u0A95\u0ACB\u0A88 \u0A86\u0A97\u0ABE\u0AAE\u0AC0 \u0A8F\u0AAA\u0ACB\u0A87\u0AA8\u0ACD\u0A9F\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F \u0AA8\u0AA5\u0AC0." : lang === "hi" ? "\u2022 \u0935\u0930\u094D\u0924\u092E\u093E\u0928 \u092E\u0947\u0902 \u0906\u092A\u0915\u0940 \u0915\u094B\u0908 \u0906\u0917\u093E\u092E\u0940 \u0905\u092A\u0949\u0907\u0902\u091F\u092E\u0947\u0902\u091F \u0928\u0939\u0940\u0902 \u0939\u0948\u0964" : "\u2022 You have no upcoming appointments currently scheduled.";
+    const text2 = lang === "gu" ? [
+      header,
+      `\u0A8F\u0AAA\u0ACB\u0A87\u0AA8\u0ACD\u0A9F\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F \u0AAC\u0AC1\u0A95\u0ABF\u0A82\u0A97 \u0A85\u0AA8\u0AC7 \u0AB8\u0ACD\u0AA5\u0ABF\u0AA4\u0ABF (${summary.hospitalName}):`,
+      nextLine,
+      '\u2022 \u0AA8\u0AB5\u0AC0 \u0A8F\u0AAA\u0ACB\u0A87\u0AA8\u0ACD\u0A9F\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F \u0AAE\u0ABE\u0A9F\u0AC7 Patient Portal \u2192 "Appointments" \u0A85\u0AA5\u0AB5\u0ABE "Telemedicine" \u0AB5\u0ABF\u0AAD\u0ABE\u0A97 \u0A96\u0ACB\u0AB2\u0ACB.',
+      "\u2022 \u0AA4\u0AAE\u0ABE\u0AB0\u0ABE \u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2\u0AA8\u0ABE \u0AB8\u0A95\u0ACD\u0AB0\u0ABF\u0AAF \u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0 \u0A85\u0AA8\u0AC7 \u0A89\u0AAA\u0AB2\u0AAC\u0ACD\u0AA7 \u0AB8\u0ACD\u0AB2\u0ACB\u0A9F \u0AAA\u0AB8\u0A82\u0AA6 \u0A95\u0AB0\u0AC0 \u0AAC\u0AC1\u0A95\u0ABF\u0A82\u0A97 \u0A95\u0AB0\u0ACB."
+    ].join("\n") : lang === "hi" ? [
+      header,
+      `\u0905\u092A\u0949\u0907\u0902\u091F\u092E\u0947\u0902\u091F \u092C\u0941\u0915\u093F\u0902\u0917 \u0914\u0930 \u0938\u094D\u0925\u093F\u0924\u093F (${summary.hospitalName}):`,
+      nextLine,
+      '\u2022 \u0928\u0908 \u0905\u092A\u0949\u0907\u0902\u091F\u092E\u0947\u0902\u091F \u0915\u0947 \u0932\u093F\u090F Patient Portal \u2192 "Appointments" \u092F\u093E "Telemedicine" \u0916\u094B\u0932\u0947\u0902\u0964',
+      "\u2022 \u0905\u092A\u0928\u0947 \u0905\u0938\u094D\u092A\u0924\u093E\u0932 \u0915\u0947 \u0909\u092A\u0932\u092C\u094D\u0927 \u0921\u0949\u0915\u094D\u091F\u0930 \u0914\u0930 \u0938\u092E\u092F \u0938\u094D\u0932\u0949\u091F \u091A\u0941\u0928\u0947\u0902\u0964"
+    ].join("\n") : [
+      header,
+      `Appointments & Booking (${summary.hospitalName}):`,
+      nextLine,
+      '\u2022 To book a visit, open Patient Portal \u2192 "Appointments" or "Telemedicine" and choose an available doctor and time slot.',
+      `\u2022 Upcoming appointments in your account: ${summary.upcomingAppointmentsCount}.`
+    ].join("\n");
+    return { reply: text2, responseKind: "patient_guidance" };
+  }
+  if (/prescription|rx|medicine|medication|પ્રિસ્ક્રિપ્શન|દવા|प्रिस्क्रिप्शन|दवाई/i.test(q) && !MEDICAL_ADVICE_PATTERN.test(q)) {
+    const text2 = lang === "gu" ? [
+      header,
+      `\u0AA4\u0AAE\u0ABE\u0AB0\u0ABE \u0AAA\u0ACD\u0AB0\u0ABF\u0AB8\u0ACD\u0A95\u0ACD\u0AB0\u0ABF\u0AAA\u0ACD\u0AB6\u0AA8 (${summary.signedPrescriptionsCount} Signed Rx):`,
+      '\u2022 Patient Portal \u2192 "Records & Rx" \u0AB5\u0ABF\u0AAD\u0ABE\u0A97 \u0A96\u0ACB\u0AB2\u0AC0\u0AA8\u0AC7 \u0AA4\u0AAE\u0ABE\u0AB0\u0ABE \u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0 \u0AA6\u0ACD\u0AB5\u0ABE\u0AB0\u0ABE \u0AB8\u0ABE\u0A87\u0AA8 \u0A95\u0AB0\u0AC7\u0AB2\u0ABE \u0AAA\u0ACD\u0AB0\u0ABF\u0AB8\u0ACD\u0A95\u0ACD\u0AB0\u0ABF\u0AAA\u0ACD\u0AB6\u0AA8 \u0A9C\u0AC1\u0A93.',
+      "\u2022 \u0AA6\u0AB5\u0ABE\u0AA8\u0AC0 \u0AAE\u0ABE\u0AA4\u0ACD\u0AB0\u0ABE \u0A85\u0AA5\u0AB5\u0ABE \u0AAB\u0AC7\u0AB0\u0AAB\u0ABE\u0AB0 \u0AAE\u0ABE\u0A9F\u0AC7 \u0AB9\u0A82\u0AAE\u0AC7\u0AB6\u0ABE \u0AA4\u0AAE\u0ABE\u0AB0\u0ABE \u0AB8\u0ABE\u0AB0\u0AB5\u0ABE\u0AB0 \u0A95\u0AB0\u0AA8\u0ABE\u0AB0 \u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0\u0AA8\u0AC0 \u0AB8\u0AB2\u0ABE\u0AB9 \u0AB2\u0ACB."
+    ].join("\n") : lang === "hi" ? [
+      header,
+      `\u0906\u092A\u0915\u0947 \u092A\u094D\u0930\u093F\u0938\u094D\u0915\u094D\u0930\u093F\u092A\u094D\u0936\u0928 (${summary.signedPrescriptionsCount} Signed Rx):`,
+      '\u2022 Patient Portal \u2192 "Records & Rx" \u092E\u0947\u0902 \u0905\u092A\u0928\u0947 \u0921\u0949\u0915\u094D\u091F\u0930 \u0926\u094D\u0935\u093E\u0930\u093E \u0938\u093E\u0907\u0928 \u0915\u093F\u090F \u0917\u090F \u092A\u094D\u0930\u093F\u0938\u094D\u0915\u094D\u0930\u093F\u092A\u094D\u0936\u0928 \u0926\u0947\u0916\u0947\u0902\u0964',
+      "\u2022 \u0926\u0935\u093E \u0915\u0940 \u0916\u0941\u0930\u093E\u0915 \u092F\u093E \u092C\u0926\u0932\u093E\u0935 \u0915\u0947 \u0932\u093F\u090F \u0939\u092E\u0947\u0936\u093E \u0905\u092A\u0928\u0947 \u0921\u0949\u0915\u094D\u091F\u0930 \u0938\u0947 \u092A\u0930\u093E\u092E\u0930\u094D\u0936 \u0932\u0947\u0902\u0964"
+    ].join("\n") : [
+      header,
+      `Your Prescriptions (${summary.signedPrescriptionsCount} signed prescription(s)):`,
+      '\u2022 Open Patient Portal \u2192 "Records & Rx" to view prescriptions signed by your treating doctor.',
+      "\u2022 Never change medication doses without consulting your doctor."
+    ].join("\n");
+    return { reply: text2, responseKind: "patient_guidance" };
+  }
+  if (/bill|invoice|receipt|payment|due|pay|qr|બિલ|ચુકવણી|રસીદ|बिल|इनवॉइस|भुगतान/i.test(q)) {
+    const text2 = lang === "gu" ? [
+      header,
+      `\u0AA4\u0AAE\u0ABE\u0AB0\u0ABE \u0AAC\u0ABF\u0AB2 \u0A85\u0AA8\u0AC7 \u0A87\u0AA8\u0ACD\u0AB5\u0ACB\u0A87\u0AB8 (${summary.invoicesCount} \u0AAC\u0ABF\u0AB2):`,
+      `\u2022 \u0AA4\u0AAE\u0ABE\u0AB0\u0ABE \u0A96\u0ABE\u0AA4\u0ABE\u0AAE\u0ABE\u0A82 \u0AAC\u0ABE\u0A95\u0AC0 \u0AB0\u0A95\u0AAE: \u20B9${summary.pendingInvoiceBalanceINR}`,
+      '\u2022 \u0AAC\u0ABF\u0AB2 \u0A85\u0AA8\u0AC7 \u0AB0\u0AB8\u0AC0\u0AA6 \u0A9C\u0ACB\u0AB5\u0ABE \u0AAE\u0ABE\u0A9F\u0AC7 Patient Portal \u2192 "Bills & Payments" \u0AB5\u0ABF\u0AAD\u0ABE\u0A97 \u0A96\u0ACB\u0AB2\u0ACB.',
+      "\u2022 \u0AAA\u0AC7\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F \u0AB8\u0A82\u0AAC\u0A82\u0AA7\u0ABF\u0AA4 \u0AAE\u0AA6\u0AA6 \u0AAE\u0ABE\u0A9F\u0AC7 " + (summary.hospitalPhone || "\u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2 \u0AAC\u0ABF\u0AB2\u0ABF\u0A82\u0A97 \u0AA1\u0AC7\u0AB8\u0ACD\u0A95") + " \u0AA8\u0ACB \u0AB8\u0A82\u0AAA\u0AB0\u0ACD\u0A95 \u0A95\u0AB0\u0ACB."
+    ].join("\n") : lang === "hi" ? [
+      header,
+      `\u0906\u092A\u0915\u0947 \u092C\u093F\u0932 \u0914\u0930 \u0907\u0928\u0935\u0949\u0907\u0938 (${summary.invoicesCount} \u092C\u093F\u0932):`,
+      `\u2022 \u0906\u092A\u0915\u0947 \u0916\u093E\u0924\u0947 \u0915\u0940 \u092C\u0915\u093E\u092F\u093E \u0930\u093E\u0936\u093F: \u20B9${summary.pendingInvoiceBalanceINR}`,
+      '\u2022 \u092C\u093F\u0932 \u0914\u0930 \u0930\u0938\u0940\u0926 \u0926\u0947\u0916\u0928\u0947 \u0915\u0947 \u0932\u093F\u090F Patient Portal \u2192 "Bills & Payments" \u0916\u094B\u0932\u0947\u0902\u0964'
+    ].join("\n") : [
+      header,
+      `Your Invoices & Payments (${summary.invoicesCount} invoice(s)):`,
+      `\u2022 Outstanding balance across your own invoices: \u20B9${summary.pendingInvoiceBalanceINR}.`,
+      '\u2022 Open Patient Portal \u2192 "Bills & Payments" to review your invoices and receipts.',
+      `\u2022 For billing support, contact ${summary.hospitalPhone || "hospital billing desk"}.`
+    ].join("\n");
+    return { reply: text2, responseKind: "patient_guidance" };
+  }
+  if (MEDICAL_ADVICE_PATTERN.test(message)) {
+    const text2 = lang === "gu" ? [
+      header,
+      "\u0AB9\u0AC1\u0A82 \u0AB0\u0ACB\u0A97\u0AA8\u0AC1\u0A82 \u0AA8\u0ABF\u0AA6\u0ABE\u0AA8 \u0A95\u0AB0\u0AC0 \u0AB6\u0A95\u0AA4\u0ACB \u0AA8\u0AA5\u0AC0, \u0AA6\u0AB5\u0ABE \u0AB2\u0A96\u0AC0 \u0AB6\u0A95\u0AA4\u0ACB \u0AA8\u0AA5\u0AC0 \u0A95\u0AC7 \u0AA6\u0AB5\u0ABE\u0AA8\u0ACB \u0AA1\u0ACB\u0A9D \u0AB8\u0AC2\u0A9A\u0AB5\u0AC0 \u0AB6\u0A95\u0AA4\u0ACB \u0AA8\u0AA5\u0AC0.",
+      "\u0A95\u0AC3\u0AAA\u0ABE \u0A95\u0AB0\u0AC0\u0AA8\u0AC7 \u0AA4\u0AAE\u0ABE\u0AB0\u0ABE \u0AB8\u0ABE\u0AB0\u0AB5\u0ABE\u0AB0 \u0A95\u0AB0\u0AA8\u0ABE\u0AB0 \u0AA1\u0AC9\u0A95\u0ACD\u0A9F\u0AB0 \u0AB8\u0ABE\u0AA5\u0AC7 OPD \u0A85\u0AA5\u0AB5\u0ABE Telemedicine \u0A8F\u0AAA\u0ACB\u0A87\u0AA8\u0ACD\u0A9F\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F \u0AAC\u0AC1\u0A95 \u0A95\u0AB0\u0ACB.",
+      summary.hospitalPhone ? `\u0AB9\u0ACB\u0AB8\u0ACD\u0AAA\u0ABF\u0A9F\u0AB2 \u0AB8\u0A82\u0AAA\u0AB0\u0ACD\u0A95: ${summary.hospitalPhone}` : ""
+    ].filter(Boolean).join("\n") : lang === "hi" ? [
+      header,
+      "\u092E\u0948\u0902 \u0930\u094B\u0917 \u0915\u093E \u0928\u093F\u0926\u093E\u0928 \u0928\u0939\u0940\u0902 \u0915\u0930 \u0938\u0915\u0924\u093E, \u0926\u0935\u093E \u0928\u0939\u0940\u0902 \u0932\u093F\u0916 \u0938\u0915\u0924\u093E \u0914\u0930 \u0928 \u0939\u0940 \u0916\u0941\u0930\u093E\u0915 \u0915\u0940 \u0938\u0932\u093E\u0939 \u0926\u0947 \u0938\u0915\u0924\u093E \u0939\u0942\u0901\u0964",
+      "\u0915\u0943\u092A\u092F\u093E \u0905\u092A\u0928\u0947 \u0921\u0949\u0915\u094D\u091F\u0930 \u0915\u0947 \u0938\u093E\u0925 OPD \u092F\u093E Telemedicine \u0905\u092A\u0949\u0907\u0902\u091F\u092E\u0947\u0902\u091F \u092C\u0941\u0915 \u0915\u0930\u0947\u0902\u0964"
+    ].join("\n") : [
+      header,
+      "I cannot diagnose conditions, prescribe medicines, recommend dosages, or interpret lab results as a confirmed diagnosis.",
+      "Please book an OPD or Telemedicine consultation with your treating doctor for medical advice."
+    ].join("\n");
+    return { reply: text2, responseKind: "patient_guidance" };
+  }
+  const text = lang === "gu" ? [
+    header,
+    `${summary.hospitalName} \u2014 \u0AA6\u0AB0\u0ACD\u0AA6\u0AC0 \u0AAA\u0ACB\u0AB0\u0ACD\u0A9F\u0AB2 \u0AB8\u0AB9\u0ABE\u0AAF:`,
+    summary.hospitalPhone ? `\u2022 \u0AAB\u0ACB\u0AA8: ${summary.hospitalPhone}` : "",
+    summary.hospitalEmail ? `\u2022 \u0A88\u0AAE\u0AC7\u0AB2: ${summary.hospitalEmail}` : "",
+    summary.hospitalAddress ? `\u2022 \u0AB8\u0AB0\u0AA8\u0ABE\u0AAE\u0AC1\u0A82: ${summary.hospitalAddress}` : "",
+    `\u2022 \u0A86\u0A97\u0ABE\u0AAE\u0AC0 \u0A8F\u0AAA\u0ACB\u0A87\u0AA8\u0ACD\u0A9F\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F: ${summary.upcomingAppointmentsCount} | RELEASED \u0AB2\u0AC7\u0AAC \u0AB0\u0ABF\u0AAA\u0ACB\u0AB0\u0ACD\u0A9F: ${summary.releasedLabReportsCount} | \u0AAA\u0ACD\u0AB0\u0ABF\u0AB8\u0ACD\u0A95\u0ACD\u0AB0\u0ABF\u0AAA\u0ACD\u0AB6\u0AA8: ${summary.signedPrescriptionsCount}`,
+    "\u2022 \u0AA4\u0AAE\u0AC7 \u0AAE\u0AA8\u0AC7 \u0A8F\u0AAA\u0ACB\u0A87\u0AA8\u0ACD\u0A9F\u0AAE\u0AC7\u0AA8\u0ACD\u0A9F, \u0A9F\u0AC7\u0AB2\u0ABF\u0AAE\u0AC7\u0AA1\u0ABF\u0AB8\u0ABF\u0AA8, RELEASED \u0AB2\u0AC7\u0AAC \u0AB0\u0ABF\u0AAA\u0ACB\u0AB0\u0ACD\u0A9F, \u0AAA\u0ACD\u0AB0\u0ABF\u0AB8\u0ACD\u0A95\u0ACD\u0AB0\u0ABF\u0AAA\u0ACD\u0AB6\u0AA8 \u0A85\u0AA5\u0AB5\u0ABE \u0AAC\u0ABF\u0AB2 \u0AB5\u0ABF\u0AB6\u0AC7 \u0AAA\u0AC2\u0A9B\u0AC0 \u0AB6\u0A95\u0ACB \u0A9B\u0ACB."
+  ].filter(Boolean).join("\n") : lang === "hi" ? [
+    header,
+    `${summary.hospitalName} \u2014 \u0930\u094B\u0917\u0940 \u092A\u094B\u0930\u094D\u091F\u0932 \u0938\u0939\u093E\u092F\u0924\u093E:`,
+    summary.hospitalPhone ? `\u2022 \u092B\u094B\u0928: ${summary.hospitalPhone}` : "",
+    summary.hospitalEmail ? `\u2022 \u0908\u092E\u0947\u0932: ${summary.hospitalEmail}` : "",
+    summary.hospitalAddress ? `\u2022 \u092A\u0924\u093E: ${summary.hospitalAddress}` : "",
+    `\u2022 \u0906\u0917\u093E\u092E\u0940 \u0905\u092A\u0949\u0907\u0902\u091F\u092E\u0947\u0902\u091F: ${summary.upcomingAppointmentsCount} | RELEASED \u0932\u0948\u092C \u0930\u093F\u092A\u094B\u0930\u094D\u091F: ${summary.releasedLabReportsCount} | \u092A\u094D\u0930\u093F\u0938\u094D\u0915\u094D\u0930\u093F\u092A\u094D\u0936\u0928: ${summary.signedPrescriptionsCount}`,
+    "\u2022 \u0906\u092A \u0905\u092A\u0949\u0907\u0902\u091F\u092E\u0947\u0902\u091F, \u091F\u0947\u0932\u0940\u092E\u0947\u0921\u093F\u0938\u093F\u0928, RELEASED \u0932\u0948\u092C \u0930\u093F\u092A\u094B\u0930\u094D\u091F, \u092A\u094D\u0930\u093F\u0938\u094D\u0915\u094D\u0930\u093F\u092A\u094D\u0936\u0928 \u092F\u093E \u092C\u093F\u0932 \u0915\u0947 \u092C\u093E\u0930\u0947 \u092E\u0947\u0902 \u092A\u0942\u091B \u0938\u0915\u0924\u0947 \u0939\u0948\u0902\u0964"
+  ].filter(Boolean).join("\n") : [
+    header,
+    `${summary.hospitalName} \u2014 Patient Portal Assistance:`,
+    summary.hospitalPhone ? `\u2022 Phone: ${summary.hospitalPhone}` : "",
+    summary.hospitalEmail ? `\u2022 Email: ${summary.hospitalEmail}` : "",
+    summary.hospitalAddress ? `\u2022 Address: ${summary.hospitalAddress}` : "",
+    `\u2022 Your account: ${summary.upcomingAppointmentsCount} upcoming appointment(s), ${summary.releasedLabReportsCount} RELEASED lab report(s), ${summary.signedPrescriptionsCount} signed prescription(s), ${summary.invoicesCount} invoice(s).`,
+    "\u2022 Ask about booking appointments, joining teleconsultations, downloading released lab reports, prescriptions, or invoices."
+  ].filter(Boolean).join("\n");
+  return { reply: text, responseKind: "patient_guidance" };
+}
+async function runPatientAiChat(params) {
+  const cleanMessage = String(params.message || "").trim();
+  if (!cleanMessage || cleanMessage.length < 2) {
+    throw new Error("INVALID_MESSAGE: Enter a message (minimum 2 characters).");
+  }
+  if (cleanMessage.length > 2e3) {
+    throw new Error("INVALID_MESSAGE: Message exceeds maximum length of 2,000 characters.");
+  }
+  const language = detectLanguage(cleanMessage, params.language);
+  const warnings = [
+    "General navigation and account assistance only \u2014 does not diagnose, prescribe, recommend dosages, or replace your doctor."
+  ];
+  if (EMERGENCY_PATTERN.test(cleanMessage)) {
+    const emergency = buildPatientDemoReply(cleanMessage, language, params.summary);
+    return {
+      ok: true,
+      status: getGeminiApiKeyPresence() ? "AI CONNECTED" : "DEMO MODE",
+      isDemoFallback: !getGeminiApiKeyPresence(),
+      responseKind: "emergency_redirect",
+      provider: "TAQVION Patient Safety Guard",
+      model: "safety-redirect-v1",
+      language,
+      reply: emergency.reply,
+      warnings: ["Urgent symptoms detected \u2014 seek immediate emergency care or call 108."],
+      generatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+  const mode = params.mode === "demo" ? "demo" : "live";
+  if (mode === "demo") {
+    const demo = buildPatientDemoReply(cleanMessage, language, params.summary);
+    return {
+      ok: true,
+      status: "DEMO MODE",
+      isDemoFallback: true,
+      responseKind: demo.responseKind,
+      provider: DEMO_PROVIDER_LABEL,
+      model: DEMO_MODEL_ID,
+      language,
+      reply: demo.reply,
+      warnings: [...warnings, "DEMO MODE \u2014 Explicit patient portal demo fallback active (not live Gemini AI)."],
+      generatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+  if (!getGeminiApiKeyPresence()) {
+    throw new Error(
+      "GEMINI_NOT_CONFIGURED: Live Gemini AI is unavailable because GEMINI_API_KEY is not configured on the server. Switch to Demo Mode for guided portal help."
+    );
+  }
+  const activeModel = resolveGeminiModel() || DEFAULT_GEMINI_MODEL_ID;
+  const langRule = language === "gu" ? "Reply in clear, respectful Gujarati (\u0A97\u0AC1\u0A9C\u0AB0\u0ABE\u0AA4\u0AC0)." : language === "hi" ? "Reply in clear, respectful Hindi (\u0939\u093F\u0928\u094D\u0926\u0940)." : "Reply in clear, friendly English.";
+  const systemInstruction = [
+    `You are the TAQVION Patient Portal Assistant for ${params.summary.hospitalName}.`,
+    langRule,
+    "STRICT PATIENT SAFETY & ISOLATION RULES:",
+    "1. ONLY help the patient navigate their own Patient Portal (/portal): booking appointments, joining teleconsultations, viewing RELEASED lab reports, viewing signed prescriptions, checking own invoices, and hospital contact details.",
+    "2. NEVER mention staff-only routes (/lis, /store, /admin, /analytics, /governance), internal hospital notes, other patients, or hospital-wide financials.",
+    "3. NEVER diagnose, prescribe, recommend medication dosages, override a doctor, or interpret a lab report as a confirmed diagnosis.",
+    "4. For emergency symptoms, tell the patient to seek immediate emergency care / call 108.",
+    "5. ONLY use the exact patient-safe counts provided below; never invent data.",
+    `Authorized Patient-Safe Summary: ${JSON.stringify(params.summary)}`
+  ].join("\n");
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 2e4);
+  try {
+    const ai = new GoogleGenAI2({
+      apiKey: (process.env.GEMINI_API_KEY || "").trim(),
+      httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+    });
+    const interaction = await Promise.race([
+      ai.interactions.create({
+        model: activeModel,
+        system_instruction: systemInstruction,
+        input: cleanMessage,
+        store: false
+      }),
+      new Promise((_, reject) => {
+        controller.signal.addEventListener("abort", () => reject(new Error("timeout")));
+      })
+    ]);
+    const text = String(interaction?.output_text || "").trim();
+    if (!text) throw new Error("Empty Gemini response");
+    return {
+      ok: true,
+      status: "AI CONNECTED",
+      isDemoFallback: false,
+      responseKind: "patient_guidance",
+      provider: GEMINI_PROVIDER_LABEL,
+      model: activeModel,
+      language,
+      reply: text,
+      warnings,
+      generatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+  } catch (err) {
+    throw new Error(`GEMINI_UNAVAILABLE: ${err instanceof Error ? err.message : "Unable to reach Gemini API."}`);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+// src/utils/fhirR4.ts
+function validateFhirR4Bundle(bundle) {
+  const errors = [];
+  const warnings = [];
+  const resourceCounts = {};
+  if (!bundle || typeof bundle !== "object") {
+    return { valid: false, errors: ["Bundle payload is empty or not an object."], warnings, resourceCounts };
+  }
+  if (bundle.resourceType !== "Bundle") {
+    errors.push(`Expected resourceType "Bundle", got "${String(bundle.resourceType)}".`);
+  }
+  if (bundle.type !== "collection") {
+    errors.push(`Expected Bundle.type "collection", got "${String(bundle.type)}".`);
+  }
+  if (!bundle.timestamp || Number.isNaN(Date.parse(bundle.timestamp))) {
+    errors.push("Bundle.timestamp must be a valid ISO-8601 timestamp.");
+  }
+  if (!Array.isArray(bundle.entry)) {
+    errors.push("Bundle.entry must be an array.");
+    return { valid: false, errors, warnings, resourceCounts };
+  }
+  if (bundle.total !== bundle.entry.length) {
+    errors.push(`Bundle.total (${bundle.total}) does not match entry length (${bundle.entry.length}).`);
+  }
+  const patientIds = /* @__PURE__ */ new Set();
+  const seenFullUrls = /* @__PURE__ */ new Set();
+  const seenResourceKeys = /* @__PURE__ */ new Set();
+  for (const item of bundle.entry) {
+    if (!item.fullUrl || !item.fullUrl.startsWith("urn:uuid:") && !item.fullUrl.startsWith("http")) {
+      errors.push(`Entry missing valid fullUrl: "${String(item.fullUrl)}".`);
+    } else if (seenFullUrls.has(item.fullUrl)) {
+      errors.push(`Duplicate Bundle.entry.fullUrl detected: "${item.fullUrl}".`);
+    } else {
+      seenFullUrls.add(item.fullUrl);
+    }
+    const res = item.resource;
+    if (!res || !res.resourceType || !res.id) {
+      errors.push("Entry resource missing mandatory resourceType or id.");
+      continue;
+    }
+    const resourceKey = `${res.resourceType}/${res.id}`;
+    if (seenResourceKeys.has(resourceKey)) {
+      errors.push(`Duplicate resource identifier in bundle: "${resourceKey}".`);
+    } else {
+      seenResourceKeys.add(resourceKey);
+    }
+    resourceCounts[res.resourceType] = (resourceCounts[res.resourceType] ?? 0) + 1;
+    if (res.resourceType === "Patient") {
+      patientIds.add(`Patient/${res.id}`);
+      const gender = res.gender;
+      if (!gender || !["male", "female", "other", "unknown"].includes(gender)) {
+        errors.push(`Patient/${res.id} has invalid FHIR gender "${String(gender)}".`);
+      }
+      if (!Array.isArray(res.name) || res.name.length === 0) {
+        errors.push(`Patient/${res.id} missing name array.`);
+      }
+      if (!Array.isArray(res.identifier) || res.identifier.length === 0) {
+        errors.push(`Patient/${res.id} missing identifier array.`);
+      } else {
+        const hasAbha = res.identifier.some(
+          (idn) => String(idn.system || "").includes("abdm") && Boolean(idn.value)
+        );
+        if (!hasAbha) {
+          warnings.push(`Patient/${res.id} has no ABHA identifier (local UHID only).`);
+        }
+      }
+      if (res.birthDate && Number.isNaN(Date.parse(String(res.birthDate)))) {
+        errors.push(`Patient/${res.id} has invalid birthDate "${String(res.birthDate)}".`);
+      }
+    }
+  }
+  if (patientIds.size === 0) {
+    errors.push("Bundle must contain at least one Patient resource.");
+  }
+  for (const item of bundle.entry) {
+    const res = item.resource;
+    if (!res || res.resourceType === "Patient") continue;
+    const subj = res.subject ?? res.patient;
+    if (!subj?.reference || !patientIds.has(subj.reference)) {
+      errors.push(
+        `${res.resourceType}/${res.id} references unknown patient "${String(subj?.reference)}".`
+      );
+    }
+    if (res.resourceType === "AllergyIntolerance" && (!res.code || !res.clinicalStatus)) {
+      errors.push(`AllergyIntolerance/${res.id} missing code or clinicalStatus.`);
+    }
+    if (res.resourceType === "Condition" && (!res.code || !res.clinicalStatus)) {
+      errors.push(`Condition/${res.id} missing code or clinicalStatus.`);
+    }
+    if (res.resourceType === "Encounter" && (!res.status || !res.class)) {
+      errors.push(`Encounter/${res.id} missing status or class.`);
+    }
+    if (res.resourceType === "MedicationRequest" && (!res.status || !res.intent || !res.medicationCodeableConcept)) {
+      errors.push(`MedicationRequest/${res.id} missing status, intent, or medicationCodeableConcept.`);
+    }
+    if (res.resourceType === "DiagnosticReport" && (!res.status || !res.code)) {
+      errors.push(`DiagnosticReport/${res.id} missing status or code.`);
+    }
+    if (res.resourceType === "Observation" && (!res.status || !res.code)) {
+      errors.push(`Observation/${res.id} missing status or code.`);
+    }
+  }
+  if (!bundle.meta?.profile || bundle.meta.profile.length === 0) {
+    warnings.push("Bundle.meta.profile is not specified (expected NRCES DocumentBundle profile for ABDM).");
+  }
+  warnings.push("LOCAL ONLY: Structural FHIR R4 validation passed locally; official NHA NRCES IG validator is NOT CONNECTED.");
+  warnings.push("DATA NOTE: Verify whether this bundle contains DEMO/TEST patient records before any external sandbox submission.");
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    resourceCounts
+  };
+}
+
+// server/smsOtp.ts
+import crypto5 from "node:crypto";
+var MAX_STORED_CHALLENGES = 1e3;
+var ALLOWED_LOG_META_KEYS = /* @__PURE__ */ new Set([
+  "provider",
+  "challengeId",
+  "mobileLast4",
+  "tenantId",
+  "hospitalId",
+  "deliveryStatus",
+  "errorCode",
+  "statusCode",
+  "attempts",
+  "resendCount",
+  "expirySeconds",
+  "reason",
+  "matchedCount",
+  "isDecoy",
+  "dailyCount"
+]);
+function createEmptyOtpState() {
+  return {
+    version: 1,
+    challenges: [],
+    mobileLimits: {},
+    ipLimits: {},
+    dailyCounter: { dateKey: todayDateKey(), count: 0 }
+  };
+}
+function todayDateKey() {
+  return (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+}
+function normalizeEnv(raw) {
+  if (typeof raw !== "string") return "";
+  let v = raw.trim();
+  if (v.length >= 2 && (v.startsWith('"') && v.endsWith('"') || v.startsWith("'") && v.endsWith("'"))) {
+    v = v.slice(1, -1).trim();
+  }
+  return v;
+}
+function clampInt(raw, fallback, min, max) {
+  const cleaned = normalizeEnv(raw);
+  if (!cleaned) return fallback;
+  const n = Number(cleaned);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+function isProductionRuntime() {
+  const nodeEnv = normalizeEnv(process.env.NODE_ENV).toLowerCase();
+  const vercelEnv = normalizeEnv(process.env.VERCEL_ENV).toLowerCase();
+  if (vercelEnv === "production") return true;
+  if (nodeEnv === "production") return true;
+  return false;
+}
+function loadOtpConfig() {
+  const isProd = isProductionRuntime();
+  const rawProvider = normalizeEnv(process.env.SMS_PROVIDER).toLowerCase();
+  let providerName = "none";
+  if (rawProvider === "twilio") {
+    providerName = "twilio_verify";
+  } else if (rawProvider === "msg91" || rawProvider === "fast2sms" || rawProvider === "twilio_verify" || rawProvider === "mock") {
+    providerName = rawProvider;
+  } else if (!rawProvider) {
+    if (normalizeEnv(process.env.MSG91_AUTH_KEY) && normalizeEnv(process.env.MSG91_TEMPLATE_ID)) {
+      providerName = "msg91";
+    } else if (normalizeEnv(process.env.TWILIO_ACCOUNT_SID) && normalizeEnv(process.env.TWILIO_AUTH_TOKEN) && normalizeEnv(process.env.TWILIO_VERIFY_SERVICE_SID)) {
+      providerName = "twilio_verify";
+    } else if (normalizeEnv(process.env.FAST2SMS_API_KEY)) {
+      providerName = "fast2sms";
+    }
+  }
+  const allowMockInDev = !isProd && providerName === "mock";
+  if (isProd && providerName === "mock") {
+    providerName = "none";
+  }
+  return {
+    providerName,
+    expirySeconds: clampInt(process.env.OTP_EXPIRY_SECONDS, 300, 60, 300),
+    resendCooldownSeconds: clampInt(process.env.OTP_RESEND_COOLDOWN_SECONDS, 60, 30, 300),
+    maxAttempts: clampInt(process.env.OTP_MAX_ATTEMPTS, 5, 1, 10),
+    lockoutSeconds: clampInt(process.env.OTP_LOCKOUT_MINUTES, 15, 1, 120) * 60,
+    dailySmsLimit: clampInt(process.env.OTP_DAILY_SMS_LIMIT, 200, 1, 1e5),
+    perMobileWindowSeconds: 15 * 60,
+    perMobileWindowMax: clampInt(process.env.OTP_PER_MOBILE_LIMIT, 5, 1, 20),
+    perIpWindowSeconds: 15 * 60,
+    perIpWindowMax: clampInt(process.env.OTP_PER_IP_LIMIT, 12, 1, 100),
+    webhookSecret: normalizeEnv(process.env.SMS_WEBHOOK_SECRET),
+    isProduction: isProd,
+    allowMockInDev,
+    timeoutMs: 1e4
+  };
+}
+function normalizeIndianMobile(raw) {
+  if (typeof raw !== "string") {
+    return { valid: false, mobile10: "", mobileE164: "" };
+  }
+  const cleaned = raw.trim().replace(/[\s\-().]/g, "");
+  let digits = cleaned;
+  if (digits.startsWith("+91")) digits = digits.slice(3);
+  else if (digits.startsWith("0091")) digits = digits.slice(4);
+  else if (digits.length === 12 && digits.startsWith("91")) digits = digits.slice(2);
+  else if (digits.length === 11 && digits.startsWith("0")) digits = digits.slice(1);
+  if (!/^[6-9]\d{9}$/.test(digits)) {
+    return { valid: false, mobile10: "", mobileE164: "" };
+  }
+  return {
+    valid: true,
+    mobile10: digits,
+    mobileE164: `+91${digits}`
+  };
+}
+function generateSecureOtp() {
+  return String(crypto5.randomInt(1e5, 1e6));
+}
+function hashOtpValue(challengeId, mobileE164, otpCode, secret) {
+  return crypto5.createHmac("sha256", secret).update(`${challengeId}:${mobileE164}:${otpCode}`).digest("hex");
+}
+function hashIdentifier(value, secret) {
+  return crypto5.createHmac("sha256", secret).update(`id:${value}`).digest("hex").slice(0, 32);
+}
+function timingSafeEqualHex(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  try {
+    return crypto5.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+  } catch {
+    return false;
+  }
+}
+function verifyWebhookSignature(rawBody, headerSig, secret) {
+  if (!secret || !headerSig) return false;
+  const cleanSig = headerSig.replace(/^sha256=/i, "").trim();
+  const expected = crypto5.createHmac("sha256", secret).update(rawBody).digest("hex");
+  return timingSafeEqualHex(cleanSig, expected);
+}
+var customLogSink = null;
+function safeOtpLog(level, event, meta) {
+  const sanitizedMeta = {};
+  if (meta) {
+    for (const [k, v] of Object.entries(meta)) {
+      if (!ALLOWED_LOG_META_KEYS.has(k)) continue;
+      if (typeof v === "string") {
+        sanitizedMeta[k] = v.replace(/(?:\+?91[-\s]?)?[6-9]\d{9}/g, "[REDACTED_MOBILE]").slice(0, 120);
+      } else {
+        sanitizedMeta[k] = v;
+      }
+    }
+  }
+  const entry = {
+    ts: (/* @__PURE__ */ new Date()).toISOString(),
+    level,
+    event,
+    ...Object.keys(sanitizedMeta).length > 0 ? { meta: sanitizedMeta } : {}
+  };
+  if (customLogSink) {
+    customLogSink(entry);
+  } else {
+    const line = JSON.stringify(entry);
+    if (level === "error") console.error("[taqvion-otp]", line);
+    else if (level === "warn") console.warn("[taqvion-otp]", line);
+    else console.info("[taqvion-otp]", line);
+  }
+  return entry;
+}
+async function fetchWithTimeout(url, init, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+var MSG91Provider = class {
+  constructor(opts) {
+    this.name = "msg91";
+    this.mode = "server_generated";
+    this.authKey = normalizeEnv(opts?.authKey ?? process.env.MSG91_AUTH_KEY);
+    this.templateId = normalizeEnv(opts?.templateId ?? process.env.MSG91_TEMPLATE_ID);
+    this.senderId = normalizeEnv(opts?.senderId ?? process.env.MSG91_SENDER_ID);
+    this.timeoutMs = opts?.timeoutMs ?? 1e4;
+  }
+  isConfigured() {
+    return Boolean(this.authKey && this.templateId);
+  }
+  async sendOtp(params) {
+    if (!this.isConfigured() || !params.otpCode) {
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "failed",
+        errorCode: "NOT_CONFIGURED",
+        safeMessage: "MSG91 credentials or template ID missing."
+      };
+    }
+    const mobileDigits = `91${params.mobile10}`;
+    const otpExpiryMinutes = Math.max(1, Math.round(params.expirySeconds / 60));
+    const url = new URL("https://control.msg91.com/api/v5/otp");
+    url.searchParams.set("template_id", this.templateId);
+    url.searchParams.set("mobile", mobileDigits);
+    url.searchParams.set("otp", params.otpCode);
+    url.searchParams.set("otp_expiry", String(otpExpiryMinutes));
+    url.searchParams.set("otp_length", "6");
+    const payload = {};
+    if (this.senderId) {
+      payload.sender = this.senderId;
+    }
+    try {
+      const res = await fetchWithTimeout(
+        url.toString(),
+        {
+          method: "POST",
+          headers: {
+            authkey: this.authKey,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify(payload)
+        },
+        this.timeoutMs
+      );
+      const data = await res.json().catch(() => ({}));
+      const type = String(data.type || "").toLowerCase();
+      if (res.ok && type !== "error") {
+        const reqId = typeof data.request_id === "string" ? data.request_id : void 0;
+        return {
+          accepted: true,
+          provider: this.name,
+          providerRequestId: reqId,
+          deliveryStatus: "accepted_by_provider"
+        };
+      }
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "rejected",
+        errorCode: "PROVIDER_REJECTED",
+        safeMessage: `MSG91 rejected OTP request (HTTP ${res.status}).`
+      };
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "failed",
+        errorCode: isAbort ? "PROVIDER_TIMEOUT" : "NETWORK_ERROR",
+        safeMessage: isAbort ? "MSG91 request timed out." : "MSG91 network error."
+      };
+    }
+  }
+};
+var Fast2SMSProvider = class {
+  constructor(opts) {
+    this.name = "fast2sms";
+    this.mode = "server_generated";
+    this.apiKey = normalizeEnv(opts?.apiKey ?? process.env.FAST2SMS_API_KEY);
+    this.route = normalizeEnv(opts?.route ?? process.env.FAST2SMS_ROUTE) || "otp";
+    this.senderId = normalizeEnv(opts?.senderId ?? process.env.FAST2SMS_SENDER_ID);
+    this.templateId = normalizeEnv(opts?.templateId ?? process.env.FAST2SMS_TEMPLATE_ID);
+    this.timeoutMs = opts?.timeoutMs ?? 1e4;
+  }
+  isConfigured() {
+    if (!this.apiKey) return false;
+    if (this.route === "dlt") return Boolean(this.senderId && this.templateId);
+    return true;
+  }
+  async sendOtp(params) {
+    if (!this.isConfigured() || !params.otpCode) {
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "failed",
+        errorCode: "NOT_CONFIGURED",
+        safeMessage: "Fast2SMS credentials missing."
+      };
+    }
+    const body = this.route === "dlt" ? {
+      route: "dlt",
+      sender_id: this.senderId,
+      message: this.templateId,
+      variables_values: params.otpCode,
+      numbers: params.mobile10
+    } : {
+      route: "otp",
+      variables_values: params.otpCode,
+      numbers: params.mobile10
+    };
+    try {
+      const res = await fetchWithTimeout(
+        "https://www.fast2sms.com/dev/bulkV2",
+        {
+          method: "POST",
+          headers: {
+            authorization: this.apiKey,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify(body)
+        },
+        this.timeoutMs
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.return === true) {
+        const reqId = typeof data.request_id === "string" ? data.request_id : void 0;
+        return {
+          accepted: true,
+          provider: this.name,
+          providerRequestId: reqId,
+          deliveryStatus: "accepted_by_provider"
+        };
+      }
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "rejected",
+        errorCode: "PROVIDER_REJECTED",
+        safeMessage: `Fast2SMS rejected OTP request (HTTP ${res.status}).`
+      };
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "failed",
+        errorCode: isAbort ? "PROVIDER_TIMEOUT" : "NETWORK_ERROR",
+        safeMessage: isAbort ? "Fast2SMS request timed out." : "Fast2SMS network error."
+      };
+    }
+  }
+};
+var TwilioVerifyProvider = class {
+  constructor(opts) {
+    this.name = "twilio_verify";
+    this.mode = "provider_managed";
+    this.accountSid = normalizeEnv(opts?.accountSid ?? process.env.TWILIO_ACCOUNT_SID);
+    this.authToken = normalizeEnv(opts?.authToken ?? process.env.TWILIO_AUTH_TOKEN);
+    this.serviceSid = normalizeEnv(opts?.serviceSid ?? process.env.TWILIO_VERIFY_SERVICE_SID);
+    this.timeoutMs = opts?.timeoutMs ?? 1e4;
+  }
+  isConfigured() {
+    return Boolean(this.accountSid && this.authToken && this.serviceSid);
+  }
+  getAuthHeader() {
+    return `Basic ${Buffer.from(`${this.accountSid}:${this.authToken}`).toString("base64")}`;
+  }
+  async sendOtp(params) {
+    if (!this.isConfigured()) {
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "failed",
+        errorCode: "NOT_CONFIGURED",
+        safeMessage: "Twilio Verify credentials missing."
+      };
+    }
+    const url = `https://verify.twilio.com/v2/Services/${encodeURIComponent(this.serviceSid)}/Verifications`;
+    const form = new URLSearchParams({ To: params.mobileE164, Channel: "sms" });
+    try {
+      const res = await fetchWithTimeout(
+        url,
+        {
+          method: "POST",
+          headers: {
+            Authorization: this.getAuthHeader(),
+            "Content-Type": "application/x-www-form-urlencoded"
+          },
+          body: form.toString()
+        },
+        this.timeoutMs
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && (data.status === "pending" || data.status === "approved")) {
+        return {
+          accepted: true,
+          provider: this.name,
+          providerRequestId: typeof data.sid === "string" ? data.sid : void 0,
+          deliveryStatus: "accepted_by_provider"
+        };
+      }
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "rejected",
+        errorCode: "PROVIDER_REJECTED",
+        safeMessage: `Twilio Verify rejected OTP request (HTTP ${res.status}).`
+      };
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "failed",
+        errorCode: isAbort ? "PROVIDER_TIMEOUT" : "NETWORK_ERROR",
+        safeMessage: isAbort ? "Twilio Verify request timed out." : "Twilio Verify network error."
+      };
+    }
+  }
+  async verifyOtp(params) {
+    if (!this.isConfigured()) {
+      return { verified: false, reason: "unavailable", safeMessage: "Twilio Verify credentials missing." };
+    }
+    const url = `https://verify.twilio.com/v2/Services/${encodeURIComponent(this.serviceSid)}/VerificationCheck`;
+    const form = new URLSearchParams({ To: params.mobileE164, Code: params.otpCode });
+    try {
+      const res = await fetchWithTimeout(
+        url,
+        {
+          method: "POST",
+          headers: {
+            Authorization: this.getAuthHeader(),
+            "Content-Type": "application/x-www-form-urlencoded"
+          },
+          body: form.toString()
+        },
+        this.timeoutMs
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.status === "approved" && data.valid === true) {
+        return { verified: true };
+      }
+      if (res.status === 404) {
+        return { verified: false, reason: "expired" };
+      }
+      if (res.ok && data.status === "pending") {
+        return { verified: false, reason: "incorrect" };
+      }
+      return { verified: false, reason: "provider_error" };
+    } catch {
+      return { verified: false, reason: "provider_error" };
+    }
+  }
+};
+var DevelopmentMockProvider = class {
+  constructor(sink) {
+    this.name = "mock";
+    this.mode = "server_generated";
+    this.sink = sink;
+  }
+  isConfigured() {
+    return !isProductionRuntime();
+  }
+  async sendOtp(params) {
+    if (isProductionRuntime()) {
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "rejected",
+        errorCode: "NOT_CONFIGURED",
+        safeMessage: "Mock SMS provider is disabled in production."
+      };
+    }
+    if (this.sink && params.otpCode) {
+      this.sink({ mobileE164: params.mobileE164, otpCode: params.otpCode });
+    }
+    return {
+      accepted: true,
+      provider: this.name,
+      providerRequestId: `mock-${crypto5.randomUUID().slice(0, 8)}`,
+      deliveryStatus: "accepted_by_provider"
+    };
+  }
+};
+var testProviderOverride = null;
+function createSmsProvider(config) {
+  if (!config.isProduction && testProviderOverride) {
+    return testProviderOverride;
+  }
+  switch (config.providerName) {
+    case "msg91":
+      return new MSG91Provider({ timeoutMs: config.timeoutMs });
+    case "fast2sms":
+      return new Fast2SMSProvider({ timeoutMs: config.timeoutMs });
+    case "twilio_verify":
+      return new TwilioVerifyProvider({ timeoutMs: config.timeoutMs });
+    case "mock":
+      if (!config.isProduction && config.allowMockInDev) {
+        return new DevelopmentMockProvider();
+      }
+      return null;
+    default:
+      return null;
+  }
+}
+function pruneOtpState(store, nowMs = Date.now()) {
+  const cutoff = nowMs - 24 * 60 * 60 * 1e3;
+  store.challenges = store.challenges.filter((c) => {
+    const created = Date.parse(c.createdAt) || 0;
+    if (created < cutoff) return false;
+    return true;
+  }).slice(0, MAX_STORED_CHALLENGES);
+  for (const map of [store.mobileLimits, store.ipLimits]) {
+    for (const [k, bucket] of Object.entries(map)) {
+      const recent = (bucket.timestamps || []).filter((ts) => ts >= nowMs - 36e5);
+      const locked = bucket.lockedUntil && bucket.lockedUntil > nowMs ? bucket.lockedUntil : void 0;
+      if (recent.length === 0 && !locked) {
+        delete map[k];
+      } else {
+        map[k] = { timestamps: recent, ...locked ? { lockedUntil: locked } : {} };
+      }
+    }
+  }
+  const today = todayDateKey();
+  if (!store.dailyCounter || store.dailyCounter.dateKey !== today) {
+    store.dailyCounter = { dateKey: today, count: 0 };
+  }
+}
+function checkAndRecordRateLimit(map, key, windowSeconds, maxRequests, nowMs = Date.now()) {
+  const bucket = map[key] || { timestamps: [] };
+  if (bucket.lockedUntil && bucket.lockedUntil > nowMs) {
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.max(1, Math.ceil((bucket.lockedUntil - nowMs) / 1e3))
+    };
+  }
+  const windowStart = nowMs - windowSeconds * 1e3;
+  const recent = (bucket.timestamps || []).filter((t) => t >= windowStart);
+  if (recent.length >= maxRequests) {
+    const oldest = recent[0] ?? nowMs;
+    const retry = Math.max(1, Math.ceil((oldest + windowSeconds * 1e3 - nowMs) / 1e3));
+    map[key] = { timestamps: recent };
+    return { allowed: false, retryAfterSeconds: retry };
+  }
+  recent.push(nowMs);
+  map[key] = { timestamps: recent };
+  return { allowed: true };
+}
+
+// server/whatsappOtp.ts
+import crypto6 from "node:crypto";
+var WHATSAPP_OTP_MESSAGES = {
+  unavailable: "WhatsApp verification service is currently unavailable. Please contact the hospital.",
+  invalidMobile: "Please enter a valid 10-digit Indian mobile number.",
+  sent: "Your verification code has been sent to your registered WhatsApp number.",
+  incorrect: "The OTP entered is incorrect.",
+  expired: "Your OTP has expired. Please request a new OTP.",
+  tooManyAttempts: "Too many attempts. Please try again later.",
+  verified: "Verification successful. Opening your Patient Portal."
+};
+function normalizeEnv2(raw) {
+  if (typeof raw !== "string") return "";
+  let v = raw.trim();
+  if (v.length >= 2 && (v.startsWith('"') && v.endsWith('"') || v.startsWith("'") && v.endsWith("'"))) {
+    v = v.slice(1, -1).trim();
+  }
+  return v;
+}
+function clampInt2(raw, fallback, min, max) {
+  const cleaned = normalizeEnv2(raw);
+  if (!cleaned) return fallback;
+  const n = Number(cleaned);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+async function fetchWithTimeout2(url, init, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function loadWhatsAppOtpConfig(hospitalOverride) {
+  const isProd = isProductionRuntime();
+  const rawProvider = normalizeEnv2(process.env.WHATSAPP_OTP_PROVIDER).toLowerCase();
+  let providerName = "none";
+  const hasMetaCreds = Boolean(
+    (hospitalOverride?.accessToken || normalizeEnv2(process.env.WHATSAPP_ACCESS_TOKEN)) && (hospitalOverride?.phoneNumberId || normalizeEnv2(process.env.WHATSAPP_PHONE_NUMBER_ID))
+  );
+  const hasMsg91WaCreds = Boolean(
+    normalizeEnv2(process.env.MSG91_AUTH_KEY) && normalizeEnv2(process.env.MSG91_WHATSAPP_INTEGRATED_NUMBER) && normalizeEnv2(process.env.MSG91_WHATSAPP_OTP_TEMPLATE)
+  );
+  if (rawProvider === "meta" || rawProvider === "meta_cloud") {
+    providerName = "meta";
+  } else if (rawProvider === "msg91" || rawProvider === "msg91_whatsapp") {
+    providerName = "msg91_whatsapp";
+  } else if (rawProvider === "mock") {
+    providerName = "mock";
+  } else if (!rawProvider) {
+    if (hasMetaCreds) {
+      providerName = "meta";
+    } else if (hasMsg91WaCreds) {
+      providerName = "msg91_whatsapp";
+    }
+  }
+  const allowMockInDev = !isProd && providerName === "mock";
+  if (isProd && providerName === "mock") {
+    providerName = "none";
+  }
+  return {
+    providerName,
+    expirySeconds: clampInt2(process.env.OTP_EXPIRY_SECONDS, 300, 60, 300),
+    resendCooldownSeconds: clampInt2(process.env.OTP_RESEND_COOLDOWN_SECONDS, 60, 30, 300),
+    maxAttempts: clampInt2(process.env.OTP_MAX_ATTEMPTS, 5, 1, 10),
+    lockoutSeconds: clampInt2(process.env.OTP_LOCKOUT_MINUTES, 15, 1, 120) * 60,
+    dailyLimit: clampInt2(process.env.OTP_DAILY_LIMIT || process.env.OTP_DAILY_SMS_LIMIT, 250, 1, 1e5),
+    perMobileWindowSeconds: 15 * 60,
+    perMobileWindowMax: clampInt2(process.env.OTP_PER_MOBILE_LIMIT, 5, 1, 20),
+    perIpWindowSeconds: 15 * 60,
+    perIpWindowMax: clampInt2(process.env.OTP_PER_IP_LIMIT, 12, 1, 100),
+    appSecret: normalizeEnv2(hospitalOverride?.appSecret || process.env.WHATSAPP_APP_SECRET),
+    isProduction: isProd,
+    allowMockInDev,
+    timeoutMs: 1e4
+  };
+}
+var MetaCloudAPIProvider = class {
+  constructor(opts) {
+    this.name = "meta";
+    this.accessToken = normalizeEnv2(opts?.accessToken ?? process.env.WHATSAPP_ACCESS_TOKEN);
+    this.phoneNumberId = normalizeEnv2(opts?.phoneNumberId ?? process.env.WHATSAPP_PHONE_NUMBER_ID);
+    this.apiVersion = normalizeEnv2(opts?.apiVersion ?? process.env.WHATSAPP_API_VERSION) || "v21.0";
+    this.templateName = normalizeEnv2(opts?.templateName ?? process.env.WHATSAPP_OTP_TEMPLATE_NAME) || "taqvion_patient_otp";
+    this.languageCode = normalizeEnv2(opts?.languageCode ?? process.env.WHATSAPP_OTP_TEMPLATE_LANG) || "en";
+    this.includeUrlCopyButton = opts?.includeUrlCopyButton ?? normalizeEnv2(process.env.WHATSAPP_OTP_TEMPLATE_HAS_BUTTON).toLowerCase() === "true";
+    this.timeoutMs = opts?.timeoutMs ?? 1e4;
+  }
+  isConfigured() {
+    return Boolean(this.accessToken && this.phoneNumberId && this.templateName);
+  }
+  async sendOtp(params) {
+    if (!this.isConfigured()) {
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "rejected",
+        errorCode: "NOT_CONFIGURED",
+        safeMessage: "Meta WhatsApp Business Cloud API credentials missing."
+      };
+    }
+    const components = [
+      {
+        type: "body",
+        parameters: [{ type: "text", text: params.otpCode }]
+      }
+    ];
+    if (this.includeUrlCopyButton) {
+      components.push({
+        type: "button",
+        sub_type: "url",
+        index: "0",
+        parameters: [{ type: "text", text: params.otpCode }]
+      });
+    }
+    const url = `https://graph.facebook.com/${encodeURIComponent(this.apiVersion)}/${encodeURIComponent(this.phoneNumberId)}/messages`;
+    try {
+      const res = await fetchWithTimeout2(
+        url,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${this.accessToken}`,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            messaging_product: "whatsapp",
+            to: params.mobileDigits.replace(/\D/g, ""),
+            type: "template",
+            template: {
+              name: this.templateName,
+              language: { code: this.languageCode },
+              components
+            }
+          })
+        },
+        this.timeoutMs
+      );
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.messages?.[0]?.id) {
+        return {
+          accepted: false,
+          provider: this.name,
+          deliveryStatus: "rejected",
+          errorCode: "PROVIDER_REJECTED",
+          safeMessage: "Meta WhatsApp API rejected the OTP template request."
+        };
+      }
+      return {
+        accepted: true,
+        provider: this.name,
+        providerRequestId: json.messages[0].id,
+        deliveryStatus: json.messages[0].message_status === "sent" ? "sent" : "accepted_by_provider"
+      };
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "failed",
+        errorCode: isAbort ? "PROVIDER_TIMEOUT" : "NETWORK_ERROR",
+        safeMessage: isAbort ? "Meta WhatsApp request timed out." : "Meta WhatsApp network error."
+      };
+    }
+  }
+};
+var MSG91WhatsAppProvider = class {
+  constructor(opts) {
+    this.name = "msg91_whatsapp";
+    this.authKey = normalizeEnv2(opts?.authKey ?? process.env.MSG91_AUTH_KEY);
+    this.integratedNumber = normalizeEnv2(
+      opts?.integratedNumber ?? process.env.MSG91_WHATSAPP_INTEGRATED_NUMBER
+    ).replace(/\D/g, "");
+    this.templateName = normalizeEnv2(opts?.templateName ?? process.env.MSG91_WHATSAPP_OTP_TEMPLATE);
+    this.namespace = normalizeEnv2(opts?.namespace ?? process.env.MSG91_WHATSAPP_NAMESPACE);
+    this.timeoutMs = opts?.timeoutMs ?? 1e4;
+  }
+  isConfigured() {
+    return Boolean(this.authKey && this.integratedNumber && this.templateName);
+  }
+  async sendOtp(params) {
+    if (!this.isConfigured()) {
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "rejected",
+        errorCode: "NOT_CONFIGURED",
+        safeMessage: "MSG91 WhatsApp credentials missing."
+      };
+    }
+    const url = "https://api.msg91.com/api/v5/whatsapp/whatsapp-outbound-message/bulk/";
+    const payload = {
+      integrated_number: this.integratedNumber,
+      content_type: "template",
+      payload: {
+        messaging_product: "whatsapp",
+        type: "template",
+        template: {
+          name: this.templateName,
+          language: { code: "en", policy: "deterministic" },
+          ...this.namespace ? { namespace: this.namespace } : {},
+          to_and_components: [
+            {
+              to: [params.mobileDigits.replace(/\D/g, "")],
+              components: {
+                body_1: { type: "text", value: params.otpCode },
+                button_1: { subtype: "url", type: "text", value: params.otpCode }
+              }
+            }
+          ]
+        }
+      }
+    };
+    try {
+      const res = await fetchWithTimeout2(
+        url,
+        {
+          method: "POST",
+          headers: {
+            authkey: this.authKey,
+            "Content-Type": "application/json",
+            Accept: "application/json"
+          },
+          body: JSON.stringify(payload)
+        },
+        this.timeoutMs
+      );
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.hasError || json.status === "fail") {
+        return {
+          accepted: false,
+          provider: this.name,
+          deliveryStatus: "rejected",
+          errorCode: "PROVIDER_REJECTED",
+          safeMessage: "MSG91 WhatsApp API rejected the OTP request."
+        };
+      }
+      return {
+        accepted: true,
+        provider: this.name,
+        providerRequestId: json.data?.request_id || json.request_id || `msg91wa-${crypto6.randomUUID().slice(0, 8)}`,
+        deliveryStatus: "accepted_by_provider"
+      };
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "failed",
+        errorCode: isAbort ? "PROVIDER_TIMEOUT" : "NETWORK_ERROR",
+        safeMessage: isAbort ? "MSG91 WhatsApp request timed out." : "MSG91 WhatsApp network error."
+      };
+    }
+  }
+};
+var DevelopmentMockWhatsAppProvider = class {
+  constructor(sink) {
+    this.name = "mock";
+    this.sink = sink;
+  }
+  isConfigured() {
+    return !isProductionRuntime();
+  }
+  async sendOtp(params) {
+    if (isProductionRuntime()) {
+      return {
+        accepted: false,
+        provider: this.name,
+        deliveryStatus: "rejected",
+        errorCode: "NOT_CONFIGURED",
+        safeMessage: "Mock WhatsApp provider is disabled in production."
+      };
+    }
+    const requestId = `wamock-${crypto6.randomUUID().slice(0, 8)}`;
+    if (this.sink) {
+      this.sink({ mobileE164: params.mobileE164, otpCode: params.otpCode, requestId });
+    }
+    return {
+      accepted: true,
+      provider: this.name,
+      providerRequestId: requestId,
+      deliveryStatus: "accepted_by_provider"
+    };
+  }
+};
+var testWhatsAppProviderOverride = null;
+function createWhatsAppOtpProvider(config, hospitalOverride) {
+  if (!config.isProduction && testWhatsAppProviderOverride) {
+    return testWhatsAppProviderOverride;
+  }
+  if (config.providerName === "meta") {
+    return new MetaCloudAPIProvider({
+      accessToken: hospitalOverride?.accessToken,
+      phoneNumberId: hospitalOverride?.phoneNumberId,
+      apiVersion: hospitalOverride?.apiVersion,
+      templateName: hospitalOverride?.otpTemplateName,
+      timeoutMs: config.timeoutMs
+    });
+  }
+  if (config.providerName === "msg91_whatsapp") {
+    return new MSG91WhatsAppProvider({ timeoutMs: config.timeoutMs });
+  }
+  if (config.providerName === "mock" && config.allowMockInDev && !config.isProduction) {
+    return new DevelopmentMockWhatsAppProvider();
+  }
+  return null;
+}
+function verifyMetaWebhookSignature(rawBody, headerSignature, appSecret) {
+  if (!headerSignature || !appSecret) return false;
+  const cleaned = headerSignature.trim().toLowerCase();
+  const expected = `sha256=${crypto6.createHmac("sha256", appSecret).update(rawBody, "utf8").digest("hex")}`;
+  const a = Buffer.from(cleaned, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto6.timingSafeEqual(a, b);
+}
+function mapWhatsAppDeliveryToOtpStatus(raw) {
+  const s = raw.trim().toLowerCase();
+  if (s === "delivered" || s === "read") return "delivered";
+  if (s === "sent") return "accepted_by_provider";
+  if (s === "failed" || s === "rejected") return "failed";
+  return null;
+}
+
+// server/videoProviders.ts
+import crypto7 from "node:crypto";
+
+// src/utils/googleMeetValidation.ts
+var GOOGLE_MEET_CODE_PATH_RE = /^\/([a-z]{3}-[a-z]{4}-[a-z]{3})\/?$/i;
+function validateGoogleMeetUrl(rawUrl) {
+  if (typeof rawUrl !== "string") {
+    return { valid: false, reason: "Google Meet URL is required." };
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { valid: false, reason: "Google Meet URL is required." };
+  }
+  if (/[\u0000-\u001F\u007F\s]/.test(trimmed)) {
+    return { valid: false, reason: "Google Meet URL contains invalid characters or spaces." };
+  }
+  if (!/^https:\/\//i.test(trimmed)) {
+    return { valid: false, reason: "Only HTTPS Google Meet URLs (https://meet.google.com/...) are allowed." };
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { valid: false, reason: "Enter a valid HTTPS Google Meet URL (e.g., https://meet.google.com/abc-defg-hij)." };
+  }
+  if (parsed.protocol !== "https:") {
+    return { valid: false, reason: "Only HTTPS Google Meet URLs are allowed." };
+  }
+  if (parsed.username || parsed.password) {
+    return { valid: false, reason: "Embedded credentials are not allowed in meeting URLs." };
+  }
+  if (parsed.port) {
+    return { valid: false, reason: "Custom ports are not allowed in Google Meet URLs." };
+  }
+  if (parsed.hostname.toLowerCase() !== "meet.google.com") {
+    return {
+      valid: false,
+      reason: "Only official Google Meet links on meet.google.com are allowed (no external redirects or lookalike domains)."
+    };
+  }
+  if (parsed.search || parsed.hash) {
+    return {
+      valid: false,
+      reason: "Remove query parameters or fragments from the Google Meet URL. Use only https://meet.google.com/xxx-xxxx-xxx."
+    };
+  }
+  const match = parsed.pathname.match(GOOGLE_MEET_CODE_PATH_RE);
+  if (!match) {
+    return {
+      valid: false,
+      reason: "Invalid Google Meet room code. Expected format: https://meet.google.com/abc-defg-hij"
+    };
+  }
+  const meetingCode = match[1].toLowerCase();
+  const normalizedUrl = `https://meet.google.com/${meetingCode}`;
+  return {
+    valid: true,
+    normalizedUrl,
+    meetingCode,
+    maskedUrl: maskMeetingUrl(normalizedUrl)
+  };
+}
+function maskMeetingUrl(url) {
+  if (!url) return "";
+  const trimmed = String(url).trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    const match = parsed.pathname.match(GOOGLE_MEET_CODE_PATH_RE);
+    if (parsed.hostname.toLowerCase() === "meet.google.com" && match) {
+      const code = match[1].toLowerCase();
+      return `https://meet.google.com/${code.slice(0, 3)}-\u2022\u2022\u2022\u2022-${code.slice(-3)}`;
+    }
+    const seg = parsed.pathname.replace(/^\/+/, "");
+    if (seg.length <= 6) return `${parsed.origin}/\u2022\u2022\u2022\u2022`;
+    return `${parsed.origin}/${seg.slice(0, 3)}\u2022\u2022\u2022\u2022${seg.slice(-3)}`;
+  } catch {
+    return "\u2022\u2022\u2022\u2022";
+  }
+}
+
+// server/videoProviders.ts
+var DEFAULT_ALLOWED_MANUAL_HOSTS = [
+  "meet.google.com",
+  "meet.jit.si",
+  "8x8.vc",
+  "zoom.us",
+  "daily.co"
+];
+function getEncryptionKey(serverSecret) {
+  return crypto7.createHash("sha256").update(`taqvion-meeting-enc:${serverSecret}`).digest();
+}
+function encryptMeetingUrl(url, serverSecret) {
+  const iv = crypto7.randomBytes(12);
+  const key = getEncryptionKey(serverSecret);
+  const cipher = crypto7.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(url, "utf8"), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return `${iv.toString("base64url")}.${authTag.toString("base64url")}.${encrypted.toString("base64url")}`;
+}
+function decryptMeetingUrl(cipherText, serverSecret) {
+  try {
+    const parts = cipherText.split(".");
+    if (parts.length !== 3) return null;
+    const [ivB64, tagB64, dataB64] = parts;
+    const key = getEncryptionKey(serverSecret);
+    const decipher = crypto7.createDecipheriv("aes-256-gcm", key, Buffer.from(ivB64, "base64url"));
+    decipher.setAuthTag(Buffer.from(tagB64, "base64url"));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(dataB64, "base64url")),
+      decipher.final()
+    ]);
+    return decrypted.toString("utf8");
+  } catch {
+    return null;
+  }
+}
+function generateOpaqueConsultToken() {
+  return crypto7.randomBytes(24).toString("base64url");
+}
+function hashMeetingUrlForUniqueness(normalizedUrl, serverSecret) {
+  return crypto7.createHmac("sha256", `taqvion-url-uniq:${serverSecret}`).update(normalizedUrl.trim().toLowerCase(), "utf8").digest("hex");
+}
+function normalizeJitsiBaseUrl(raw) {
+  const value = (raw || process.env.JITSI_BASE_URL || "https://meet.jit.si").trim().replace(/\/+$/, "");
+  try {
+    const u = new URL(value);
+    if (u.protocol !== "https:") return "https://meet.jit.si";
+    return u.origin + u.pathname.replace(/\/+$/, "");
+  } catch {
+    return "https://meet.jit.si";
+  }
+}
+function isAllowedManualMeetingUrl(rawUrl, customJitsiBaseUrl) {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { valid: false, reason: "Meeting URL is required." };
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { valid: false, reason: "Enter a valid HTTPS video meeting URL." };
+  }
+  if (parsed.protocol !== "https:") {
+    return { valid: false, reason: "Only HTTPS video meeting links are allowed." };
+  }
+  const host = parsed.hostname.toLowerCase();
+  const allowedHosts = [...DEFAULT_ALLOWED_MANUAL_HOSTS];
+  const jitsiHost = (() => {
+    try {
+      return new URL(normalizeJitsiBaseUrl(customJitsiBaseUrl)).hostname.toLowerCase();
+    } catch {
+      return "";
+    }
+  })();
+  if (jitsiHost && !allowedHosts.includes(jitsiHost)) {
+    allowedHosts.push(jitsiHost);
+  }
+  const extraHosts = (process.env.ALLOWED_MEETING_DOMAINS || "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
+  allowedHosts.push(...extraHosts);
+  const isAllowed = allowedHosts.some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
+  if (!isAllowed) {
+    return {
+      valid: false,
+      reason: "Use a verified provider link (Google Meet, Jitsi Meet, Zoom, or Daily)."
+    };
+  }
+  return { valid: true, normalizedUrl: parsed.toString() };
+}
+function createJitsiMeeting(ctx, baseUrl) {
+  const origin = normalizeJitsiBaseUrl(baseUrl);
+  const rawAppt = (ctx.appointmentId || ctx.teleconsultId || "VISIT").toUpperCase();
+  const cleanAppt = rawAppt.replace(/[^A-Z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 20) || "VISIT";
+  const secureRandom = crypto7.randomBytes(8).toString("hex").toUpperCase();
+  const opaqueRoomId = `HMS-TELE-${cleanAppt}-${secureRandom}`;
+  const roomUrl = `${origin}/${opaqueRoomId}#config.prejoinPageEnabled=true&config.startWithAudioMuted=false&config.startWithVideoMuted=false&config.disableDeepLinking=true&config.localRecording.disable=true&config.fileRecordingsEnabled=false&config.liveStreamingEnabled=false`;
+  return {
+    ok: true,
+    provider: "jitsi",
+    meetingId: opaqueRoomId,
+    meetingUrl: roomUrl,
+    status: "created"
+  };
+}
+async function createGoogleMeetEvent(ctx, creds) {
+  let accessToken = (creds.liveAccessToken || "").trim();
+  const calendarId = (creds.calendarId || "primary").trim() || "primary";
+  if (!accessToken) {
+    if (!creds.clientId || !creds.clientSecret || !creds.refreshToken) {
+      return {
+        ok: false,
+        provider: "google_meet",
+        status: "not_configured",
+        errorCode: "GOOGLE_NOT_CONNECTED",
+        errorMessage: "Google Calendar & Meet is not connected for this hospital. Configure Google OAuth credentials in Admin \u2192 Branding & Integrations, switch to Jitsi Meet, or assign a verified manual link."
+      };
+    }
+    try {
+      const tokenResp = await fetch("https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id: creds.clientId,
+          client_secret: creds.clientSecret,
+          refresh_token: creds.refreshToken,
+          grant_type: "refresh_token"
+        })
+      });
+      const tokenJson = await tokenResp.json().catch(() => ({}));
+      if (!tokenResp.ok || !tokenJson.access_token) {
+        return {
+          ok: false,
+          provider: "google_meet",
+          status: "failed",
+          errorCode: "GOOGLE_AUTH_FAILED",
+          errorMessage: tokenJson.error_description || "Failed to exchange Google OAuth refresh token."
+        };
+      }
+      accessToken = tokenJson.access_token;
+    } catch (err) {
+      return {
+        ok: false,
+        provider: "google_meet",
+        status: "failed",
+        errorCode: "GOOGLE_AUTH_ERROR",
+        errorMessage: err instanceof Error ? err.message : "Network error reaching Google OAuth."
+      };
+    }
+  }
+  const startMs = new Date(ctx.startIso).getTime();
+  const validStart = Number.isNaN(startMs) ? /* @__PURE__ */ new Date() : new Date(startMs);
+  const validEnd = new Date(validStart.getTime() + Math.max(5, Math.min(180, ctx.durationMinutes || 20)) * 6e4);
+  const requestId = `hms-${ctx.teleconsultId || crypto7.randomUUID()}-${Date.now()}`;
+  try {
+    const gResp = await fetch(
+      `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?conferenceDataVersion=1`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          summary: ctx.summary,
+          description: ctx.description,
+          start: { dateTime: validStart.toISOString(), timeZone: ctx.timezone || "Asia/Kolkata" },
+          end: { dateTime: validEnd.toISOString(), timeZone: ctx.timezone || "Asia/Kolkata" },
+          attendees: (ctx.attendeeEmails || []).filter((e) => e.includes("@")).map((email) => ({ email })),
+          conferenceData: {
+            createRequest: {
+              requestId,
+              conferenceSolutionKey: { type: "hangoutsMeet" }
+            }
+          }
+        })
+      }
+    );
+    const eventJson = await gResp.json().catch(() => ({}));
+    if (!gResp.ok) {
+      return {
+        ok: false,
+        provider: "google_meet",
+        status: "failed",
+        errorCode: "GOOGLE_API_ERROR",
+        errorMessage: eventJson?.error?.message || `Google Calendar API error (HTTP ${gResp.status})`
+      };
+    }
+    const meetingUrl = eventJson.hangoutLink || eventJson.conferenceData?.entryPoints?.find((ep) => ep.entryPointType === "video")?.uri;
+    if (!meetingUrl) {
+      return {
+        ok: false,
+        provider: "google_meet",
+        status: "failed",
+        errorCode: "GOOGLE_MEET_MISSING",
+        errorMessage: "Google Calendar event was created, but no Meet link was returned."
+      };
+    }
+    return {
+      ok: true,
+      provider: "google_meet",
+      meetingUrl,
+      meetingId: eventJson.conferenceData?.conferenceId,
+      calendarEventId: eventJson.id,
+      status: "created"
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      provider: "google_meet",
+      status: "failed",
+      errorCode: "GOOGLE_API_ERROR",
+      errorMessage: err instanceof Error ? err.message : "Network error calling Google Calendar API."
+    };
+  }
+}
+async function cancelGoogleMeetEvent(calendarEventId, creds) {
+  if (!calendarEventId || !creds.clientId || !creds.clientSecret || !creds.refreshToken) {
+    return { ok: false, error: "Google Calendar credentials or event ID missing." };
+  }
+  const calendarId = (creds.calendarId || "primary").trim() || "primary";
+  try {
+    const tokenResp = await fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: creds.clientId,
+        client_secret: creds.clientSecret,
+        refresh_token: creds.refreshToken,
+        grant_type: "refresh_token"
+      })
+    });
+    const tokenJson = await tokenResp.json().catch(() => ({}));
+    if (!tokenResp.ok || !tokenJson.access_token) {
+      return { ok: false, error: "Failed to refresh Google OAuth token." };
+    }
+    const delResp = await fetch(
+      `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(calendarEventId)}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${tokenJson.access_token}` }
+      }
+    );
+    if (!delResp.ok && delResp.status !== 404 && delResp.status !== 410) {
+      return { ok: false, error: `Google Calendar cancel failed (HTTP ${delResp.status}).` };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : "Network error cancelling event." };
+  }
+}
+
+// src/api/storage.ts
+var MemoryStorageAdapter = class {
+  constructor() {
+    this.map = /* @__PURE__ */ new Map();
+  }
+  getItem(key) {
+    return this.map.get(key) ?? null;
+  }
+  setItem(key, value) {
+    this.map.set(key, value);
+  }
+  removeItem(key) {
+    this.map.delete(key);
+  }
+};
+var memoryFallback = new MemoryStorageAdapter();
+var activeAdapter = typeof window !== "undefined" && typeof window.localStorage !== "undefined" ? window.localStorage : memoryFallback;
 
 // src/utils/validation.ts
 function maskIdProof(raw) {
@@ -10305,15 +12620,15 @@ function normalizeDepartmentLabel(raw) {
 // server-api.ts
 var DJANGO_BACKEND_URL = (process.env.DJANGO_BACKEND_URL || "").trim().replace(/\/+$/, "");
 var IS_VERCEL = Boolean(process.env.VERCEL);
-var TOKEN_SECRET = process.env.JWT_SECRET || crypto4.randomBytes(32).toString("hex");
-var DATA_DIR = IS_VERCEL ? path.resolve("/tmp", "taqvion-data") : path.resolve(process.cwd(), ".data");
-var BACKUP_DIR = path.resolve(DATA_DIR, "backups");
-var DB_FILE = path.resolve(DATA_DIR, "taqvion_server_db.json");
-var CREDS_FILE = path.resolve(DATA_DIR, "taqvion_server_creds.json");
-var META_FILE = path.resolve(DATA_DIR, "taqvion_server_meta.json");
-var INTEGRATIONS_FILE = path.resolve(DATA_DIR, "taqvion_server_integrations.json");
-var OTP_STATE_FILE = path.resolve(DATA_DIR, "taqvion_server_otp_state.json");
-var LOCAL_SECRET_FILE = path.resolve(DATA_DIR, ".local_signing_secret");
+var TOKEN_SECRET = process.env.JWT_SECRET || crypto8.randomBytes(32).toString("hex");
+var DATA_DIR = IS_VERCEL ? path2.resolve("/tmp", "taqvion-data") : path2.resolve(process.cwd(), ".data");
+var BACKUP_DIR = path2.resolve(DATA_DIR, "backups");
+var DB_FILE = path2.resolve(DATA_DIR, "taqvion_server_db.json");
+var CREDS_FILE = path2.resolve(DATA_DIR, "taqvion_server_creds.json");
+var META_FILE = path2.resolve(DATA_DIR, "taqvion_server_meta.json");
+var INTEGRATIONS_FILE = path2.resolve(DATA_DIR, "taqvion_server_integrations.json");
+var OTP_STATE_FILE = path2.resolve(DATA_DIR, "taqvion_server_otp_state.json");
+var LOCAL_SECRET_FILE = path2.resolve(DATA_DIR, ".local_signing_secret");
 var FOUNDER_USER_ID = "usr-founder-super";
 var FOUNDER_MEMBERSHIP_ID = "mem-founder-super";
 var FOUNDER_USERNAME = "taqvion.founder";
@@ -10339,11 +12654,11 @@ var lastAutoBackupRunMs = 0;
 var sseClients = /* @__PURE__ */ new Set();
 var revokedTokenJtis = /* @__PURE__ */ new Set();
 function ensureDataDirs() {
-  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  fs2.mkdirSync(BACKUP_DIR, { recursive: true });
 }
 function writeFileAtomic(targetPath, content) {
-  const resolved = path.resolve(targetPath);
-  if (!resolved.startsWith(DATA_DIR + path.sep)) {
+  const resolved = path2.resolve(targetPath);
+  if (!resolved.startsWith(DATA_DIR + path2.sep)) {
     throw new Error("Refusing write outside data directory.");
   }
   if (resolved === DB_FILE) markPgDirty("db");
@@ -10352,10 +12667,10 @@ function writeFileAtomic(targetPath, content) {
   else if (resolved === INTEGRATIONS_FILE) markPgDirty("integrations");
   else if (resolved === OTP_STATE_FILE) markPgDirty("otp_state");
   try {
-    fs.mkdirSync(path.dirname(resolved), { recursive: true });
+    fs2.mkdirSync(path2.dirname(resolved), { recursive: true });
     const tmpPath = `${resolved}.tmp-${process.pid}-${Date.now()}`;
-    fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 384 });
-    fs.renameSync(tmpPath, resolved);
+    fs2.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 384 });
+    fs2.renameSync(tmpPath, resolved);
   } catch (err) {
     if (!isPgEnabled()) {
       throw err;
@@ -10363,8 +12678,8 @@ function writeFileAtomic(targetPath, content) {
   }
 }
 function hashPasswordScrypt(password, salt) {
-  const usedSalt = salt || crypto4.randomBytes(16).toString("hex");
-  const derived = crypto4.scryptSync(password, usedSalt, 64).toString("hex");
+  const usedSalt = salt || crypto8.randomBytes(16).toString("hex");
+  const derived = crypto8.scryptSync(password, usedSalt, 64).toString("hex");
   return { salt: usedSalt, hash: derived };
 }
 function isValidCredEntry(entry) {
@@ -10376,29 +12691,29 @@ function verifyPasswordScrypt(password, salt, storedHash) {
   if (typeof salt !== "string" || salt.length === 0) return false;
   if (typeof storedHash !== "string" || !/^[0-9a-f]{128}$/i.test(storedHash)) return false;
   try {
-    const derived = crypto4.scryptSync(password, salt, 64);
+    const derived = crypto8.scryptSync(password, salt, 64);
     const expected = Buffer.from(storedHash, "hex");
     if (derived.length !== expected.length) return false;
-    return crypto4.timingSafeEqual(derived, expected);
+    return crypto8.timingSafeEqual(derived, expected);
   } catch {
     return false;
   }
 }
 function signToken(payload) {
-  const jti = crypto4.randomUUID();
+  const jti = crypto8.randomUUID();
   const exp = Math.floor(Date.now() / 1e3) + 60 * 60 * 12;
   const fullPayload = Buffer.from(JSON.stringify({ ...payload, jti, exp })).toString("base64url");
-  const sig = crypto4.createHmac("sha256", TOKEN_SECRET).update(fullPayload).digest("base64url");
+  const sig = crypto8.createHmac("sha256", TOKEN_SECRET).update(fullPayload).digest("base64url");
   return { token: `${fullPayload}.${sig}`, jti, exp };
 }
 function verifyToken(token) {
   const parts = token.split(".");
   if (parts.length !== 2) return null;
   const [body, sig] = parts;
-  const expectedSig = crypto4.createHmac("sha256", TOKEN_SECRET).update(body).digest("base64url");
+  const expectedSig = crypto8.createHmac("sha256", TOKEN_SECRET).update(body).digest("base64url");
   const a = Buffer.from(sig);
   const b = Buffer.from(expectedSig);
-  if (a.length !== b.length || !crypto4.timingSafeEqual(a, b)) return null;
+  if (a.length !== b.length || !crypto8.timingSafeEqual(a, b)) return null;
   try {
     const parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
     if (typeof parsed.exp !== "number" || parsed.exp < Math.floor(Date.now() / 1e3)) return null;
@@ -10419,7 +12734,7 @@ var pendingPgDirty = /* @__PURE__ */ new Set();
 function getOtpHashSecret() {
   const fromEnv = normalizeEnvValue(process.env.OTP_HASH_SECRET);
   if (fromEnv) return fromEnv;
-  return crypto4.createHash("sha256").update(`otp:${TOKEN_SECRET}`).digest("hex");
+  return crypto8.createHash("sha256").update(`otp:${TOKEN_SECRET}`).digest("hex");
 }
 function persistOtpState() {
   pruneOtpState(serverOtpState);
@@ -10737,14 +13052,14 @@ function sanitizeDbForClient(db) {
 }
 function listBackupFiles() {
   try {
-    if (!fs.existsSync(BACKUP_DIR)) return [];
-    return fs.readdirSync(BACKUP_DIR).filter((f) => f.endsWith(".json")).sort().reverse();
+    if (!fs2.existsSync(BACKUP_DIR)) return [];
+    return fs2.readdirSync(BACKUP_DIR).filter((f) => f.endsWith(".json")).sort().reverse();
   } catch {
     return [];
   }
 }
 function sha256Hex(content) {
-  return crypto4.createHash("sha256").update(content, "utf8").digest("hex");
+  return crypto8.createHash("sha256").update(content, "utf8").digest("hex");
 }
 function createBackupSnapshot(prefix = "auto", force = false) {
   if (IS_VERCEL && prefix === "auto") {
@@ -10766,7 +13081,7 @@ function createBackupSnapshot(prefix = "auto", force = false) {
   const checksum = sha256Hex(payload);
   const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
   const fileName = `${prefix}-rev${serverMeta.revision}-${stamp}.json`;
-  const target = path.resolve(BACKUP_DIR, fileName);
+  const target = path2.resolve(BACKUP_DIR, fileName);
   writeFileAtomic(target, payload);
   const bytes = Buffer.byteLength(payload, "utf8");
   const createdAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -10774,9 +13089,9 @@ function createBackupSnapshot(prefix = "auto", force = false) {
   if (files.length > MAX_ROLLING_BACKUPS) {
     for (const stale of files.slice(MAX_ROLLING_BACKUPS)) {
       try {
-        const stalePath = path.resolve(BACKUP_DIR, stale);
-        if (stalePath.startsWith(BACKUP_DIR + path.sep)) {
-          fs.unlinkSync(stalePath);
+        const stalePath = path2.resolve(BACKUP_DIR, stale);
+        if (stalePath.startsWith(BACKUP_DIR + path2.sep)) {
+          fs2.unlinkSync(stalePath);
         }
       } catch {
       }
@@ -10804,7 +13119,7 @@ function getBackupStatusSummary() {
     maxRollingBackups: MAX_ROLLING_BACKUPS,
     recentBackups: files.slice(0, 8).map((name) => {
       try {
-        const st = fs.statSync(path.resolve(BACKUP_DIR, name));
+        const st = fs2.statSync(path2.resolve(BACKUP_DIR, name));
         return { name, bytes: st.size, createdAt: st.mtime.toISOString() };
       } catch {
         return { name, bytes: 0, createdAt: "" };
@@ -10816,8 +13131,8 @@ function loadServerState() {
   ensureDataDirs();
   if (!normalizeEnvValue(process.env.JWT_SECRET)) {
     try {
-      if (fs.existsSync(LOCAL_SECRET_FILE)) {
-        const persisted = fs.readFileSync(LOCAL_SECRET_FILE, "utf8").trim();
+      if (fs2.existsSync(LOCAL_SECRET_FILE)) {
+        const persisted = fs2.readFileSync(LOCAL_SECRET_FILE, "utf8").trim();
         if (persisted.length >= 32) {
           TOKEN_SECRET = persisted;
         } else {
@@ -10829,27 +13144,27 @@ function loadServerState() {
     } catch {
     }
   }
-  if (fs.existsSync(CREDS_FILE)) {
+  if (fs2.existsSync(CREDS_FILE)) {
     try {
-      serverCreds = JSON.parse(fs.readFileSync(CREDS_FILE, "utf8"));
+      serverCreds = JSON.parse(fs2.readFileSync(CREDS_FILE, "utf8"));
     } catch {
       serverCreds = {};
     }
   } else {
     serverCreds = {};
   }
-  if (fs.existsSync(INTEGRATIONS_FILE)) {
+  if (fs2.existsSync(INTEGRATIONS_FILE)) {
     try {
-      serverIntegrations = JSON.parse(fs.readFileSync(INTEGRATIONS_FILE, "utf8"));
+      serverIntegrations = JSON.parse(fs2.readFileSync(INTEGRATIONS_FILE, "utf8"));
     } catch {
       serverIntegrations = {};
     }
   } else {
     serverIntegrations = {};
   }
-  if (fs.existsSync(OTP_STATE_FILE)) {
+  if (fs2.existsSync(OTP_STATE_FILE)) {
     try {
-      const rawOtp = JSON.parse(fs.readFileSync(OTP_STATE_FILE, "utf8"));
+      const rawOtp = JSON.parse(fs2.readFileSync(OTP_STATE_FILE, "utf8"));
       serverOtpState = {
         version: 1,
         challenges: Array.isArray(rawOtp.challenges) ? rawOtp.challenges : [],
@@ -10863,18 +13178,18 @@ function loadServerState() {
   } else {
     serverOtpState = createEmptyOtpState();
   }
-  if (fs.existsSync(META_FILE)) {
+  if (fs2.existsSync(META_FILE)) {
     try {
-      serverMeta = JSON.parse(fs.readFileSync(META_FILE, "utf8"));
+      serverMeta = JSON.parse(fs2.readFileSync(META_FILE, "utf8"));
       if (!serverMeta.tombstones) serverMeta.tombstones = {};
       if (!Array.isArray(serverMeta.processedMutations)) serverMeta.processedMutations = [];
     } catch {
       serverMeta = { revision: 1, updatedAt: (/* @__PURE__ */ new Date()).toISOString(), processedMutations: [], tombstones: {} };
     }
   }
-  if (fs.existsSync(DB_FILE)) {
+  if (fs2.existsSync(DB_FILE)) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
+      const parsed = JSON.parse(fs2.readFileSync(DB_FILE, "utf8"));
       if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
         serverDb = parsed;
         syncCredsFromUsers(serverDb.users);
@@ -11100,6 +13415,18 @@ function extractAuthClaims(req, allowQueryToken = false) {
       isPatientPortal: true,
       patientId: livePatient.id,
       patientMobile: livePatient.mobile,
+      jti: typeof parsed.jti === "string" ? parsed.jti : void 0,
+      exp: typeof parsed.exp === "number" ? parsed.exp : void 0
+    };
+  }
+  if (parsed.kind === "demo_access" || parsed.isDemoAccess === true) {
+    return {
+      sub: parsed.sub,
+      email: typeof parsed.email === "string" ? parsed.email : "demo@taqvion.in",
+      tenantId: String(parsed.tenantId || "ten-arogya"),
+      hospitalId: String(parsed.hospitalId || "hosp-arogya-1"),
+      isSuperAdmin: false,
+      isDemoAccess: true,
       jti: typeof parsed.jti === "string" ? parsed.jti : void 0,
       exp: typeof parsed.exp === "number" ? parsed.exp : void 0
     };
@@ -11355,7 +13682,7 @@ function appendServerAudit(actor, action, resource, recordId, summary) {
   serverDb.auditSequence = (serverDb.auditSequence || 0) + 1;
   serverDb.auditEvents = serverDb.auditEvents || [];
   serverDb.auditEvents.unshift({
-    id: `aud-${crypto4.randomBytes(6).toString("hex")}`,
+    id: `aud-${crypto8.randomBytes(6).toString("hex")}`,
     tenantId: actor.tenantId,
     hospitalId: actor.hospitalId,
     branchId: actor.branchId,
@@ -11672,7 +13999,7 @@ async function createApiApp() {
       res.setHeader("X-Accel-Buffering", "no");
       res.flushHeaders?.();
       const client = {
-        id: crypto4.randomUUID(),
+        id: crypto8.randomUUID(),
         res,
         userId: claims.sub,
         isSuperAdmin: claims.isSuperAdmin,
@@ -12182,7 +14509,11 @@ async function createApiApp() {
         );
       }
       if (!target) {
-        res.status(404).json({ code: "NOT_FOUND", message: "User not found." });
+        const refLabel = targetEmail || targetUserId;
+        res.status(404).json({
+          code: "NOT_FOUND",
+          message: `User "${refLabel}" was not found on the server.`
+        });
         return;
       }
       if (target.id === FOUNDER_USER_ID && !claims.isSuperAdmin) {
@@ -12618,7 +14949,7 @@ async function createApiApp() {
         const ba = Buffer.from(a, "utf8");
         const bb = Buffer.from(b, "utf8");
         if (ba.length !== bb.length) return false;
-        return crypto4.timingSafeEqual(ba, bb);
+        return crypto8.timingSafeEqual(ba, bb);
       };
       const uhidNorm = rawUhid ? normalizeUhid(rawUhid) : "";
       const dobNorm = rawDob ? normalizeDob(rawDob) : "";
@@ -12800,7 +15131,7 @@ async function createApiApp() {
           ch.status = "invalidated";
         }
       }
-      const challengeId = `potp-${crypto4.randomUUID()}`;
+      const challengeId = `potp-${crypto8.randomUUID()}`;
       const ts = new Date(nowMs).toISOString();
       const expiresAt = new Date(nowMs + cfg.expirySeconds * 1e3).toISOString();
       if (matchedPatients.length === 0) {
@@ -13477,12 +15808,12 @@ async function createApiApp() {
         res.status(404).json({ ok: false, message: "No backup file found yet." });
         return;
       }
-      const target = path.resolve(BACKUP_DIR, path.basename(summary.lastBackupFile));
-      if (!target.startsWith(BACKUP_DIR + path.sep) || !fs.existsSync(target)) {
+      const target = path2.resolve(BACKUP_DIR, path2.basename(summary.lastBackupFile));
+      if (!target.startsWith(BACKUP_DIR + path2.sep) || !fs2.existsSync(target)) {
         res.status(404).json({ ok: false, message: "Latest backup file is missing from disk." });
         return;
       }
-      const raw = fs.readFileSync(target, "utf8");
+      const raw = fs2.readFileSync(target, "utf8");
       const actualChecksum = sha256Hex2(raw);
       const parsed = JSON.parse(raw);
       const valid = Boolean(parsed?.db?.schemaVersion === 11 && Array.isArray(parsed.db.tenants));
@@ -13839,12 +16170,12 @@ async function createApiApp() {
     const isValidWhatsAppE164 = (digits) => {
       return /^[1-9]\d{6,14}$/.test(digits);
     };
-    const sha256Hex2 = (value) => crypto4.createHash("sha256").update(value).digest("hex");
+    const sha256Hex2 = (value) => crypto8.createHash("sha256").update(value).digest("hex");
     const safeEqualsHex = (a, b) => {
       const bufA = Buffer.from(a, "utf8");
       const bufB = Buffer.from(b, "utf8");
       if (bufA.length !== bufB.length) return false;
-      return crypto4.timingSafeEqual(bufA, bufB);
+      return crypto8.timingSafeEqual(bufA, bufB);
     };
     const getOriginForLinks = (req) => {
       const appUrl = (process.env.APP_URL || "").trim().replace(/\/+$/, "");
@@ -14426,9 +16757,9 @@ async function createApiApp() {
         let patientJoinUrl2 = "";
         if (!activeTok || !consultJoinUrl2) {
           const opaqueJoinToken2 = generateOpaqueConsultToken();
-          const tokenHash2 = crypto4.createHash("sha256").update(opaqueJoinToken2, "utf8").digest("hex");
+          const tokenHash2 = crypto8.createHash("sha256").update(opaqueJoinToken2, "utf8").digest("hex");
           existingTokens.push({
-            id: `cjt-${crypto4.randomUUID().slice(0, 12)}`,
+            id: `cjt-${crypto8.randomUUID().slice(0, 12)}`,
             tokenHash: tokenHash2,
             tenantId,
             hospitalId,
@@ -14526,9 +16857,9 @@ async function createApiApp() {
         }
       }
       const opaqueJoinToken = generateOpaqueConsultToken();
-      const tokenHash = crypto4.createHash("sha256").update(opaqueJoinToken, "utf8").digest("hex");
+      const tokenHash = crypto8.createHash("sha256").update(opaqueJoinToken, "utf8").digest("hex");
       existingTokens.push({
-        id: `cjt-${crypto4.randomUUID().slice(0, 12)}`,
+        id: `cjt-${crypto8.randomUUID().slice(0, 12)}`,
         tokenHash,
         tenantId,
         hospitalId,
@@ -15134,7 +17465,7 @@ async function createApiApp() {
         );
       } else {
         saved = {
-          id: `dmc-${crypto4.randomUUID().slice(0, 12)}`,
+          id: `dmc-${crypto8.randomUUID().slice(0, 12)}`,
           tenantId: ctx.tenantId,
           hospitalId,
           branchId: docInfo.branchId,
@@ -15759,8 +18090,8 @@ async function createApiApp() {
           room.peers.delete(existingId);
         }
       }
-      const peerId = `${role === "doctor" ? "doc" : "pat"}-${crypto4.randomBytes(6).toString("hex")}`;
-      const peerSecret = crypto4.randomBytes(18).toString("base64url");
+      const peerId = `${role === "doctor" ? "doc" : "pat"}-${crypto8.randomBytes(6).toString("hex")}`;
+      const peerSecret = crypto8.randomBytes(18).toString("base64url");
       room.peers.set(peerId, { peerId, peerSecret, role, displayName, lastSeenMs: nowMs });
       room.updatedMs = nowMs;
       if (tc) {
@@ -16165,8 +18496,8 @@ async function createApiApp() {
         return;
       }
       const ts = (/* @__PURE__ */ new Date()).toISOString();
-      const teleconsultId = `tele-${crypto4.randomBytes(6).toString("hex")}`;
-      const appointmentId = `apt-${crypto4.randomBytes(6).toString("hex")}`;
+      const teleconsultId = `tele-${crypto8.randomBytes(6).toString("hex")}`;
+      const appointmentId = `apt-${crypto8.randomBytes(6).toString("hex")}`;
       const roomCode = `TELE-${(sch.branchId || "HOSP").replace("br-", "").toUpperCase()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
       const appt = {
         id: appointmentId,
@@ -16246,10 +18577,10 @@ async function createApiApp() {
             const expiryHours = Math.max(1, Math.min(168, Number(hospRec.whatsapp?.consultLinkExpiryHours) || 24));
             const expiresAt = new Date(Date.now() + expiryHours * 60 * 60 * 1e3).toISOString();
             const opaqueJoinToken = generateOpaqueConsultToken();
-            const tokenHash = crypto4.createHash("sha256").update(opaqueJoinToken, "utf8").digest("hex");
+            const tokenHash = crypto8.createHash("sha256").update(opaqueJoinToken, "utf8").digest("hex");
             const encryptedUrl = encryptMeetingUrl(canonicalMeetUrl, getOtpHashSecret());
             existingTokens.push({
-              id: `cjt-${crypto4.randomUUID().slice(0, 12)}`,
+              id: `cjt-${crypto8.randomUUID().slice(0, 12)}`,
               tokenHash,
               tenantId: claims.tenantId,
               hospitalId: sch.hospitalId,
@@ -16377,7 +18708,7 @@ async function createApiApp() {
       const startMs = new Date(startIso).getTime();
       const validStart = Number.isNaN(startMs) ? /* @__PURE__ */ new Date() : new Date(startMs);
       const validEnd = new Date(validStart.getTime() + durationMinutes * 6e4);
-      const requestId = `hms-${teleconsultId || crypto4.randomUUID()}-${Date.now()}`;
+      const requestId = `hms-${teleconsultId || crypto8.randomUUID()}-${Date.now()}`;
       try {
         const gResp = await fetch(
           `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?conferenceDataVersion=1`,
@@ -16623,7 +18954,7 @@ async function createApiApp() {
         result = {
           ok: true,
           provider: "manual",
-          meetingId: `manual-${crypto4.randomBytes(6).toString("hex")}`,
+          meetingId: `manual-${crypto8.randomBytes(6).toString("hex")}`,
           meetingUrl: check.normalizedUrl,
           status: "created"
         };
@@ -16698,13 +19029,13 @@ async function createApiApp() {
       const hospRec = serverIntegrations[hospitalId] || { hospitalId, tenantId: access.tenantId };
       const existingTokens = hospRec.consultJoinTokens || [];
       const existingUrlToken = tc?.consultJoinUrl?.match(/\/(?:consult\/join|teleconsult\/patient)\/([A-Za-z0-9_-]+)/)?.[1] || "";
-      const existingUrlHash = existingUrlToken ? crypto4.createHash("sha256").update(existingUrlToken, "utf8").digest("hex") : "";
+      const existingUrlHash = existingUrlToken ? crypto8.createHash("sha256").update(existingUrlToken, "utf8").digest("hex") : "";
       const nowMsForPreserve = Date.now();
       const canPreserveToken = Boolean(
         isManualDoctorMeet && existingUrlToken && existingUrlHash && teleconsultId && tc && (tc.status === "booked" || tc.status === "patient_waiting" || tc.status === "in_consultation")
       );
       const preservedTok = canPreserveToken ? existingTokens.find(
-        (tok) => tok.teleconsultId === teleconsultId && tok.hospitalId === hospitalId && tok.tenantId === access.tenantId && tok.doctorId === assignedDoctorId && !tok.revokedAt && Date.parse(tok.expiresAt) > nowMsForPreserve && tok.tokenHash.length === existingUrlHash.length && crypto4.timingSafeEqual(Buffer.from(tok.tokenHash, "hex"), Buffer.from(existingUrlHash, "hex"))
+        (tok) => tok.teleconsultId === teleconsultId && tok.hospitalId === hospitalId && tok.tenantId === access.tenantId && tok.doctorId === assignedDoctorId && !tok.revokedAt && Date.parse(tok.expiresAt) > nowMsForPreserve && tok.tokenHash.length === existingUrlHash.length && crypto8.timingSafeEqual(Buffer.from(tok.tokenHash, "hex"), Buffer.from(existingUrlHash, "hex"))
       ) : void 0;
       let opaqueJoinToken;
       let tokenPreserved = false;
@@ -16722,7 +19053,7 @@ async function createApiApp() {
         ];
       } else {
         opaqueJoinToken = generateOpaqueConsultToken();
-        const tokenHash = crypto4.createHash("sha256").update(opaqueJoinToken, "utf8").digest("hex");
+        const tokenHash = crypto8.createHash("sha256").update(opaqueJoinToken, "utf8").digest("hex");
         for (const tok of existingTokens) {
           if (teleconsultId && tok.teleconsultId === teleconsultId && !tok.revokedAt) {
             tok.revokedAt = ts;
@@ -16732,12 +19063,12 @@ async function createApiApp() {
         const slotTime = tc?.slotTime || linkedAppt?.slotTime || "09:00";
         const safePatientName = String(tc?.patientName || linkedAppt?.patientName || req.body?.patientName || "Patient").trim().slice(0, 80);
         existingTokens.push({
-          id: `cjt-${crypto4.randomUUID().slice(0, 12)}`,
+          id: `cjt-${crypto8.randomUUID().slice(0, 12)}`,
           tokenHash,
           tenantId: access.tenantId,
           hospitalId,
           branchId: tc?.branchId || linkedAppt?.branchId || "",
-          teleconsultId: teleconsultId || appointmentId || `tc-${crypto4.randomUUID().slice(0, 8)}`,
+          teleconsultId: teleconsultId || appointmentId || `tc-${crypto8.randomUUID().slice(0, 8)}`,
           appointmentId: appointmentId || tc?.appointmentId || "",
           patientId: tc?.patientId || linkedAppt?.patientId,
           patientName: safePatientName,
@@ -16863,10 +19194,10 @@ async function createApiApp() {
     const resolveConsultJoinToken = (rawToken) => {
       const cleaned = String(rawToken || "").trim();
       if (cleaned.length < 16) return null;
-      const hashHex = crypto4.createHash("sha256").update(cleaned, "utf8").digest("hex");
+      const hashHex = crypto8.createHash("sha256").update(cleaned, "utf8").digest("hex");
       for (const [hospitalId, rec] of Object.entries(serverIntegrations)) {
         const tok = (rec.consultJoinTokens || []).find(
-          (t) => t.tokenHash.length === hashHex.length && crypto4.timingSafeEqual(Buffer.from(t.tokenHash, "hex"), Buffer.from(hashHex, "hex"))
+          (t) => t.tokenHash.length === hashHex.length && crypto8.timingSafeEqual(Buffer.from(t.tokenHash, "hex"), Buffer.from(hashHex, "hex"))
         );
         if (tok) {
           return { hospitalId, rec, tok };
@@ -17445,7 +19776,7 @@ async function createApiApp() {
         variables
       });
       const logEntry = {
-        id: `wa-${crypto4.randomUUID().slice(0, 10)}`,
+        id: `wa-${crypto8.randomUUID().slice(0, 10)}`,
         tenantId: access.tenantId,
         hospitalId,
         branchId: req.body?.branchId ? String(req.body.branchId) : void 0,
@@ -17631,7 +19962,7 @@ async function createApiApp() {
         variables: input.variables
       });
       const logEntry = {
-        id: `wa-${crypto4.randomUUID().slice(0, 10)}`,
+        id: `wa-${crypto8.randomUUID().slice(0, 10)}`,
         tenantId: input.tenantId,
         hospitalId: input.hospitalId,
         branchId: input.branchId,
@@ -17847,7 +20178,7 @@ async function createApiApp() {
         (s) => s.tenantId === hosp.tenantId && s.doctorId === doctor.id && s.deletedAt === null
       );
       const departmentName = departmentNameInput || opdSch?.departmentName || doctor.departmentName || "General Medicine";
-      const guestPatId = `pat-gst-${crypto4.randomUUID().slice(0, 8)}`;
+      const guestPatId = `pat-gst-${crypto8.randomUUID().slice(0, 8)}`;
       const uhidSeq = (serverDb.patients || []).filter((p) => p.tenantId === hosp.tenantId).length + 1;
       const uhid = `${branch.code}/GST/${String(uhidSeq).padStart(5, "0")}`;
       const newPatient = {
@@ -17877,7 +20208,7 @@ async function createApiApp() {
         deletedAt: null
       };
       serverDb.patients.unshift(newPatient);
-      const aptId = `apt-gst-${crypto4.randomUUID().slice(0, 8)}`;
+      const aptId = `apt-gst-${crypto8.randomUUID().slice(0, 8)}`;
       const newApt = {
         id: aptId,
         tenantId: hosp.tenantId,
@@ -17910,8 +20241,8 @@ async function createApiApp() {
         const teleSch = (serverDb.teleconsultSchedules || []).find(
           (s) => s.tenantId === hosp.tenantId && s.doctorId === doctor.id && s.deletedAt === null
         );
-        teleconsultId = `tc-gst-${crypto4.randomUUID().slice(0, 8)}`;
-        const roomCode = `GST-${crypto4.randomBytes(3).toString("hex").toUpperCase()}`;
+        teleconsultId = `tc-gst-${crypto8.randomUUID().slice(0, 8)}`;
+        const roomCode = `GST-${crypto8.randomBytes(3).toString("hex").toUpperCase()}`;
         serverDb.teleconsultSessions.unshift({
           id: teleconsultId,
           tenantId: hosp.tenantId,
@@ -17946,12 +20277,12 @@ async function createApiApp() {
           deletedAt: null
         });
       }
-      const rawTrackingToken = crypto4.randomBytes(24).toString("base64url");
-      const rawInviteToken = crypto4.randomBytes(24).toString("base64url");
+      const rawTrackingToken = crypto8.randomBytes(24).toString("base64url");
+      const rawInviteToken = crypto8.randomBytes(24).toString("base64url");
       const expiresAt = new Date(Date.now() + 1e3 * 60 * 60 * 24 * 7).toISOString();
-      const handoffCode = String(crypto4.randomInt(1e5, 999999));
+      const handoffCode = String(crypto8.randomInt(1e5, 999999));
       const inviteRecord = {
-        id: `ginv-${crypto4.randomUUID().slice(0, 8)}`,
+        id: `ginv-${crypto8.randomUUID().slice(0, 8)}`,
         tenantId: hosp.tenantId,
         hospitalId: hosp.id,
         branchId: branch.id,
@@ -18155,8 +20486,8 @@ async function createApiApp() {
         res.status(429).json({ code: "RATE_LIMITED", message: "Please wait 30 seconds before requesting another OTP." });
         return;
       }
-      const otpCode = String(crypto4.randomInt(1e5, 999999));
-      const salt = crypto4.randomBytes(16).toString("hex");
+      const otpCode = String(crypto8.randomInt(1e5, 999999));
+      const salt = crypto8.randomBytes(16).toString("hex");
       const otpHash = sha256Hex2(`${salt}:${otpCode}`);
       const ts = (/* @__PURE__ */ new Date()).toISOString();
       invite.otpHash = otpHash;
@@ -18396,9 +20727,9 @@ async function createApiApp() {
       const pat = (serverDb.patients || []).find((p) => p.id === apt.patientId);
       const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId);
       const tc = (serverDb.teleconsultSessions || []).find((t) => t.appointmentId === apt.id && t.deletedAt === null);
-      const rawInviteToken = crypto4.randomBytes(24).toString("base64url");
-      const rawTrackingToken = crypto4.randomBytes(24).toString("base64url");
-      const handoffCode = String(crypto4.randomInt(1e5, 999999));
+      const rawInviteToken = crypto8.randomBytes(24).toString("base64url");
+      const rawTrackingToken = crypto8.randomBytes(24).toString("base64url");
+      const handoffCode = String(crypto8.randomInt(1e5, 999999));
       const ts = (/* @__PURE__ */ new Date()).toISOString();
       const expiresAt = new Date(Date.now() + 1e3 * 60 * 60 * 24 * 7).toISOString();
       const waPhone = normalizePhoneE164(recipientPhoneOverride || pat?.mobile || "");
@@ -18414,7 +20745,7 @@ async function createApiApp() {
         invite.updatedAt = ts;
       } else {
         invite = {
-          id: `ginv-${crypto4.randomUUID().slice(0, 8)}`,
+          id: `ginv-${crypto8.randomUUID().slice(0, 8)}`,
           tenantId: access.tenantId,
           hospitalId,
           branchId: apt.branchId,
@@ -18843,7 +21174,7 @@ async function createApiApp() {
       }
       const ts = (/* @__PURE__ */ new Date()).toISOString();
       const submission = {
-        id: `pmsub-${crypto4.randomUUID().slice(0, 12)}`,
+        id: `pmsub-${crypto8.randomUUID().slice(0, 12)}`,
         tenantId: access.tenantId,
         hospitalId,
         branchId: String(body.branchId || "").trim() || void 0,
@@ -19420,6 +21751,333 @@ async function createApiApp() {
         validatorScope: "LOCAL_STRUCTURAL_R4_ONLY",
         nhaValidatorConnected: false
       });
+    });
+    const demoAccess = createDemoAccessController({
+      dataDir: DATA_DIR,
+      getServerDb: () => serverDb,
+      hashPasswordScrypt,
+      verifyPasswordScrypt,
+      signToken: (payload, ttlSeconds) => {
+        const jti = crypto8.randomUUID();
+        const ttl = typeof ttlSeconds === "number" && ttlSeconds > 0 ? ttlSeconds : 60 * 60 * 12;
+        const exp = Math.floor(Date.now() / 1e3) + ttl;
+        const fullPayload = Buffer.from(JSON.stringify({ ...payload, jti, exp })).toString("base64url");
+        const sig = crypto8.createHmac("sha256", TOKEN_SECRET).update(fullPayload).digest("base64url");
+        return { token: `${fullPayload}.${sig}`, jti, exp };
+      },
+      verifyToken,
+      revokeJti: (jti) => {
+        revokedTokenJtis.add(jti);
+      },
+      requireSuperAdmin: (req, res) => {
+        const claims = requireAuth(req, res);
+        if (!claims) return null;
+        if (!claims.isSuperAdmin || claims.isDemoAccess) {
+          res.status(403).json({ code: "FORBIDDEN", message: "Founder / Platform Super Admin privilege required." });
+          return null;
+        }
+        return { sub: claims.sub, email: claims.email, userName: getActorName(claims) };
+      },
+      writeFileAtomic
+    });
+    demoAccess.registerRoutes(app);
+    app.post("/api/v1/platform/tenants/provision", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!claims.isSuperAdmin || claims.isDemoAccess) {
+        res.status(403).json({
+          code: "FORBIDDEN",
+          message: "Only Platform Super Admin (Founder) can provision real hospital tenants."
+        });
+        return;
+      }
+      if (!serverMeta.provisionedIdempotency) {
+        serverMeta.provisionedIdempotency = {};
+      }
+      const result = provisionTenantAtomic(
+        {
+          db: serverDb,
+          founderUserId: FOUNDER_USER_ID,
+          founderEmail: getFounderEmail(),
+          hashPasswordScrypt,
+          saveUserCredentials: (userId, email, salt, hash, ts) => {
+            serverCreds[userId] = { userId, email, salt, hash, source: "setup", updatedAt: ts };
+            writeFileAtomic(CREDS_FILE, JSON.stringify(serverCreds, null, 2));
+          },
+          idempotencyMap: serverMeta.provisionedIdempotency,
+          actorUserId: claims.sub
+        },
+        req.body && typeof req.body === "object" ? req.body : {}
+      );
+      if (!result.ok) {
+        res.status(result.status).json({ ok: false, code: result.code, message: result.message });
+        return;
+      }
+      if (!result.deduplicated) {
+        appendServerAudit(
+          {
+            userId: claims.sub,
+            userName: getActorName(claims),
+            actorRole: "Platform Super Admin",
+            tenantId: result.tenant.id,
+            hospitalId: result.hospital.id,
+            branchId: result.branch.id
+          },
+          "create",
+          "tenants",
+          result.tenant.id,
+          `Provisioned hospital tenant "${result.tenant.name}" (${result.hospital.code})`
+        );
+        persistServerState(void 0, null, true);
+      }
+      res.status(result.status).json({
+        ok: true,
+        deduplicated: result.deduplicated,
+        tenant: result.tenant,
+        hospital: result.hospital,
+        branch: result.branch,
+        owner: result.owner,
+        revision: serverMeta.revision,
+        updatedAt: serverMeta.updatedAt,
+        db: filterDbForAllowedTenants(serverDb, null)
+      });
+    });
+    app.get("/api/v1/patient-portal/feedback", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!claims.isPatientPortal || !claims.patientId) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Patient portal session required." });
+        return;
+      }
+      const requestedPatientId = String(req.query.patientId || claims.patientId).trim();
+      if (requestedPatientId !== claims.patientId) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Cannot access another patient\u2019s feedback records." });
+        return;
+      }
+      const tickets = listPatientFeedbackTickets(serverDb, claims.tenantId, claims.hospitalId, claims.patientId);
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ ok: true, tickets });
+    });
+    app.post("/api/v1/patient-portal/feedback", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!claims.isPatientPortal || !claims.patientId) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Patient portal session required." });
+        return;
+      }
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const requestedPatientId = String(body.patientId || claims.patientId).trim();
+      if (requestedPatientId !== claims.patientId) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Cannot submit feedback for another patient." });
+        return;
+      }
+      if (!serverMeta.grievanceSequences) {
+        serverMeta.grievanceSequences = {};
+      }
+      const out = createPatientFeedbackTicket({
+        db: serverDb,
+        tenantId: claims.tenantId,
+        hospitalId: claims.hospitalId,
+        patientId: claims.patientId,
+        sequencesMap: serverMeta.grievanceSequences,
+        rating: Number(body.rating ?? 5),
+        category: body.category,
+        subject: String(body.subject || ""),
+        comments: String(body.comments || body.description || ""),
+        id: typeof body.id === "string" ? body.id : void 0,
+        ticketNumber: typeof body.ticketNumber === "string" ? body.ticketNumber : void 0,
+        createdAt: typeof body.createdAt === "string" ? body.createdAt : void 0
+      });
+      if (!out.ok) {
+        res.status(out.status).json({ ok: false, code: out.code, message: out.message });
+        return;
+      }
+      if (!out.deduplicated) {
+        appendServerAudit(
+          {
+            userId: claims.patientId,
+            userName: out.ticket.complainantName,
+            actorRole: "patient_portal",
+            tenantId: claims.tenantId,
+            hospitalId: claims.hospitalId,
+            branchId: out.ticket.branchId
+          },
+          "create",
+          "grievance",
+          out.ticket.id,
+          `Patient feedback submitted (${out.ticket.ticketNumber})`
+        );
+        persistServerState(void 0, /* @__PURE__ */ new Set([claims.tenantId]), false);
+      }
+      res.status(out.deduplicated ? 200 : 201).json({
+        ok: true,
+        ticket: out.ticket,
+        deduplicated: out.deduplicated
+      });
+    });
+    app.post("/api/v1/patient-portal/feedback/reconcile", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!claims.isPatientPortal || !claims.patientId) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Patient portal session required." });
+        return;
+      }
+      if (!serverMeta.grievanceSequences) {
+        serverMeta.grievanceSequences = {};
+      }
+      const incoming = Array.isArray(req.body?.tickets) ? req.body.tickets : [];
+      let migratedCount = 0;
+      let skippedCount = 0;
+      for (const raw of incoming) {
+        if (!raw || typeof raw !== "object") {
+          skippedCount += 1;
+          continue;
+        }
+        const item = raw;
+        const targetPid = String(item.patientId || "").trim();
+        if (targetPid && targetPid !== claims.patientId) {
+          skippedCount += 1;
+          continue;
+        }
+        const out = createPatientFeedbackTicket({
+          db: serverDb,
+          tenantId: claims.tenantId,
+          hospitalId: claims.hospitalId,
+          patientId: claims.patientId,
+          sequencesMap: serverMeta.grievanceSequences,
+          rating: Number(item.patientRating ?? item.rating ?? 5),
+          category: item.category,
+          subject: String(item.subject || "Patient Feedback"),
+          comments: String(item.description || item.comments || "Migrated feedback"),
+          id: typeof item.id === "string" ? item.id : void 0,
+          ticketNumber: typeof item.ticketNumber === "string" ? item.ticketNumber : void 0,
+          createdAt: typeof item.createdAt === "string" ? item.createdAt : void 0
+        });
+        if (!out.ok || out.deduplicated) {
+          skippedCount += 1;
+          if (out.ok && out.ticket.ticketNumber) {
+            bumpGrievanceSequenceFromTicketNumber(
+              serverDb,
+              claims.tenantId,
+              claims.hospitalId,
+              out.ticket.ticketNumber,
+              serverMeta.grievanceSequences
+            );
+          }
+        } else {
+          migratedCount += 1;
+        }
+      }
+      if (migratedCount > 0) {
+        persistServerState(void 0, /* @__PURE__ */ new Set([claims.tenantId]), false);
+      }
+      const tickets = listPatientFeedbackTickets(serverDb, claims.tenantId, claims.hospitalId, claims.patientId);
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ ok: true, migratedCount, skippedCount, tickets });
+    });
+    app.post("/api/v1/patient-portal/feedback/:ticketId/acknowledge", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!claims.isPatientPortal || !claims.patientId) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Patient portal session required." });
+        return;
+      }
+      const ticketId = String(req.params.ticketId || "").trim();
+      const ticket = (serverDb.grievanceTickets || []).find(
+        (t) => t.id === ticketId && t.deletedAt === null && t.tenantId === claims.tenantId && t.hospitalId === claims.hospitalId && t.patientId === claims.patientId
+      );
+      if (!ticket) {
+        res.status(404).json({ code: "NOT_FOUND", message: "Feedback ticket not found for this patient." });
+        return;
+      }
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      ticket.status = "acknowledged";
+      ticket.patientAcknowledged = true;
+      ticket.patientAcknowledgedAt = ts;
+      if (typeof req.body?.rating === "number" && Number.isFinite(req.body.rating)) {
+        ticket.patientRating = Math.min(5, Math.max(1, Math.round(req.body.rating)));
+      }
+      if (typeof req.body?.comment === "string" && req.body.comment.trim()) {
+        ticket.patientFeedbackComment = req.body.comment.trim().slice(0, 1e3);
+      }
+      ticket.updatedAt = ts;
+      ticket.updatedBy = claims.patientId;
+      ticket.version = (ticket.version || 1) + 1;
+      persistServerState(void 0, /* @__PURE__ */ new Set([claims.tenantId]), false);
+      res.json({ ok: true, ticket });
+    });
+    app.get("/api/v1/patient-portal/ai/health", async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!claims.isPatientPortal || !claims.patientId) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Patient portal session required." });
+        return;
+      }
+      const health = await checkGeminiHealth({ liveVerify: false });
+      res.setHeader("Cache-Control", "no-store");
+      res.json({
+        ok: true,
+        status: health.status,
+        configured: health.configured,
+        isDemoFallback: health.isDemoFallback,
+        reason: health.reason
+      });
+    });
+    app.post("/api/v1/patient-portal/ai/chat", async (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      if (!claims.isPatientPortal || !claims.patientId) {
+        res.status(403).json({ code: "FORBIDDEN", message: "Patient portal session required." });
+        return;
+      }
+      const requestedPatientId = String(req.body?.patientId || claims.patientId).trim();
+      const requestedHospitalId = String(req.body?.hospitalId || claims.hospitalId).trim();
+      if (requestedPatientId !== claims.patientId || requestedHospitalId !== claims.hospitalId) {
+        res.status(403).json({
+          code: "FORBIDDEN",
+          message: "Patient assistant can only access your own hospital account."
+        });
+        return;
+      }
+      const summary = buildPatientSafeSummary(
+        serverDb,
+        claims.tenantId,
+        claims.hospitalId,
+        claims.patientId
+      );
+      try {
+        const out = await runPatientAiChat({
+          message: String(req.body?.message || ""),
+          language: typeof req.body?.language === "string" ? req.body.language : void 0,
+          mode: req.body?.mode === "demo" ? "demo" : "live",
+          summary
+        });
+        appendServerAudit(
+          {
+            userId: claims.patientId,
+            userName: "Patient Portal User",
+            actorRole: "patient_portal",
+            tenantId: claims.tenantId,
+            hospitalId: claims.hospitalId
+          },
+          "create",
+          "patient_portal",
+          claims.patientId,
+          `Patient AI (${out.responseKind}, lang=${out.language}, mode=${out.isDemoFallback ? "demo" : "live"})`
+        );
+        res.setHeader("Cache-Control", "no-store");
+        res.json(out);
+      } catch (err) {
+        const raw = err instanceof Error ? err.message : "Patient assistant error.";
+        const status = raw.startsWith("INVALID_MESSAGE:") ? 400 : raw.startsWith("GEMINI_NOT_CONFIGURED:") ? 503 : 502;
+        const code = raw.startsWith("INVALID_MESSAGE:") ? "INVALID_MESSAGE" : raw.startsWith("GEMINI_NOT_CONFIGURED:") ? "GEMINI_NOT_CONFIGURED" : "GEMINI_UNAVAILABLE";
+        res.status(status).json({
+          ok: false,
+          code,
+          status: code === "GEMINI_NOT_CONFIGURED" ? "DEMO MODE" : "AI UNAVAILABLE",
+          message: raw.replace(/^[A-Z_]+:\s*/, "")
+        });
+      }
     });
   }
   return app;

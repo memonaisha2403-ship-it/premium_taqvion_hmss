@@ -33,15 +33,23 @@ export interface AiChatHistoryItem {
   text: string;
 }
 
+export type AiResponseKind =
+  | 'workflow_guidance'
+  | 'operational_assistance'
+  | 'clinical_draft'
+  | 'patient_guidance'
+  | 'emergency_redirect';
+
 export interface AiChatResponse {
   ok: boolean;
   status: AiHealthStatus;
   isDemoFallback: boolean;
-  isAiDraft: true;
-  requiresClinicianReview: boolean;
+  isAiDraft?: boolean;
+  responseKind?: AiResponseKind;
+  requiresClinicianReview?: boolean;
   provider: string;
   model: string;
-  panelContext: AiPanelContext;
+  panelContext?: AiPanelContext;
   language?: AiLanguage;
   reply: string;
   warnings: string[];
@@ -127,5 +135,32 @@ export const aiClient = {
       body: JSON.stringify(input),
     });
     return readJsonOrThrow<{ ok: boolean; feature: string; enabled: boolean; features: Record<string, boolean> }>(res);
+  },
+
+  async patientHealth(): Promise<{
+    ok: boolean;
+    status: AiHealthStatus;
+    configured: boolean;
+    isDemoFallback: boolean;
+    reason: string;
+  }> {
+    const res = await fetch('/api/v1/patient-portal/ai/health', {
+      headers: authHeaders(),
+      cache: 'no-store',
+    });
+    return readJsonOrThrow(res);
+  },
+
+  async patientChat(input: {
+    message: string;
+    language?: AiLanguage;
+    mode?: 'live' | 'demo';
+  }): Promise<AiChatResponse> {
+    const res = await fetch('/api/v1/patient-portal/ai/chat', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify(input),
+    });
+    return readJsonOrThrow<AiChatResponse>(res);
   },
 };
