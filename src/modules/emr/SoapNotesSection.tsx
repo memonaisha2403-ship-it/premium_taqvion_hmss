@@ -173,7 +173,7 @@ export function SoapNotesSection({ encounter, templates, attendingDoctors, onRef
             <div className="flex flex-wrap items-center gap-2">
               <Sparkles className="h-4 w-4 text-[#020B2D]" />
               <span className="text-xs font-bold text-[#020B2D]">
-                Assistive AI Visit Note Draft (Mock Provider · taqvion-mock-assist-v1)
+                Assistive AI Visit Note Draft (AI DRAFT — Clinician Edit &amp; Review Required)
               </span>
               {encounter.aiDraftLogId && (
                 <StatusChip

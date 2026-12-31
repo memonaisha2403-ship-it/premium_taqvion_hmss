@@ -471,6 +471,7 @@ export const ROLE_TEMPLATES: Record<
       'radiology.print',
       'blood_bank.view', 'blood_bank.create', 'blood_bank.update', 'blood_bank.print',
       'infection_control.view', 'infection_control.create',
+      'ai_assistant.view', 'ai_assistant.create',
     ],
   },
   pathologist: {
@@ -495,6 +496,7 @@ export const ROLE_TEMPLATES: Record<
       'blood_bank.view', 'blood_bank.create', 'blood_bank.update', 'blood_bank.approve', 'blood_bank.sign', 'blood_bank.print',
       'infection_control.view', 'infection_control.create', 'infection_control.approve',
       'quality.view', 'quality.create',
+      'ai_assistant.view', 'ai_assistant.create',
     ],
   },
   pharmacist: {
@@ -515,6 +517,7 @@ export const ROLE_TEMPLATES: Record<
       'ipd.update',
       'beds.view',
       'quality.view', 'quality.create',
+      'ai_assistant.view', 'ai_assistant.create',
     ],
   },
   store_manager: {
