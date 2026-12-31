@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
@@ -10,7 +10,19 @@ import { TopBar } from './TopBar';
 import { ToastContainer } from '../ui/ToastContainer';
 import { OfflineIndicator } from './OfflineIndicator';
 import { ErrorBoundary } from './ErrorBoundary';
-import { FloatingAiAssistant } from '../ai/FloatingAiAssistant';
+
+const FLOATING_AI_ASSISTANT_ENABLED =
+  String(
+    (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_FLOATING_AI_ASSISTANT_ENABLED || ''
+  ).toLowerCase() === 'true';
+
+const LazyFloatingAiAssistant = FLOATING_AI_ASSISTANT_ENABLED
+  ? lazy(() =>
+      import('../ai/FloatingAiAssistant').then((m) => ({
+        default: m.FloatingAiAssistant,
+      }))
+    )
+  : null;
 
 export function AppShell({ children }: { children: ReactNode }) {
   const location = useLocation();
@@ -136,7 +148,13 @@ export function AppShell({ children }: { children: ReactNode }) {
       </div>
       <ToastContainer />
       <OfflineIndicator />
-      <FloatingAiAssistant />
+      {LazyFloatingAiAssistant && (
+        <ErrorBoundary resetKey={routeKey}>
+          <Suspense fallback={null}>
+            <LazyFloatingAiAssistant />
+          </Suspense>
+        </ErrorBoundary>
+      )}
     </div>
   );
 }

@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Request, type Response } from 'express';
-import { getPgMetaRevision, isPgEnabled, loadOrCreatePgSecret, loadPgBundle, savePgEntries } from './server/pgStore';
+import { getPgMetaRevision, isPgEnabled, isPgQuotaError, loadOrCreatePgSecret, loadPgBundle, savePgEntries } from './server/pgStore';
 import {
   checkGeminiHealth,
   isAuthorizedForAiPanel,
@@ -433,6 +433,8 @@ let serverIntegrations: Record<string, HospitalIntegrationSecretRecord> = {};
 let serverOtpState: OtpStateStore = createEmptyOtpState();
 let pgLoaded = false;
 let pgLastCredsUpdatedAt: string | null = null;
+let pgLastMetaCheckAt = 0;
+const PG_META_CHECK_TTL_MS = 5_000;
 const pendingPgDirty = new Set<'db' | 'creds' | 'meta' | 'integrations' | 'otp_state'>();
 
 function getOtpHashSecret(): string {
@@ -1004,10 +1006,10 @@ async function ensurePgStateLoaded(forceCheck = true): Promise<void> {
   } catch {
     // Ignore read-only/ephemeral disk errors when Postgres is authoritative
   }
-  if (!process.env.JWT_SECRET) {
-    TOKEN_SECRET = await loadOrCreatePgSecret('jwt_secret', TOKEN_SECRET);
-  }
   if (!pgLoaded) {
+    if (!process.env.JWT_SECRET) {
+      TOKEN_SECRET = await loadOrCreatePgSecret('jwt_secret', TOKEN_SECRET);
+    }
     const bundle = await loadPgBundle();
     if (bundle) {
       const parsed = bundle.db as HmsDatabase;
@@ -1068,6 +1070,11 @@ async function ensurePgStateLoaded(forceCheck = true): Promise<void> {
     return;
   }
   if (forceCheck) {
+    const now = Date.now();
+    if (now - pgLastMetaCheckAt < PG_META_CHECK_TTL_MS) {
+      return;
+    }
+    pgLastMetaCheckAt = now;
     const info = await getPgMetaRevision();
     if (info && (info.revision > serverMeta.revision || (info.credsUpdatedAt && info.credsUpdatedAt !== pgLastCredsUpdatedAt))) {
       const bundle = await loadPgBundle();
@@ -1888,7 +1895,12 @@ export async function createApiApp(): Promise<express.Express> {
   if (isPgEnabled() && !DJANGO_BACKEND_URL) {
     app.use('/api/v1', async (req: Request, res: Response, next) => {
       try {
-        if (req.path !== '/sync/events') {
+        const skipReload =
+          req.path === '/sync/events' ||
+          req.path === '/health' ||
+          req.path === '/ai/health' ||
+          req.path === '/patient-portal/ai/health';
+        if (!skipReload) {
           await ensurePgStateLoaded(true);
         }
         const origJson = res.json.bind(res);
@@ -1898,23 +1910,36 @@ export async function createApiApp(): Promise<express.Express> {
           }
           flushPgWrites()
             .then(async () => {
+              pgLastMetaCheckAt = Date.now();
               const info = await getPgMetaRevision().catch(() => null);
               if (info?.credsUpdatedAt) pgLastCredsUpdatedAt = info.credsUpdatedAt;
               origJson(body);
             })
             .catch((err) => {
-              console.error('[taqvion] pg flush error:', err);
+              const quotaHit = isPgQuotaError(err);
+              console.error('[taqvion] pg flush error:', quotaHit ? 'DATABASE_QUOTA_EXCEEDED' : err);
               if (!res.headersSent) {
-                res.status(500);
-                origJson({ code: 'STORAGE_ERROR', message: 'Failed to persist changes to database.' });
+                res.status(quotaHit ? 503 : 500);
+                origJson({
+                  code: quotaHit ? 'DATABASE_QUOTA_EXCEEDED' : 'STORAGE_ERROR',
+                  message: quotaHit
+                    ? 'Database usage limit reached on the hosting provider. Please upgrade or reset the PostgreSQL quota, then retry.'
+                    : 'Failed to persist changes to database.',
+                });
               }
             });
           return res;
         }) as typeof res.json;
         next();
       } catch (err) {
-        console.error('[taqvion] pg sync error:', err);
-        res.status(503).json({ code: 'DATABASE_UNAVAILABLE', message: 'Database temporarily unavailable. Please try again.' });
+        const quotaHit = isPgQuotaError(err);
+        console.error('[taqvion] pg sync error:', quotaHit ? 'DATABASE_QUOTA_EXCEEDED' : err);
+        res.status(503).json({
+          code: quotaHit ? 'DATABASE_QUOTA_EXCEEDED' : 'DATABASE_UNAVAILABLE',
+          message: quotaHit
+            ? 'Database usage limit reached on the hosting provider. Please upgrade or reset the PostgreSQL quota, then retry.'
+            : 'Database temporarily unavailable. Please try again.',
+        });
       }
     });
   }
@@ -2268,7 +2293,11 @@ export async function createApiApp(): Promise<express.Express> {
         user.id,
         `Authenticated sign-in for ${user.email}`
       );
-      writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
+      try {
+        writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
+      } catch (err) {
+        console.warn('[taqvion] non-fatal audit disk write skipped on login:', err instanceof Error ? err.message : 'unknown');
+      }
 
       const availableHospitals = usableMems.map((m) => {
         const tenant = serverDb.tenants.find((t) => t.id === m.tenantId);
@@ -10791,20 +10820,25 @@ export async function createApiApp(): Promise<express.Express> {
         res.json(out);
       } catch (err) {
         const rawMsg = err instanceof Error ? err.message : 'AI request failed.';
+        const isQuota = /429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(rawMsg);
         const status = rawMsg.startsWith('INVALID_MESSAGE:')
           ? 400
           : rawMsg.startsWith('GEMINI_NOT_CONFIGURED:')
             ? 503
             : rawMsg.startsWith('DEPRECATED_MODEL:')
               ? 503
-              : 502;
+              : isQuota
+                ? 429
+                : 502;
         const code = rawMsg.startsWith('INVALID_MESSAGE:')
           ? 'INVALID_MESSAGE'
           : rawMsg.startsWith('GEMINI_NOT_CONFIGURED:')
             ? 'GEMINI_NOT_CONFIGURED'
             : rawMsg.startsWith('DEPRECATED_MODEL:')
               ? 'DEPRECATED_MODEL'
-              : 'GEMINI_UNAVAILABLE';
+              : isQuota
+                ? 'GEMINI_QUOTA_EXCEEDED'
+                : 'GEMINI_UNAVAILABLE';
         const messageClean = rawMsg.replace(/^[A-Z_]+:\s*/, '');
         res.status(status).json({
           ok: false,
@@ -10887,20 +10921,25 @@ export async function createApiApp(): Promise<express.Express> {
         res.json({ ...out, feature });
       } catch (err) {
         const rawMsg = err instanceof Error ? err.message : 'AI draft failed.';
+        const isQuota = /429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(rawMsg);
         const status = rawMsg.startsWith('INVALID_MESSAGE:')
           ? 400
           : rawMsg.startsWith('GEMINI_NOT_CONFIGURED:')
             ? 503
             : rawMsg.startsWith('DEPRECATED_MODEL:')
               ? 503
-              : 502;
+              : isQuota
+                ? 429
+                : 502;
         const code = rawMsg.startsWith('INVALID_MESSAGE:')
           ? 'INVALID_MESSAGE'
           : rawMsg.startsWith('GEMINI_NOT_CONFIGURED:')
             ? 'GEMINI_NOT_CONFIGURED'
             : rawMsg.startsWith('DEPRECATED_MODEL:')
               ? 'DEPRECATED_MODEL'
-              : 'GEMINI_UNAVAILABLE';
+              : isQuota
+                ? 'GEMINI_QUOTA_EXCEEDED'
+                : 'GEMINI_UNAVAILABLE';
         res.status(status).json({
           ok: false,
           code,
@@ -11450,16 +11489,21 @@ export async function createApiApp(): Promise<express.Express> {
         res.json(out);
       } catch (err) {
         const raw = err instanceof Error ? err.message : 'Patient assistant error.';
+        const isQuota = /429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(raw);
         const status = raw.startsWith('INVALID_MESSAGE:')
           ? 400
           : raw.startsWith('GEMINI_NOT_CONFIGURED:')
             ? 503
-            : 502;
+            : isQuota
+              ? 429
+              : 502;
         const code = raw.startsWith('INVALID_MESSAGE:')
           ? 'INVALID_MESSAGE'
           : raw.startsWith('GEMINI_NOT_CONFIGURED:')
             ? 'GEMINI_NOT_CONFIGURED'
-            : 'GEMINI_UNAVAILABLE';
+            : isQuota
+              ? 'GEMINI_QUOTA_EXCEEDED'
+              : 'GEMINI_UNAVAILABLE';
         res.status(status).json({
           ok: false,
           code,

@@ -20,10 +20,16 @@ function normalizeVercelUrl(req: IncomingMessage): void {
   }
 }
 
+function isDatabaseQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /exceeded the quota|quota exceeded|data transfer quota|compute time quota|limit exceeded/i.test(msg);
+}
+
 function sendJsonError(res: ServerResponse, status: number, code: string, message: string): void {
   if (res.headersSent) return;
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'no-store');
   res.end(JSON.stringify({ code, message }));
 }
 
@@ -47,9 +53,23 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     app = await appPromise;
   } catch (err) {
     appPromise = null;
-    const msg = err instanceof Error ? err.message : 'Server initialization failed.';
-    console.error('[taqvion] vercel boot error:', err);
-    sendJsonError(res, 500, 'SERVER_BOOT_ERROR', msg);
+    const quotaHit = isDatabaseQuotaError(err);
+    console.error('[taqvion] vercel boot error:', quotaHit ? 'DATABASE_QUOTA_EXCEEDED' : err);
+    if (quotaHit) {
+      sendJsonError(
+        res,
+        503,
+        'DATABASE_QUOTA_EXCEEDED',
+        'Database usage limit reached on the hosting provider. Please upgrade or reset the PostgreSQL quota, then retry.'
+      );
+    } else {
+      sendJsonError(
+        res,
+        503,
+        'SERVER_BOOT_ERROR',
+        'Backend service is temporarily unavailable. Please try again shortly or contact your administrator.'
+      );
+    }
     return;
   }
 
@@ -57,6 +77,17 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     res.on('finish', resolve);
     res.on('close', resolve);
     res.on('error', reject);
-    app(req, res);
+    try {
+      app(req, res);
+    } catch (err) {
+      console.error('[taqvion] vercel request error:', err);
+      sendJsonError(
+        res,
+        500,
+        'INTERNAL_SERVER_ERROR',
+        'An unexpected server error occurred. Please try again shortly.'
+      );
+      resolve();
+    }
   });
 }

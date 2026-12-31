@@ -338,10 +338,10 @@ export function LoginPage() {
           </p>
 
           {backendOffline && (
-            <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-900">
+            <div role="alert" className="mt-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-900">
               <strong className="block font-semibold">
                 {backendDiagnostic && !backendDiagnostic.startsWith('HTTP 404') && !backendDiagnostic.startsWith('HTTP 200')
-                  ? 'Backend server error'
+                  ? 'Service temporarily unavailable'
                   : 'Backend server not connected'}
               </strong>
               {backendDiagnostic && !backendDiagnostic.startsWith('HTTP 404') && !backendDiagnostic.startsWith('HTTP 200') ? (
@@ -361,8 +361,8 @@ export function LoginPage() {
             </div>
           )}
 
-          {authError && (
-            <div className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-800">
+          {authError && (!backendOffline || !backendDiagnostic || !authError.includes(backendDiagnostic.replace(/^HTTP \d+:\s*/, ''))) && (
+            <div role="alert" className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-800">
               {authError}
             </div>
           )}

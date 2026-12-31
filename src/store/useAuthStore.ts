@@ -77,9 +77,9 @@ async function parseApiJson<T>(res: Response): Promise<{ isJson: boolean; data: 
 
 function backendMissingMessage(status: number): string {
   if (status === 404 || status === 405 || status === 200) {
-    return `Backend API not found (HTTP ${status}). Confirm api/index.ts is pushed to GitHub and redeploy on Vercel.`;
+    return `Backend API is unreachable (HTTP ${status}). Please verify the server deployment and retry.`;
   }
-  return `Backend server error (HTTP ${status}). Open /api/v1/health on your Vercel URL or check Vercel → Logs for details.`;
+  return `Service temporarily unavailable (HTTP ${status}). Please try again shortly or contact your administrator.`;
 }
 
 export const useAuthStore = create<AuthState>((set, get) => ({
@@ -105,6 +105,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const parsed = await parseApiJson<{
       session?: SessionContext;
       accessToken?: string;
+      code?: string;
       message?: string;
     }>(res);
 
@@ -121,6 +122,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       await startAuthenticatedCloudSync(session.sessionToken);
       set({ session });
       return session;
+    }
+
+    if (res.status >= 500 || parsed.data?.code === 'DATABASE_QUOTA_EXCEEDED' || parsed.data?.code === 'DATABASE_UNAVAILABLE') {
+      throw new Error(
+        parsed.data?.message ||
+          'Database service is temporarily unavailable. Please contact your administrator.'
+      );
     }
 
     throw new Error(parsed.data?.message || 'Invalid email/username or password.');

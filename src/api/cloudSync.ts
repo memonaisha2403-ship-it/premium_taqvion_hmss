@@ -90,6 +90,9 @@ let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let retryAttempt = 0;
+let pollBackoffUntil = 0;
+let pollBackoffStep = 0;
+let sseReconnectAttempts = 0;
 let pushing = false;
 let pulling = false;
 let activeAuthToken: string | null = null;
@@ -329,6 +332,7 @@ export async function pullServerSnapshot(forceOverwrite = false): Promise<boolea
 async function checkServerRevision(): Promise<void> {
   if (typeof window === 'undefined' || !getCurrentToken() || !navigator.onLine || pushing || pulling) return;
   if (document.visibilityState === 'hidden') return;
+  if (Date.now() < pollBackoffUntil) return;
 
   // Flush any pending offline queue automatically
   if (loadOfflineQueue().length > 0) {
@@ -342,7 +346,16 @@ async function checkServerRevision(): Promise<void> {
       headers: authHeaders({ Accept: 'application/json' }),
       cache: 'no-store',
     });
-    if (!res.ok) return;
+    if (!res.ok) {
+      if (res.status >= 500 || res.status === 429) {
+        pollBackoffStep = Math.min(pollBackoffStep + 1, 4);
+        const delayMs = Math.min(30_000 * Math.pow(2, pollBackoffStep), 300_000);
+        pollBackoffUntil = Date.now() + delayMs;
+      }
+      return;
+    }
+    pollBackoffStep = 0;
+    pollBackoffUntil = 0;
     const body = (await res.json()) as {
       revision: number;
       lastBackupAt?: string | null;
@@ -576,6 +589,9 @@ function connectEventStream(): void {
 
   try {
     sse = new EventSource(`/api/v1/sync/events?token=${encodeURIComponent(token)}`);
+    sse.onopen = () => {
+      sseReconnectAttempts = 0;
+    };
     sse.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data) as {
@@ -611,11 +627,13 @@ function connectEventStream(): void {
         emitStatus({ state: 'offline' });
         return;
       }
-      if (getCurrentToken()) {
+      if (getCurrentToken() && sseReconnectAttempts < 5 && Date.now() >= pollBackoffUntil) {
+        sseReconnectAttempts += 1;
+        const delayMs = Math.min(10_000 * Math.pow(2, sseReconnectAttempts - 1), 120_000);
         sseReconnectTimer = setTimeout(() => {
           connectEventStream();
           void checkServerRevision();
-        }, 4000);
+        }, delayMs);
       }
     };
   } catch {
@@ -627,7 +645,7 @@ function startPolling(): void {
   if (pollTimer || typeof window === 'undefined') return;
   pollTimer = setInterval(() => {
     void checkServerRevision();
-  }, 6000);
+  }, 30_000);
 }
 
 function stopPolling(): void {

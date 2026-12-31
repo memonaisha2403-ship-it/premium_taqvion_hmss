@@ -29,6 +29,11 @@ export function isPgEnabled(): boolean {
   return Boolean(getConnectionString());
 }
 
+export function isPgQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /exceeded the quota|quota exceeded|data transfer quota|compute time quota|limit exceeded/i.test(msg);
+}
+
 function getPool(): Pick<InstanceType<typeof Pool>, 'query' | 'connect'> {
   const conn = getConnectionString();
   if (!pool || poolConnStr !== conn) {
